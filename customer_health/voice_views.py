@@ -51,32 +51,32 @@ ALLOWED_EVENT_TYPES = {
 
 ENERGY_SETTINGS: dict[str, dict[str, Any]] = {
     "calm": {
-        "stability": 0.72,
+        "stability": 0.58,
         "similarity_boost": 0.78,
         "style": 0.18,
         "use_speaker_boost": True,
-        "speed": 0.94,
+        "speed": 0.86,
     },
     "balanced": {
         "stability": 0.58,
         "similarity_boost": 0.80,
-        "style": 0.38,
+        "style": 0.22,
         "use_speaker_boost": True,
-        "speed": 1.0,
+        "speed": 0.90,
     },
     "high_energy": {
         "stability": 0.42,
         "similarity_boost": 0.82,
-        "style": 0.68,
+        "style": 0.35,
         "use_speaker_boost": True,
-        "speed": 1.08,
+        "speed": 0.94,
     },
     "competition": {
         "stability": 0.36,
         "similarity_boost": 0.84,
         "style": 0.82,
         "use_speaker_boost": True,
-        "speed": 1.10,
+        "speed": 1.0,
     },
 }
 
@@ -167,7 +167,7 @@ class HealthVoiceSpeakView(APIView):
             request.data.get("event_type") or ""
         ).strip().lower()
         energy = str(
-            request.data.get("energy") or "high_energy"
+            request.data.get("energy") or "balanced"
         ).strip().lower()
         voice_key = str(
             request.data.get("voice_key") or "sync_fitness_coach"
@@ -414,7 +414,7 @@ class HealthVoiceOptionsView(APIView):
                 "default_voice_name": _voice_registry()[
                     "sync_fitness_coach"
                 ]["name"],
-                "default_energy": "high_energy",
+                "default_energy": "balanced",
                 "voices": voices,
                 "energy_options": [
                     {"key": "calm", "label": "Calm"},
