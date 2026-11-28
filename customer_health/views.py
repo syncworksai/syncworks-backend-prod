@@ -969,12 +969,31 @@ class HealthCoachChatView(APIView):
                 history[key] = summary
         safe_history = sorted(history.values(), key=lambda item: str(item.get("completed_at") or item.get("finished_at") or ""), reverse=True)[:4]
         context = {"message": user_text, "profile": safe_profile, "current_state": safe_snapshot, "scheduled_training": safe_plan, "recent_completed_workouts": safe_history}
+        # Conversation is distinct from completed workout history. Keep recent
+        # user-provided details available when a follow-up refers to "that".
+        recent_chat = client_snapshot.get("coach_chat")
+        if not isinstance(recent_chat, list):
+            recent_chat = stored_snapshot.get("coach_chat", [])
+        turns = []
+        for turn in recent_chat[-12:] if isinstance(recent_chat, list) else []:
+            if not isinstance(turn, dict) or turn.get("role") not in ("user", "assistant", "coach"):
+                continue
+            content = str(turn.get("content") or turn.get("text") or "").strip()
+            if content:
+                turns.append({"role": turn["role"], "content": content[:2000]})
+        context["recent_conversation"] = turns
+        routines = client_snapshot.get("named_warmups", stored_snapshot.get("named_warmups", []))
+        context["saved_warmups"] = [pick(item, ("name", "description", "exercises", "updated_at")) for item in routines[-8:] if isinstance(item, dict)] if isinstance(routines, list) else []
         planning = any(word in user_text.lower() for word in ("seven-day", "seven day", "7-day", "7 day", "weekly", "nutrition plan", "meal plan", "calorie", "protein requirements"))
         # Drop old history first rather than clipping JSON or the user message.
         while safe_history and len(json.dumps(context, default=str)) > 16000:
             safe_history.pop()
 
+        while len(turns) > 2 and len(json.dumps(context, default=str)) > 22000:
+            turns.pop(0)
+
         system_prompt = (
+            "Use recent conversation to resolve follow-up references. Do not ask for details already provided; repeat only genuinely ambiguous details for confirmation. Saved warmups are read-only context; never claim to save or start one unless the application confirms execution. Distinguish athlete-reported completed activity from a proposed routine. "
             "You are SYNCFIT, a personal trainer and general nutrition coach. Be concise, "
             "encouraging, practical, and personalized. Use the supplied "
             "fitness profile, goals, recent workouts, readiness, pain "
