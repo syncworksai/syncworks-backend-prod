@@ -530,7 +530,10 @@ class JarvisChiefExecutionView(APIView):
         if command=="employee_status":
             from .assist_assignment_views import _snapshot
             items=_snapshot(request.user)["assignments"]
-            return Response({"pending":sum(a.get("state")=="AWAITING_REVIEW" and not a.get("audit_receipt") for a in items),"qa_reports":sum(bool(a.get("audit_receipt")) and a.get("state")!="ARCHIVED" for a in items),"reports_awaiting_review":sum(bool(a.get("audit_receipt")) and a.get("state")=="AWAITING_REVIEW" for a in items)})
+            audits=[a["audit_receipt"] for a in items if a.get("audit_receipt") and a.get("state")!="ARCHIVED"]
+            attention=[a for a in audits if any(f.get("count",0)>0 for f in a.get("findings",[]))]
+            prop=AuditLog.objects.filter(actor=request.user,action=PROPERTY_RECEIPT).order_by("-id").first()
+            return Response({"pending":sum(a.get("state")=="AWAITING_REVIEW" and not a.get("audit_receipt") for a in items),"qa_reports":len(audits),"reports_awaiting_review":sum(bool(a.get("audit_receipt")) and a.get("state")=="AWAITING_REVIEW" for a in items),"qa_attention":len(attention),"property_flags":(prop.metadata or {}).get("flags",[]) if prop else [],"property_review_available":bool(prop)})
         if command=="list_responsibilities":
             return Response({"responsibilities":[sports_monitor_status(request.user),daily_monitor_status(request.user),property_monitor_status(request.user)]})
 
@@ -712,7 +715,7 @@ class JarvisChiefAgentView(APIView):
             key=data.get("conversation_id") or "legacy"
             if key not in groups:
                 groups[key]={"id":key,"title":str(data.get("question") or "Conversation")[:90],"turns":[],"updated_at":""}
-            groups[key]["turns"].append({"question":data.get("question",""),"answer":data.get("answer","")})
+            groups[key]["turns"].append({"question":data.get("question",""),"answer":data.get("answer",""),"speaker_id":data.get("speaker_id","executive-female")})
             groups[key]["updated_at"]=row.created_at.isoformat()
         return sorted(groups.values(),key=lambda g:g["updated_at"],reverse=True)[:30]
 
@@ -763,7 +766,7 @@ class JarvisChiefAgentView(APIView):
             return Response({"saved":False,"reason":"Potential credential omitted."})
         with transaction.atomic():
             get_user_model().objects.select_for_update().get(pk=request.user.pk)
-            row=AuditLog.objects.create(actor=request.user,action=self.memory_action,metadata={"conversation_id":conversation_id,"question":question[:1000],"answer":answer[:1200],"recorded_at":timezone.now().isoformat(),"source":"conversation_not_verified"})
+            row=AuditLog.objects.create(actor=request.user,action=self.memory_action,metadata={"conversation_id":conversation_id,"question":question[:1000],"answer":answer[:1200],"recorded_at":timezone.now().isoformat(),"source":"conversation_not_verified","speaker_id":request.data.get("speaker_id") if request.data.get("speaker_id") in ("property-female","quality-assurance","executive-female") else "executive-female"})
         return Response({"saved":True,"receipt_id":row.pk})
 
 
