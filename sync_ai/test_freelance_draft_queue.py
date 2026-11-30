@@ -18,6 +18,13 @@ class FreelanceDraftQueueTests(TestCase):
         self.addCleanup(self.config.disable)
         self.client = APIClient()
 
+    def tearDown(self):
+        # Throttling uses the shared cache across otherwise isolated Django test DBs.
+        # Clear this test class\'s request history so it cannot 429 unrelated suites.
+        from django.core.cache import cache
+        cache.clear()
+        super().tearDown()
+
     def test_owner_only_and_no_external_submission(self):
         self.assertEqual(self.client.get(ROOT).status_code, 401)
         self.client.force_authenticate(self.other)
