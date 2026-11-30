@@ -530,6 +530,10 @@ class JarvisChiefExecutionView(APIView):
         if command=="run_next_followup":
             from .assist_followup_worker import run_user_followup
             return Response(run_user_followup(request.user))
+        if command=="finance_followup_evidence":
+            from .assist_followup_worker import followup_evidence
+            items=followup_evidence(request.user)["items"]
+            return Response({"items":[t for t in items if t.get("role")=="FINANCE_MANAGER"]})
         if command=="followup_evidence":
             from .assist_followup_worker import followup_evidence
             return Response(followup_evidence(request.user))
@@ -774,7 +778,7 @@ class JarvisChiefAgentView(APIView):
             return Response({"saved":False,"reason":"Potential credential omitted."})
         with transaction.atomic():
             get_user_model().objects.select_for_update().get(pk=request.user.pk)
-            row=AuditLog.objects.create(actor=request.user,action=self.memory_action,metadata={"conversation_id":conversation_id,"question":question[:1000],"answer":answer[:1200],"recorded_at":timezone.now().isoformat(),"source":"conversation_not_verified","speaker_id":request.data.get("speaker_id") if request.data.get("speaker_id") in ("property-female","quality-assurance","executive-female") else "executive-female"})
+            row=AuditLog.objects.create(actor=request.user,action=self.memory_action,metadata={"conversation_id":conversation_id,"question":question[:1000],"answer":answer[:1200],"recorded_at":timezone.now().isoformat(),"source":"conversation_not_verified","speaker_id":request.data.get("speaker_id") if request.data.get("speaker_id") in ("property-female","quality-assurance","executive-female","business-manager") else "executive-female"})
         return Response({"saved":True,"receipt_id":row.pk})
 
 
