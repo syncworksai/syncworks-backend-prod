@@ -178,3 +178,45 @@ def rerun_roxana_ledger(user):
         task.save(update_fields=["metadata","updated_at"])
         return result
 
+
+
+ROXANA_ACCOUNTING="sync_assist.roxana.accounting"
+
+def confirm_roxana_accounting(user):
+    """Owner-confirmed monthly totals, not invented transaction dates."""
+    from decimal import Decimal
+    from pm_workspace.models import PMTenant
+    if not _pilot(user): return {"saved":False,"reason":"Not authorized."}
+    guidance=roxana_guidance(user) or {}
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        tenant=PMTenant.objects.select_for_update().filter(pk=guidance.get("tenant_id"),workspace__owner=user,property_id=guidance.get("property_id")).exclude(status="INACTIVE").first()
+        if not tenant: return {"saved":False,"reason":"No verified linked tenant."}
+        tenant.monthly_rent=Decimal("1485.00")
+        tenant.save(update_fields=["monthly_rent","updated_at"])
+        facts={"tenant_id":tenant.pk,"monthly_rent":"1485.00","november_2026_tenant_paid":"1000.00","late_fee_monthly_cap":"100.00","late_fee_owner_only":True,"abatement_dependency":"inspection report and MHA reinstatement","invitation_dependency":"verified ledger and owner approval","source":"owner confirmation","payment_entries_modified":False}
+        latest=AuditLog.objects.filter(actor=user,action=ROXANA_ACCOUNTING).order_by("-id").first()
+        if not latest or latest.metadata!=facts: AuditLog.objects.create(actor=user,action=ROXANA_ACCOUNTING,metadata=facts)
+    return {"saved":True,**facts,"audit":rerun_roxana_ledger(user)}
+
+def roxana_accounting_report(user):
+    from decimal import Decimal
+    if not _pilot(user): return {"status":"BLOCKED","reason":"Not authorized."}
+    result=ledger_snapshot(user)
+    if result.get("status")!="REVIEW_REQUIRED": return result
+    row=AuditLog.objects.filter(actor=user,action=ROXANA_ACCOUNTING).order_by("-id").first()
+    facts=row.metadata if row else {}
+    months=[]
+    for month,buckets in sorted(result["months"].items()):
+        charges=Decimal("0"); payments=Decimal("0"); hap=Decimal("0"); other=Decimal("0"); fees=Decimal("0")
+        for label,value in buckets.items():
+            kind,method,category=label.split(" / ",2)
+            amount=Decimal(value)
+            if kind=="CHARGE" and category.upper()=="RENT": charges+=amount
+            elif kind=="CHARGE" and "LATE" in category.upper(): fees+=amount
+            elif kind=="PAYMENT" and category.upper()=="RENT" and method=="HOUSING_AUTHORITY": hap+=amount
+            elif kind=="PAYMENT" and category.upper()=="RENT": payments+=amount
+            else: other+=amount
+        months.append({"month":month,"rent_charges":str(charges),"non_hap_rent_payments":str(payments),"hap_rent_payments":str(hap),"late_fee_charges":str(fees),"other_entries_unsigned_total":str(other),"late_fee_cap_review":fees>Decimal("100")})
+    nov=next((m for m in months if m["month"]=="2026-11"),None)
+    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"note":"Payment-date grouping, not verified rent-month allocation. Non-HAP payments may include other sources. No balance or fees posted."}
