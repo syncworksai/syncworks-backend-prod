@@ -20,8 +20,8 @@ SLOTS = {
     "future-female": {"name": "Naomi", "role": "MARKETING_MANAGER"},
     "future-male": {"name": "Sophia", "role": "RESEARCH_ANALYST"},
     "executive-assistant": {"name": "Christy", "role": "EXECUTIVE_ASSISTANT"},
-    "business-manager": {"name": "Whitney", "role": "BUSINESS_MANAGER"},
-    "finance-manager": {"name": "Finance", "role": "FINANCE_MANAGER"},
+    "business-manager": {"name": "Whitney", "role": "FINANCE_MANAGER"},
+    "finance-manager": {"name": "Operations", "role": "BUSINESS_MANAGER"},
     "property-manager": {"name": "Sarah", "role": "PROPERTY_MANAGER"},
     "customer-service": {"name": "Rebecca", "role": "CUSTOMER_SERVICE"},
     "personal-trainer": {"name": "Fitness Coach", "role": "PERSONAL_TRAINER"},
@@ -33,7 +33,7 @@ PHOTO_CHOICES = {
     "/jarvis-avatars/newvictoria.png", "/jarvis-avatars/newsophia.png",
     "/jarvis-avatars/naomi.png", "/jarvis-avatars/newscarlett.png",
     "/jarvis-avatars/customersupport1.png", "/jarvis-avatars/yasmine.png",
-    "/jarvis-avatars/christy2.png", "/jarvis-avatars/kylee.png",
+    "/jarvis-avatars/whitney.png", "/jarvis-avatars/christy2.png", "/jarvis-avatars/kylee.png",
     "", # Intentional placeholder until the approved portrait is uploaded.
     "/jarvis-avatars/victoria.jpeg", "/jarvis-avatars/james.jpeg",
     "/jarvis-avatars/elizabeth.jpeg", "/jarvis-avatars/william.jpeg",
@@ -51,7 +51,7 @@ DEFAULT_PHOTOS = {
     "future-female": "/jarvis-avatars/naomi.png",
     "future-male": "/jarvis-avatars/newsophia.png",
     "executive-assistant": "/jarvis-avatars/christy2.png",
-    "business-manager": "/jarvis-avatars/Elizabeth.png",
+    "business-manager": "/jarvis-avatars/whitney.png",
     "finance-manager": "/jarvis-avatars/Charlotte.png",
     "property-manager": "/jarvis-avatars/Sarah.png",
     "customer-service": "/jarvis-avatars/customersupport1.png",
@@ -91,7 +91,7 @@ def team_snapshot(user):
             items[key]["photo"] = DEFAULT_PHOTOS[key]
     for key, old_names, old_photos in [
         ("executive-male", {"Scarlett"}, {"/jarvis-avatars/newscarlett.png", "/jarvis-avatars/Scarlett.png"}),
-        ("finance-manager", {"Olivia", "Charlotte"}, set()),
+        ("finance-manager", {"Olivia", "Charlotte", "Finance"}, set()),
         ("executive-assistant", {"Executive Assistant"}, {"/jarvis-avatars/victoria.jpeg"}),
         ("business-manager", {"Business Operations"}, {"/jarvis-avatars/james.jpeg"}),
     ]:
