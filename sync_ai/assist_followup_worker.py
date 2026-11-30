@@ -162,4 +162,19 @@ def record_roxana_guidance(user):
         guidance={"property_id":prop.pk,"resident_name":"Tonya English","tenant_id":tenant.pk if tenant else None,"resident_confirmed_by_owner":True,"inspection_date":"2026-12-08","inspection_window":"12:00 PM–5:00 PM America/Chicago","inspection_source":"owner-provided inspection correspondence","inspector":"Joshua Stroud","inspector_phone":"334-734-9463","portal_invitation_sent":False,"abatement_resolved":False}
         if roxana_guidance(user)!=guidance:
             AuditLog.objects.create(actor=user,action=ROXANA_GUIDANCE,metadata=guidance)
-        return {"saved":True,**guidance,"reason":"" if tenant else "Resident association saved internally; no unique eligible tenant record could be linked. A verified tenant email is needed if a new PM tenant record must be created."}
+    audit=rerun_roxana_ledger(user) if tenant else None
+    return {"saved":True,**guidance,"ledger_audit":audit,"reason":"" if tenant else "Resident association saved internally; no unique eligible tenant record could be linked. A verified tenant email is needed if a new PM tenant record must be created."}
+
+def rerun_roxana_ledger(user):
+    """Local read-only audit, safe to rerun after a dependency changes."""
+    if not _pilot(user): return {"status":"BLOCKED","reason":"Not authorized."}
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        task=open_tasks(user).select_for_update().filter(metadata__sydney_action_key="followup:rent").first()
+        if not task: return {"status":"BLOCKED","reason":"No open rent reconciliation task."}
+        result=ledger_snapshot(user)
+        AuditLog.objects.create(actor=user,action=RECEIPT,metadata={"task_id":task.pk,**result})
+        task.metadata={**task.metadata,"execution_status":result["status"],"last_checked_at":timezone.now().isoformat()}
+        task.save(update_fields=["metadata","updated_at"])
+        return result
+
