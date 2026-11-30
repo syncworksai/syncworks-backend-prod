@@ -527,6 +527,9 @@ class JarvisChiefExecutionView(APIView):
         if command=="show_property_findings":
             row=AuditLog.objects.filter(actor=request.user,action=PROPERTY_RECEIPT).order_by("-id").first()
             return Response({"report":row.metadata if row else None})
+        if command=="followup_evidence":
+            from .assist_followup_worker import followup_evidence
+            return Response(followup_evidence(request.user))
         if command in {"save_followups","list_followups"}:
             return Response(sydney_followups(request.user,request.data.get("objectives") if command=="save_followups" else None))
         if command=="employee_status":
