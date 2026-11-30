@@ -22,7 +22,10 @@ def ledger_snapshot(user):
     if len(props)!=1: return {"status":"BLOCKED","reason":"No unique Roxana property record."}
     prop=props[0]
     tenants=list(PMTenant.objects.filter(workspace=prop.workspace,property=prop).exclude(status="INACTIVE")[:2])
-    if len(tenants)!=1: return {"status":"BLOCKED","reason":"One active linked tenant record is required before the tenant ledger can be audited.","property_id":prop.pk}
+    if len(tenants)!=1:
+        from django.db.models import Q
+        candidates=list(PMTenant.objects.filter(workspace=prop.workspace,property__isnull=True).exclude(status="INACTIVE").filter(Q(property_name__icontains="roxana")|Q(notes__icontains="3380 Roxana")).values("id","first_name","last_name","property_name")[:10])
+        return {"status":"BLOCKED","reason":"One active linked tenant record is required before the tenant ledger can be audited.","property_id":prop.pk,"linked_count":len(tenants),"candidate_tenants":candidates,"next_action":"Review the existing tenant records in Property Management and link only the verified resident. If none exists, prepare an internal tenant draft using verified lease records. Do not invite or publish a balance until reconciled.","ledger_modified":False}
     rows=PMLedgerEntry.objects.filter(workspace=prop.workspace,tenant=tenants[0]).order_by("entry_date","id")
     monthly=defaultdict(lambda:defaultdict(lambda:__import__("decimal").Decimal("0")))
     for row in rows[:2000]:
@@ -41,7 +44,7 @@ def scan_followup(user, task):
     accounts=[a for a in snapshot(user) if a.get("email","").lower()==str(user.email).lower()]
     if not cfg or len(accounts)!=1: return {"status":"BLOCKED","reason":"The primary Outlook mailbox is not uniquely connected in SyncWorks."}
     term=CONTACTS[key]
-    data=graph(user,cfg,accounts[0]["account_id"],"/me/mailFolders/inbox/messages",params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,webLink"})
+    data=graph(user,cfg,accounts[0]["account_id"],"/me/mailFolders/inbox/messages",params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,webLink,bodyPreview"})
     matches=[]
     for m in data.get("value",[]):
         sender=(m.get("from") or {}).get("emailAddress") or {}
@@ -49,7 +52,7 @@ def scan_followup(user, task):
         name=str(sender.get("name") or "").lower()
         if (address==term if "@" in term else term in name):
             if key=="ymca" and not any(s in str(m.get("subject") or "").lower() for s in ("ymca","young men","athletics","greater montgomery")): continue
-            matches.append({"id":m.get("id"),"subject":str(m.get("subject") or "")[:180],"received_at":m.get("receivedDateTime"),"sender":address})
+            matches.append({"id":m.get("id"),"subject":str(m.get("subject") or "")[:180],"received_at":m.get("receivedDateTime"),"sender":address,"preview":str(m.get("bodyPreview") or "")[:300]})
     previous=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk,metadata__status="CHECKED").order_by("-id").first()
     seen=set((previous.metadata or {}).get("seen_ids",[])) if previous else set()
     fresh=[m for m in matches if m["id"] and m["id"] not in seen]
@@ -90,5 +93,5 @@ def followup_evidence(user):
     result=[]
     for task in open_tasks(user).order_by("id")[:30]:
         receipt=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk).order_by("-id").first()
-        result.append({"title":task.title,"role":task.metadata.get("assigned_role"),"status":task.metadata.get("execution_status","PENDING"),"checked_at":task.metadata.get("last_checked_at"),"evidence":{k:v for k,v in receipt.metadata.items() if k!="seen_ids"} if receipt else None})
+        result.append({"key":task.metadata.get("sydney_action_key","").split(":",1)[-1],"title":task.title,"role":task.metadata.get("assigned_role"),"status":task.metadata.get("execution_status","PENDING"),"checked_at":task.metadata.get("last_checked_at"),"evidence":{k:v for k,v in receipt.metadata.items() if k!="seen_ids"} if receipt else None})
     return {"items":result}
