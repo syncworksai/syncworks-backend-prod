@@ -54,27 +54,35 @@ def scan_followup(user, task):
     fresh=[m for m in matches if m["id"] and m["id"] not in seen]
     return {"status":"CHECKED","matches":matches[:20],"new_matches":len(fresh),"seen_ids":list(dict.fromkeys([m["id"] for m in matches if m["id"]]+list(seen)))[:300],"coverage":"Newest 100 Inbox messages only; not a complete mailbox search.","more_available":bool(data.get("@odata.nextLink"))}
 
+def run_user_followup(user):
+    """Execute one due read-only check, shared by the scheduler and owner request."""
+    if not _pilot(user): return {"processed":0,"reason":"Not authorized."}
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        candidates=list(open_tasks(user).order_by("id")[:30])
+        order={"inspection":0,"rent":1,"marcus":2,"tiffany":3}
+        candidates.sort(key=lambda t:order.get(t.metadata.get("sydney_action_key","").split(":",1)[-1],99))
+        task=next((t for t in candidates if t.metadata.get("sydney_action_key","").split(":",1)[-1] in order and not AuditLog.objects.filter(actor=user,action=CLAIM,metadata__task_id=t.pk,created_at__gte=timezone.now()-timedelta(hours=6)).exists()),None)
+        if not task: return {"processed":0,"reason":"No eligible check is due; recent attempts are rate limited."}
+        AuditLog.objects.create(actor=user,action=CLAIM,metadata={"task_id":task.pk})
+    try:
+        result=scan_followup(user,task)
+    except Exception:
+        logging.getLogger(__name__).exception("Follow-up evidence check failed")
+        result={"status":"BLOCKED","reason":"Mailbox or ledger check failed; retry at next eligible check."}
+    with transaction.atomic():
+        row=PersonalCalendarEvent.objects.select_for_update().filter(pk=task.pk,owner=user).first()
+        if not row: return {"processed":0}
+        AuditLog.objects.create(actor=user,action=RECEIPT,metadata={"task_id":task.pk,**result})
+        row.metadata={**row.metadata,"execution_status":result["status"],"last_checked_at":timezone.now().isoformat()}
+        row.save(update_fields=["metadata","updated_at"])
+    return {"processed":1,"title":task.title,"status":result["status"],"reason":result.get("reason"),"new_matches":result.get("new_matches"),"entry_count":result.get("entry_count")}
+
 def run_due_followups():
     ids=PersonalCalendarEvent.objects.filter(status="ACTIVE",metadata__sydney_action_key__startswith="followup:").exclude(metadata__task_status="DONE").order_by().values_list("owner_id",flat=True).distinct()[:20]
     for user in get_user_model().objects.filter(pk__in=list(ids),is_active=True):
-        if not _pilot(user): continue
-        with transaction.atomic():
-            get_user_model().objects.select_for_update().get(pk=user.pk)
-            task=next((t for t in open_tasks(user).order_by("id")[:30] if t.metadata.get("sydney_action_key","").split(":",1)[-1] in {*CONTACTS,"rent"} and not AuditLog.objects.filter(actor=user,action=CLAIM,metadata__task_id=t.pk,created_at__gte=timezone.now()-timedelta(hours=6)).exists()),None)
-            if not task: continue
-            AuditLog.objects.create(actor=user,action=CLAIM,metadata={"task_id":task.pk})
-        try:
-            result=scan_followup(user,task)
-        except Exception:
-            logging.getLogger(__name__).exception("Follow-up evidence check failed")
-            result={"status":"BLOCKED","reason":"Mailbox or ledger check failed; retry at next eligible check."}
-        with transaction.atomic():
-            row=PersonalCalendarEvent.objects.select_for_update().filter(pk=task.pk,owner=user).first()
-            if not row: return {"processed":0}
-            AuditLog.objects.create(actor=user,action=RECEIPT,metadata={"task_id":task.pk,**result})
-            row.metadata={**row.metadata,"execution_status":result["status"],"last_checked_at":timezone.now().isoformat()}
-            row.save(update_fields=["metadata","updated_at"])
-        return {"processed":1,"status":result["status"]}
+        result=run_user_followup(user)
+        if result.get("processed"): return result
     return {"processed":0}
 
 def followup_evidence(user):
