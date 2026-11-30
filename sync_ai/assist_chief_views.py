@@ -527,6 +527,8 @@ class JarvisChiefExecutionView(APIView):
         if command=="show_property_findings":
             row=AuditLog.objects.filter(actor=request.user,action=PROPERTY_RECEIPT).order_by("-id").first()
             return Response({"report":row.metadata if row else None})
+        if command in {"save_followups","list_followups"}:
+            return Response(sydney_followups(request.user,request.data.get("objectives") if command=="save_followups" else None))
         if command=="employee_status":
             from .assist_assignment_views import _snapshot
             items=_snapshot(request.user)["assignments"]
@@ -942,3 +944,33 @@ def refresh_due_sydney_property_review():
             logging.getLogger(__name__).exception("Sarah property review failed")
             return {"processed":1,"failed":True}
     return {"processed":0}
+
+
+FOLLOWUP_CATALOG={
+    "tiffany":("Follow up on Tiffany Tolliver debt consolidation response","FINANCE_MANAGER","/customer/finance"),
+    "inspection":("Follow up on Roxana Section 8 inspection correspondence","PROPERTY_MANAGER","/pm/properties"),
+    "marcus":("Follow up on Marcus Poole correspondence regarding Roxana","PROPERTY_MANAGER","/pm/properties"),
+    "abatement":("Resolve Roxana housing assistance abatement","PROPERTY_MANAGER","/pm/properties"),
+    "rent":("Reconcile Roxana rent and housing assistance ledger","PROPERTY_MANAGER","/pm/properties"),
+    "loan":("Review consolidation loan approval and terms","FINANCE_MANAGER","/customer/finance"),
+}
+def sydney_followups(user, objectives=None):
+    from django.contrib.auth import get_user_model
+    from datetime import timedelta
+    from personal_calendar.models import PersonalCalendarEvent,PersonalCalendarEventAudit
+    if objectives is not None and (not isinstance(objectives,list) or len(objectives)>len(FOLLOWUP_CATALOG) or any(not isinstance(k,str) or k not in FOLLOWUP_CATALOG for k in objectives)):
+        from rest_framework.exceptions import ValidationError
+        raise ValidationError("Unsupported follow-up objective.")
+    created=[]
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        rows=PersonalCalendarEvent.objects.filter(owner=user,status="ACTIVE",metadata__entity_type="TASK")
+        for key in dict.fromkeys(objectives or []):
+            title,role,url=FOLLOWUP_CATALOG[key]
+            if rows.filter(metadata__sydney_action_key="followup:"+key).exists(): continue
+            now=timezone.now()
+            row=PersonalCalendarEvent.objects.create(owner=user,title=title,start_at=now,end_at=now+timedelta(minutes=15),source="SYNC",created_by_sync=True,metadata={"entity_type":"TASK","task_status":"OPEN","task_unscheduled":True,"origin":"SYDNEY","sydney_action_key":"followup:"+key,"action_url":url,"assigned_role":role,"execution_status":"PENDING","due_date":now.astimezone(__import__("zoneinfo").ZoneInfo("America/Chicago")).date().isoformat()})
+            PersonalCalendarEventAudit.objects.create(event=row,actor=user,action="CREATED",changes={"origin":"SYDNEY_FOLLOWUP"})
+            created.append(row.pk)
+        items=[{"id":r.pk,"title":r.title,"status":r.metadata.get("task_status","OPEN"),"role":r.metadata.get("assigned_role"),"execution_status":r.metadata.get("execution_status"),"url":r.metadata.get("action_url")} for r in rows.filter(metadata__sydney_action_key__startswith="followup:").order_by("id")[:30]]
+    return {"created_ids":created,"followups":items,"mail_monitor_active":False,"ledger_modified":False,"financial_sheet_modified":False}
