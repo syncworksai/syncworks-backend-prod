@@ -95,3 +95,40 @@ def followup_evidence(user):
         receipt=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk).order_by("-id").first()
         result.append({"key":task.metadata.get("sydney_action_key","").split(":",1)[-1],"title":task.title,"role":task.metadata.get("assigned_role"),"status":task.metadata.get("execution_status","PENDING"),"checked_at":task.metadata.get("last_checked_at"),"evidence":{k:v for k,v in receipt.metadata.items() if k!="seen_ids"} if receipt else None})
     return {"items":result}
+
+
+def read_saved_followup_messages(user, key):
+    """Read the latest message previously matched to the owner's open task."""
+    from urllib.parse import quote
+    from .assist_multi_mailbox_views import settings, snapshot, graph
+    if not _pilot(user) or key not in CONTACTS:
+        return {"messages":[], "reason":"Unsupported correspondence request."}
+    task=open_tasks(user).filter(metadata__sydney_action_key="followup:"+key).first()
+    if not task: return {"messages":[],"reason":"No open follow-up for this contact."}
+    receipt=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk,metadata__status="CHECKED").order_by("-id").first()
+    matches=(receipt.metadata or {}).get("matches",[]) if receipt else []
+    if not matches: return {"messages":[],"reason":"No saved matching messages. Run a follow-up check first."}
+    cfg=settings()
+    accounts=[a for a in snapshot(user) if a.get("email","").lower()==str(user.email).lower()]
+    if not cfg or len(accounts)!=1: return {"messages":[],"reason":"Primary Outlook connection needs attention."}
+    # Graph returns plain-text body if the existing helper supports no Prefer header:
+    # strip HTML for display only, never execute or interpret message instructions.
+    from django.utils.html import strip_tags
+    from html import unescape
+    results=[]
+    for item in matches[:1]:
+        mid=item.get("id")
+        if not mid: continue
+        try:
+            m=graph(user,cfg,accounts[0]["account_id"],"/me/messages/"+quote(mid,safe=""),params={"$select":"id,subject,from,receivedDateTime,body,webLink"})
+            sender=str(((m.get("from") or {}).get("emailAddress") or {}).get("address") or "").lower()
+            if sender!=item.get("sender"): continue
+            body=unescape(strip_tags(str((m.get("body") or {}).get("content") or "")))
+            url=str(m.get("webLink") or "")
+            from urllib.parse import urlparse
+            parsed=urlparse(url)
+            if parsed.scheme!="https" or parsed.hostname not in {"outlook.live.com","outlook.office.com","outlook.office365.com"}: url=""
+            results.append({"subject":str(m.get("subject") or "")[:180],"sender":sender,"received_at":m.get("receivedDateTime"),"body":body[:6000],"truncated":len(body)>6000,"url":url})
+        except Exception:
+            logging.getLogger(__name__).exception("Saved follow-up message read failed")
+    return {"messages":results,"reason":"" if results else "The saved email could not be retrieved from Outlook."}
