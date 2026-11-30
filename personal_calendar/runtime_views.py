@@ -30,6 +30,9 @@ class CalendarRuntimeAPIView(APIView):
         except CalendarOIDCError:
             return Response({"detail": "Forbidden."}, status=status.HTTP_403_FORBIDDEN)
 
+        from sync_ai.assist_followup_worker import run_due_followups
+        followup_result = run_due_followups()
+
         calendar_result = sync_due_connections()
         travel_result = refresh_due_trip_monitors()
 
@@ -51,8 +54,6 @@ class CalendarRuntimeAPIView(APIView):
         qa_result = run_pending_sydney_qa()
         from sync_ai.assist_chief_views import refresh_due_sydney_property_review
         property_result = refresh_due_sydney_property_review()
-        from sync_ai.assist_followup_worker import run_due_followups
-        followup_result = run_due_followups()
         return Response(
             {
                 "ok": True,
