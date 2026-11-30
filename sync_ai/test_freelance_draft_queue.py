@@ -58,3 +58,18 @@ class FreelanceDraftQueueTests(TestCase):
         created = self.client.post(ROOT, {"job_id":"x","title":"Valid"}, format="json")
         self.client.force_authenticate(self.other)
         self.assertEqual(self.client.post(ROOT+created.data["request"]["id"]+"/", {"decision":"archive"}, format="json").status_code, 403)
+
+    def test_background_worker_prepares_internal_checklist_once(self):
+        from sync_ai.management.commands.freelance_ops_internal_worker import run_batch
+        self.client.force_authenticate(self.founder)
+        response = self.client.post(ROOT, {"job_id":"job42","title":"Etsy store listing cleanup"}, format="json")
+        self.assertEqual(response.status_code, 201)
+        with override_settings(FREELANCE_PILOT_USER_ID=str(self.founder.pk)):
+            self.assertEqual(run_batch(3), 1)
+            self.assertEqual(run_batch(3), 0)
+        result = self.client.get(ROOT).data["requests"][0]
+        self.assertEqual(result["status"], "CHECKLIST_PREPARED")
+        self.assertGreaterEqual(len(result["checklist"]), 4)
+        self.assertFalse(result["external_execution_allowed"])
+        self.assertEqual(AuditLog.objects.filter(actor=self.founder, action="freelance.ops.internal_checklist_prepared").count(), 1)
+        self.assertEqual(self.client.post(ROOT+result["id"]+"/", {"decision":"archive"}, format="json").status_code, 200)
