@@ -12,7 +12,11 @@ freelance_test_run=false
 if [[ "${FREELANCE_SYNTHETIC_WORKER_ENABLED:-false}" == "true" && -n "${FREELANCE_SYNTHETIC_PILOT_JOB_ID:-}" ]]; then
   freelance_test_run=true
 fi
-if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" && "$sync_assist_run" != "true" && "$freelance_test_run" != "true" ]]; then
+freelance_ops_run=false
+if [[ "${FREELANCE_OPS_INTERNAL_WORKER_ENABLED:-false}" == "true" ]]; then
+  freelance_ops_run=true
+fi
+if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" && "$sync_assist_run" != "true" && "$freelance_test_run" != "true" && "$freelance_ops_run" != "true" ]]; then
   echo "All scheduled workers disabled (no jobs executed)."
   exit 0
 fi
@@ -68,6 +72,12 @@ fi
 # Keep this separate from the primary Sync Assist task execution.
 if [[ "$freelance_test_run" == "true" ]]; then
   python manage.py freelance_synthetic_worker --once --max-jobs 1 --job-id "$FREELANCE_SYNTHETIC_PILOT_JOB_ID"
+fi
+
+# Independent zero-cost founder-only freelance checklist worker.
+# No Upwork auth or proposal submission is possible in this command.
+if [[ "$freelance_ops_run" == "true" ]]; then
+  python manage.py freelance_ops_internal_worker --once --max-jobs 3
 fi
 
 # Run the separate SYNC Assist worker only if its own gates are enabled.
