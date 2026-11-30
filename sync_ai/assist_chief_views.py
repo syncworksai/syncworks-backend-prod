@@ -530,6 +530,11 @@ class JarvisChiefExecutionView(APIView):
         if command=="run_next_followup":
             from .assist_followup_worker import run_user_followup
             return Response(run_user_followup(request.user))
+        if command=="read_followup_email":
+            from .assist_followup_worker import read_saved_followup_messages
+            key=request.data.get("key")
+            if not isinstance(key,str): return Response({"detail":"Choose a tracked contact."},status=400)
+            return Response(read_saved_followup_messages(request.user,key))
         if command=="finance_followup_evidence":
             from .assist_followup_worker import followup_evidence
             items=followup_evidence(request.user)["items"]
