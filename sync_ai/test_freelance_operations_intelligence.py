@@ -9,7 +9,7 @@ ROOT = "/api/v1/sync-ai/freelance/pilot/operations-intelligence/"
 class FreelanceOperationsIntelligenceTests(TestCase):
     def setUp(self):
         User = get_user_model()
-        self.founder = User.objects.create_user(username="ops-founder", email="founder@example.com", password="x")
+        self.founder = User.objects.create_user(username="ops-founder", email="jacoblord7@outlook.com", password="x")
         self.founder.email_verified = True
         self.founder.save(update_fields=["email_verified"])
         self.other = User.objects.create_user(username="ops-other", email="other@example.com", password="x")
