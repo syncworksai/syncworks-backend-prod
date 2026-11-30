@@ -51,6 +51,8 @@ class CalendarRuntimeAPIView(APIView):
         qa_result = run_pending_sydney_qa()
         from sync_ai.assist_chief_views import refresh_due_sydney_property_review
         property_result = refresh_due_sydney_property_review()
+        from sync_ai.assist_followup_worker import run_due_followups
+        followup_result = run_due_followups()
         return Response(
             {
                 "ok": True,
@@ -64,5 +66,6 @@ class CalendarRuntimeAPIView(APIView):
                 "sydney_daily_review": daily_result,
                 "sydney_qa": qa_result,
                 "sydney_property": property_result,
+                "sydney_followups": followup_result,
             }
         )
