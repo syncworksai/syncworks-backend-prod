@@ -1,4 +1,5 @@
 from .freelance_operations_intelligence import FreelanceOperationsIntelligenceView
+from .freelance_draft_queue import FreelanceDraftRequestsView, FreelanceDraftRequestDetailView
 from .freelance_synthetic_preview import FreelanceSyntheticPreviewView
 from .assist_property_portfolio import PropertyLinkAllView, PropertyPortfolioBriefView
 from .freelance_inline_test_views import FreelanceSyntheticInlineTestView
@@ -59,6 +60,8 @@ from .workflow_intake import SyncWorkflowIntakePreviewView, SyncWorkflowPMWorkOr
 from .voice_views import SyncVoiceStatusView, SyncVoiceSynthesizeView
 
 urlpatterns = [
+    path("freelance/pilot/draft-requests/", FreelanceDraftRequestsView.as_view(), name="freelance-draft-requests"),
+    path("freelance/pilot/draft-requests/<uuid:request_id>/", FreelanceDraftRequestDetailView.as_view(), name="freelance-draft-request-detail"),
     path("freelance/pilot/operations-intelligence/", FreelanceOperationsIntelligenceView.as_view(), name="freelance-operations-intelligence"),
     path('freelance/pilot/synthetic-jobs/<uuid:job_id>/preview/', FreelanceSyntheticPreviewView.as_view(), name='freelance-synthetic-preview'),
     path('freelance/pilot/synthetic-jobs/<uuid:job_id>/run-test/', FreelanceSyntheticInlineTestView.as_view(), name='freelance-synthetic-inline-test'),
