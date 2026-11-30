@@ -20,8 +20,8 @@ class TeamConfigurationTests(APITestCase):
     def test_defaults_and_persistence(self):
         response = self.client.get(URL)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.data["employees"]), 10)
-        self.assertEqual(response.data["employees"][0]["name"], "Victoria")
+        self.assertEqual(len(response.data["employees"]), 12)
+        self.assertEqual(response.data["employees"][0]["name"], "Sydney")
         employees = [
             {"id": e["id"], "name": "Alex" if e["id"] == "executive-female" else e["name"], "role": e["role"]}
             for e in response.data["employees"]
@@ -57,10 +57,10 @@ class TeamConfigurationTests(APITestCase):
             "finance-manager":{"name":"Finance Analyst","photo":"/jarvis-avatars/william.jpeg"},
         }})
         by_role={e["role"]:e for e in self.client.get(URL).data["employees"]}
-        self.assertEqual(by_role["SALES_MANAGER"]["name"],"Scarlett")
+        self.assertEqual(by_role["SALES_MANAGER"]["name"],"Olivia")
         self.assertEqual(by_role["RESEARCH_ANALYST"]["name"],"Sophia")
-        self.assertEqual(by_role["FINANCE_MANAGER"]["name"],"Charlotte")
-        self.assertEqual(by_role["SALES_MANAGER"]["photo"],"/jarvis-avatars/Scarlett.png")
+        self.assertEqual(by_role["FINANCE_MANAGER"]["name"],"Whitney")
+        self.assertEqual(by_role["SALES_MANAGER"]["photo"],"/jarvis-avatars/Charlotte.png")
         AuditLog.objects.create(actor=self.owner, action="sync_assist.team.config_updated", metadata={"employees":{
             "executive-male":{"name":"My Custom Name","photo":"/jarvis-avatars/elizabeth.jpeg"},
         }})
