@@ -16,12 +16,13 @@ from .freelance_pilot_views import FounderFreelancePermission, FreelanceThrottle
 
 CREATED = "freelance.ops.draft_requested"
 ARCHIVED = "freelance.ops.draft_archived"
+PREPARED = "freelance.ops.internal_checklist_prepared"
 MAX_REQUESTS = 75
 
 
 def _records(user):
     records = {}
-    qs = AuditLog.objects.filter(actor=user, action__in=(CREATED, ARCHIVED)).order_by("id")
+    qs = AuditLog.objects.filter(actor=user, action__in=(CREATED, ARCHIVED, PREPARED)).order_by("id")
     for entry in qs:
         data = entry.metadata or {}
         key = data.get("request_id")
@@ -34,6 +35,11 @@ def _records(user):
                 "created_at": entry.created_at.isoformat(), "updated_at": entry.created_at.isoformat(),
                 "external_execution_allowed": False,
             }
+        elif entry.action == PREPARED and key in records and records[key]["status"] == "DRAFT_REQUESTED":
+            records[key]["status"] = "CHECKLIST_PREPARED"
+            records[key]["checklist"] = data.get("checklist") or []
+            records[key]["notice"] = "Internal preparation checklist only; not a verified proposal."
+            records[key]["updated_at"] = entry.created_at.isoformat()
         elif entry.action == ARCHIVED and key in records:
             records[key]["status"] = "ARCHIVED"
             records[key]["updated_at"] = entry.created_at.isoformat()
@@ -71,7 +77,7 @@ class FreelanceDraftRequestsView(APIView):
             # Per-founder lock prevents accidental duplicate active draft requests.
             type(request.user).objects.select_for_update().get(pk=request.user.pk)
             records = _records(request.user)
-            active = next((r for r in records if r["job_id"] == job_id and r["status"] == "DRAFT_REQUESTED"), None)
+            active = next((r for r in records if r["job_id"] == job_id and r["status"] in {"DRAFT_REQUESTED", "CHECKLIST_PREPARED"}), None)
             if active:
                 return Response({"created": False, "request": active, "requests": records}, status=200)
             if AuditLog.objects.filter(actor=request.user, action=CREATED).count() >= MAX_REQUESTS:
