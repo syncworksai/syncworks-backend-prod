@@ -94,7 +94,7 @@ def followup_evidence(user):
     for task in open_tasks(user).order_by("id")[:30]:
         receipt=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk).order_by("-id").first()
         result.append({"key":task.metadata.get("sydney_action_key","").split(":",1)[-1],"title":task.title,"role":task.metadata.get("assigned_role"),"status":task.metadata.get("execution_status","PENDING"),"checked_at":task.metadata.get("last_checked_at"),"evidence":{k:v for k,v in receipt.metadata.items() if k!="seen_ids"} if receipt else None})
-    return {"items":result}
+    return {"items":result,"roxana_guidance":roxana_guidance(user)}
 
 
 def read_saved_followup_messages(user, key):
@@ -132,3 +132,34 @@ def read_saved_followup_messages(user, key):
         except Exception:
             logging.getLogger(__name__).exception("Saved follow-up message read failed")
     return {"messages":results,"reason":"" if results else "The saved email could not be retrieved from Outlook."}
+
+
+ROXANA_GUIDANCE="sync_assist.roxana.owner_guidance"
+
+def roxana_guidance(user):
+    row=AuditLog.objects.filter(actor=user,action=ROXANA_GUIDANCE).order_by("-id").first()
+    return row.metadata if row else None
+
+def record_roxana_guidance(user):
+    """Explicit owner confirmation; never creates a portal identity or fabricates email."""
+    from pm_workspace.models import PMProperty, PMTenant
+    if not _pilot(user): return {"saved":False,"reason":"Not authorized."}
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        props=list(PMProperty.objects.select_for_update().filter(workspace__owner=user,workspace__is_active=True,address__icontains="3380 Roxana")[:2])
+        if len(props)!=1: return {"saved":False,"reason":"I couldn't identify a unique property at 3380 Roxana Road."}
+        prop=props[0]
+        from django.db.models import Q
+        candidates=list(PMTenant.objects.select_for_update().filter(workspace=prop.workspace,last_name__iexact="English").filter(Q(first_name__iexact="Tonya")|Q(first_name__iexact="Kutonya")).exclude(status="INACTIVE")[:3])
+        linked=list(PMTenant.objects.select_for_update().filter(workspace=prop.workspace,property=prop).exclude(status="INACTIVE")[:3])
+        tenant=None
+        if len(candidates)==1 and candidates[0].property_id in (None,prop.pk) and all(t.pk==candidates[0].pk for t in linked):
+            tenant=candidates[0]
+            if tenant.property_id!=prop.pk:
+                tenant.property=prop
+                tenant.property_name=prop.name
+                tenant.save(update_fields=["property","property_name","updated_at"])
+        guidance={"property_id":prop.pk,"resident_name":"Tonya English","tenant_id":tenant.pk if tenant else None,"resident_confirmed_by_owner":True,"inspection_date":"2026-12-08","inspection_window":"12:00 PM–5:00 PM America/Chicago","inspection_source":"owner-provided inspection correspondence","inspector":"Joshua Stroud","inspector_phone":"334-734-9463","portal_invitation_sent":False,"abatement_resolved":False}
+        if roxana_guidance(user)!=guidance:
+            AuditLog.objects.create(actor=user,action=ROXANA_GUIDANCE,metadata=guidance)
+        return {"saved":True,**guidance,"reason":"" if tenant else "Resident association saved internally; no unique eligible tenant record could be linked. A verified tenant email is needed if a new PM tenant record must be created."}
