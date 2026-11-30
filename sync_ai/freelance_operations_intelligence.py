@@ -38,7 +38,7 @@ def assess(row):
         raise ValueError("Each job needs a safe job_id (1–72 alphanumeric characters).")
     if not isinstance(title, str) or not 1 <= len(title.strip()) <= 160:
         raise ValueError("Each job needs a title of 1–160 characters.")
-    if category not in CATEGORIES or competition not in TIERS:
+    if not isinstance(category, str) or not isinstance(competition, str) or category not in CATEGORIES or competition not in TIERS:
         raise ValueError("Unknown job category or proposal competition.")
     for name in ("payment_verified", "scope_clear", "client_has_hires", "human_performance_required"):
         if name in row and type(row[name]) is not bool:
