@@ -1,0 +1,85 @@
+"""Founder-only follow-up evidence. No mail sending or accounting writes."""
+from datetime import timedelta
+from collections import defaultdict
+import logging
+from django.db import transaction
+from django.contrib.auth import get_user_model
+from django.utils import timezone
+from personal_calendar.models import PersonalCalendarEvent
+from user_accounts.models import AuditLog
+from .assist_pilot_views import _pilot
+
+CLAIM="sync_assist.followup.claim"
+RECEIPT="sync_assist.followup.receipt"
+CONTACTS={"tiffany":"tiffany tolliver","inspection":"inspections@nanmckay.com","marcus":"mpoole@mhatoday.org"}
+
+def open_tasks(user):
+    return PersonalCalendarEvent.objects.filter(owner=user,status="ACTIVE",metadata__entity_type="TASK",metadata__sydney_action_key__startswith="followup:").exclude(metadata__task_status="DONE")
+
+def ledger_snapshot(user):
+    from pm_workspace.models import PMProperty, PMTenant, PMLedgerEntry
+    props=list(PMProperty.objects.filter(workspace__owner=user,workspace__is_active=True,address__icontains="roxana")[:2])
+    if len(props)!=1: return {"status":"BLOCKED","reason":"No unique Roxana property record."}
+    prop=props[0]
+    tenants=list(PMTenant.objects.filter(workspace=prop.workspace,property=prop).exclude(status="INACTIVE")[:2])
+    if len(tenants)!=1: return {"status":"BLOCKED","reason":"One active linked tenant record is required before the tenant ledger can be audited.","property_id":prop.pk}
+    rows=PMLedgerEntry.objects.filter(workspace=prop.workspace,tenant=tenants[0]).order_by("entry_date","id")
+    monthly=defaultdict(lambda:defaultdict(lambda:__import__("decimal").Decimal("0")))
+    for row in rows[:2000]:
+        # Recorded cash and charges only; category and payment source preserved.
+        key=row.entry_date.strftime("%Y-%m")
+        bucket=row.entry_type+" / "+(row.payment_method or "unspecified")+" / "+row.category
+        monthly[key][bucket]+=row.amount
+    return {"status":"REVIEW_REQUIRED","property_id":prop.pk,"entry_count":rows.count(),"months":{m:{k:str(v) for k,v in b.items()} for m,b in monthly.items()},"truncated":rows.count()>2000,"reason":"Recorded ledger only; compare with MHA, Adair and actual deposits before adjusting balances.","ledger_modified":False}
+
+def scan_followup(user, task):
+    from .assist_multi_mailbox_views import settings,snapshot,graph
+    key=task.metadata["sydney_action_key"].split(":",1)[1]
+    if key=="rent": return ledger_snapshot(user)
+    if key not in CONTACTS: return {"status":"PENDING","reason":"No automated execution handler for this objective yet."}
+    cfg=settings()
+    accounts=[a for a in snapshot(user) if a.get("email","").lower()==str(user.email).lower()]
+    if not cfg or len(accounts)!=1: return {"status":"BLOCKED","reason":"The primary Outlook mailbox is not uniquely connected in SyncWorks."}
+    term=CONTACTS[key]
+    data=graph(user,cfg,accounts[0]["account_id"],"/me/mailFolders/inbox/messages",params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,webLink"})
+    matches=[]
+    for m in data.get("value",[]):
+        sender=(m.get("from") or {}).get("emailAddress") or {}
+        address=str(sender.get("address") or "").lower()
+        name=str(sender.get("name") or "").lower()
+        if (address==term if "@" in term else term in name):
+            matches.append({"id":m.get("id"),"subject":str(m.get("subject") or "")[:180],"received_at":m.get("receivedDateTime"),"sender":address})
+    previous=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk,metadata__status="CHECKED").order_by("-id").first()
+    seen=set((previous.metadata or {}).get("seen_ids",[])) if previous else set()
+    fresh=[m for m in matches if m["id"] and m["id"] not in seen]
+    return {"status":"CHECKED","matches":matches[:20],"new_matches":len(fresh),"seen_ids":list(dict.fromkeys([m["id"] for m in matches if m["id"]]+list(seen)))[:300],"coverage":"Newest 100 Inbox messages only; not a complete mailbox search.","more_available":bool(data.get("@odata.nextLink"))}
+
+def run_due_followups():
+    ids=PersonalCalendarEvent.objects.filter(status="ACTIVE",metadata__sydney_action_key__startswith="followup:").exclude(metadata__task_status="DONE").order_by().values_list("owner_id",flat=True).distinct()[:20]
+    for user in get_user_model().objects.filter(pk__in=list(ids),is_active=True):
+        if not _pilot(user): continue
+        with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=user.pk)
+            task=next((t for t in open_tasks(user).order_by("id")[:30] if t.metadata.get("sydney_action_key","").split(":",1)[-1] in {*CONTACTS,"rent"} and not AuditLog.objects.filter(actor=user,action=CLAIM,metadata__task_id=t.pk,created_at__gte=timezone.now()-timedelta(hours=6)).exists()),None)
+            if not task: continue
+            AuditLog.objects.create(actor=user,action=CLAIM,metadata={"task_id":task.pk})
+        try:
+            result=scan_followup(user,task)
+        except Exception:
+            logging.getLogger(__name__).exception("Follow-up evidence check failed")
+            result={"status":"BLOCKED","reason":"Mailbox or ledger check failed; retry at next eligible check."}
+        with transaction.atomic():
+            row=PersonalCalendarEvent.objects.select_for_update().filter(pk=task.pk,owner=user).first()
+            if not row: return {"processed":0}
+            AuditLog.objects.create(actor=user,action=RECEIPT,metadata={"task_id":task.pk,**result})
+            row.metadata={**row.metadata,"execution_status":result["status"],"last_checked_at":timezone.now().isoformat()}
+            row.save(update_fields=["metadata","updated_at"])
+        return {"processed":1,"status":result["status"]}
+    return {"processed":0}
+
+def followup_evidence(user):
+    result=[]
+    for task in open_tasks(user).order_by("id")[:30]:
+        receipt=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk).order_by("-id").first()
+        result.append({"title":task.title,"role":task.metadata.get("assigned_role"),"status":task.metadata.get("execution_status","PENDING"),"checked_at":task.metadata.get("last_checked_at"),"evidence":{k:v for k,v in receipt.metadata.items() if k!="seen_ids"} if receipt else None})
+    return {"items":result}
