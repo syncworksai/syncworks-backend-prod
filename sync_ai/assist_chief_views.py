@@ -530,6 +530,9 @@ class JarvisChiefExecutionView(APIView):
         if command=="run_next_followup":
             from .assist_followup_worker import run_user_followup
             return Response(run_user_followup(request.user))
+        if command=="rerun_roxana_ledger":
+            from .assist_followup_worker import rerun_roxana_ledger
+            return Response(rerun_roxana_ledger(request.user))
         if command=="confirm_roxana_resident":
             from .assist_followup_worker import record_roxana_guidance
             return Response(record_roxana_guidance(request.user))
