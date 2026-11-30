@@ -11,7 +11,7 @@ from .assist_pilot_views import _pilot
 
 CLAIM="sync_assist.followup.claim"
 RECEIPT="sync_assist.followup.receipt"
-CONTACTS={"tiffany":"tiffany tolliver","inspection":"inspections@nanmckay.com","marcus":"mpoole@mhatoday.org"}
+CONTACTS={"tiffany":"tiffany tolliver","inspection":"inspections@nanmckay.com","marcus":"mpoole@mhatoday.org","ymca":"reply_ok@echo.newtonsoftware.com"}
 
 def open_tasks(user):
     return PersonalCalendarEvent.objects.filter(owner=user,status="ACTIVE",metadata__entity_type="TASK",metadata__sydney_action_key__startswith="followup:").exclude(metadata__task_status="DONE")
@@ -48,6 +48,7 @@ def scan_followup(user, task):
         address=str(sender.get("address") or "").lower()
         name=str(sender.get("name") or "").lower()
         if (address==term if "@" in term else term in name):
+            if key=="ymca" and not any(s in str(m.get("subject") or "").lower() for s in ("ymca","young men","athletics","greater montgomery")): continue
             matches.append({"id":m.get("id"),"subject":str(m.get("subject") or "")[:180],"received_at":m.get("receivedDateTime"),"sender":address})
     previous=AuditLog.objects.filter(actor=user,action=RECEIPT,metadata__task_id=task.pk,metadata__status="CHECKED").order_by("-id").first()
     seen=set((previous.metadata or {}).get("seen_ids",[])) if previous else set()
@@ -60,7 +61,7 @@ def run_user_followup(user):
     with transaction.atomic():
         get_user_model().objects.select_for_update().get(pk=user.pk)
         candidates=list(open_tasks(user).order_by("id")[:30])
-        order={"inspection":0,"rent":1,"marcus":2,"tiffany":3}
+        order={"inspection":0,"rent":1,"marcus":2,"tiffany":3,"ymca":4}
         candidates.sort(key=lambda t:order.get(t.metadata.get("sydney_action_key","").split(":",1)[-1],99))
         task=next((t for t in candidates if t.metadata.get("sydney_action_key","").split(":",1)[-1] in order and not AuditLog.objects.filter(actor=user,action=CLAIM,metadata__task_id=t.pk,created_at__gte=timezone.now()-timedelta(hours=6)).exists()),None)
         if not task: return {"processed":0,"reason":"No eligible check is due; recent attempts are rate limited."}
