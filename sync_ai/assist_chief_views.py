@@ -953,6 +953,7 @@ def refresh_due_sydney_property_review():
 
 
 FOLLOWUP_CATALOG={
+    "ymca":("Follow up on YMCA Vice President of Athletics application (Job 308)","CHIEF_OF_STAFF","/customer/tasks"),
     "tiffany":("Follow up on Tiffany Tolliver debt consolidation response","FINANCE_MANAGER","/customer/finance"),
     "inspection":("Follow up on Roxana Section 8 inspection correspondence","PROPERTY_MANAGER","/pm/properties"),
     "marcus":("Follow up on Marcus Poole correspondence regarding Roxana","PROPERTY_MANAGER","/pm/properties"),
