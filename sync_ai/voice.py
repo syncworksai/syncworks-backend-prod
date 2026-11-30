@@ -18,6 +18,7 @@ VOICE_ROLES = {
     "founder_chief": "ELEVENLABS_FOUNDER_CHIEF_VOICE_ID",
     "founder_property": "ELEVENLABS_FOUNDER_PROPERTY_VOICE_ID",
     "founder_qa": "ELEVENLABS_FOUNDER_QA_VOICE_ID",
+    "founder_finance": "ELEVENLABS_FOUNDER_FINANCE_VOICE_ID",
 }
 
 
@@ -49,6 +50,8 @@ def configured_voice_id(role: str = "sync") -> str:
         return "3F0Z2rlB8b72i7fhQVJ1"
     if role == "founder_property":
         return "6fLd3vCll0LutxnciLI8"
+    if role == "founder_finance":
+        return "NpLMBUIyEqztA0S4OsRV"
     if role == "founder_qa":
         return "hpp4J3VqNfWAUOO0d1Us"
     if role in {"sync", "forge"}:
