@@ -226,4 +226,49 @@ def roxana_accounting_report(user):
             else: other+=amount
         months.append({"month":month,"rent_charges":str(charges),"non_hap_rent_payments":str(payments),"hap_rent_payments":str(hap),"late_fee_charges":str(fees),"other_entries_unsigned_total":str(other),"late_fee_cap_review":fees>Decimal("100")})
     nov=next((m for m in months if m["month"]=="2026-11"),None)
-    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"entries":details,"november_candidates":[v for v in details if v["date"].startswith("2026-11") and v["type"]=="PAYMENT" and v["method"]!="HOUSING_AUTHORITY"],"note":"Payment-date grouping, not verified rent-month allocation. Non-HAP payments may include other sources. Other entries are not a balance. Inspect original categories, payment methods, references and memos before reclassification. No balance or fees posted."}
+    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"entries":details,"baseline":reconciliation_baseline(user),"november_candidates":[v for v in details if v["date"].startswith("2026-11") and v["type"]=="PAYMENT" and v["method"]!="HOUSING_AUTHORITY"],"note":"Payment-date grouping, not verified rent-month allocation. Non-HAP payments may include other sources. Other entries are not a balance. Inspect original categories, payment methods, references and memos before reclassification. No balance or fees posted."}
+
+
+RECON_BASELINE="sync_assist.pm.recon_baseline"
+
+def save_reconciliation_baseline(user, payload):
+    """Store owner-supplied reconciliation evidence separately from posted ledger."""
+    from decimal import Decimal, InvalidOperation
+    from datetime import date
+    if not _pilot(user): return {"saved":False,"reason":"Not authorized."}
+    guidance=roxana_guidance(user) or {}
+    if not guidance.get("tenant_id"): return {"saved":False,"reason":"No linked tenant."}
+    try:
+        raw=payload.get("months")
+        if not isinstance(raw,list) or not 1<=len(raw)<=24: raise ValueError()
+        months=[]
+        for item in raw:
+            month=str(item["month"])
+            if date.fromisoformat(month+"-01").strftime("%Y-%m")!=month: raise ValueError()
+            amounts={}
+            for k in ("tenant_due","recorded_paid","non_tenant_paid"):
+                n=Decimal(str(item[k]))
+                if not n.is_finite() or n<0 or n>100000 or n!=n.quantize(Decimal(".01")): raise ValueError()
+                amounts[k]=str(n.quantize(Decimal(".01")))
+            if Decimal(amounts["non_tenant_paid"])>Decimal(amounts["recorded_paid"]): raise ValueError()
+            months.append({"month":month,**amounts})
+        if len({m["month"] for m in months})!=len(months): raise ValueError()
+    except (KeyError,TypeError,ValueError,InvalidOperation,AttributeError):
+        return {"saved":False,"reason":"Invalid monthly evidence."}
+    facts={"tenant_id":guidance["tenant_id"],"property_id":guidance["property_id"],"months":sorted(months,key=lambda m:m["month"]),"source":"owner spreadsheet; provisional mixed payment allocations","posted":False}
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        latest=AuditLog.objects.filter(actor=user,action=RECON_BASELINE).order_by("-id").first()
+        if not latest or latest.metadata!=facts: AuditLog.objects.create(actor=user,action=RECON_BASELINE,metadata=facts)
+    return {"saved":True,**reconciliation_baseline(user)}
+
+def reconciliation_baseline(user):
+    from decimal import Decimal
+    if not _pilot(user): return {}
+    row=AuditLog.objects.filter(actor=user,action=RECON_BASELINE).order_by("-id").first()
+    guidance=roxana_guidance(user) or {}
+    if not row or row.metadata.get("tenant_id")!=guidance.get("tenant_id"): return {}
+    months=row.metadata["months"]
+    due=sum(Decimal(m["tenant_due"]) for m in months)
+    paid=sum(Decimal(m["recorded_paid"])-Decimal(m["non_tenant_paid"]) for m in months)
+    return {"months":months,"tenant_due":str(due),"provisional_credits":str(paid),"provisional_balance":str(due-paid),"status":"PROVISIONAL","note":"Owner spreadsheet evidence only; verify mixed payments, rent allocation and actual receipts. Excludes fees. Not posted or tenant-facing."}
