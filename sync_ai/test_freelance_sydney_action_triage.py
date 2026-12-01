@@ -49,6 +49,13 @@ class FreelanceSydneyActionTriageTests(TestCase):
         ])
         self.assertEqual(rows[0]["priority"], 100)
         self.assertEqual(rows[0]["external_actions_taken"], 0)
+        card = rows[0]["action_card"]
+        self.assertEqual(card["prompt"], "Would you like me to respond?")
+        self.assertIsNone(card["message_body"])
+        self.assertFalse(card["send_enabled"])
+        self.assertTrue(card["send_requires_approval"])
+        self.assertEqual(card["message_source"], "PROVIDER_NOT_CONNECTED")
+        self.assertIsNone(rows[1]["action_card"])
         self.assertTrue(any("17 Connects" in w for w in rows[1]["warnings"]))
         self.assertEqual(response.data["model_calls"], 0)
 
