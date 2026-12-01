@@ -215,18 +215,41 @@ def roxana_accounting_report(user):
     details=[{"id":str(v.pk),"date":v.entry_date.isoformat(),"type":v.entry_type,"category":v.category,"method":v.payment_method,"amount":str(v.amount),"reference":v.reference[:180],"memo":v.memo[:500]} for v in rows]
     months=[]
     for month,buckets in sorted(result["months"].items()):
-        charges=Decimal("0"); payments=Decimal("0"); hap=Decimal("0"); other=Decimal("0"); fees=Decimal("0")
+        charges=Decimal("0"); tenant_charges=Decimal("0"); housing_charges=Decimal("0")
+        payments=Decimal("0"); hap=Decimal("0"); other=Decimal("0"); fees=Decimal("0")
         for label,value in buckets.items():
             kind,method,category=label.split(" / ",2)
+            kind,method,category=kind.upper(),method.upper(),category.upper()
             amount=Decimal(value)
-            if kind=="CHARGE" and category.upper()=="RENT": charges+=amount
-            elif kind=="CHARGE" and "LATE" in category.upper(): fees+=amount
-            elif kind=="PAYMENT" and category.upper()=="RENT" and method=="HOUSING_AUTHORITY": hap+=amount
-            elif kind=="PAYMENT" and category.upper()=="RENT": payments+=amount
+            if kind in ("CHARGE","CREDIT") and category in ("RENT","RENT_TENANT","RENT_HOUSING"):
+                net=amount if kind=="CHARGE" else -amount
+                charges+=net
+                if category=="RENT_HOUSING": housing_charges+=net
+                else: tenant_charges+=net
+            elif kind in ("CHARGE","CREDIT") and category=="LATE_FEE": fees+=amount if kind=="CHARGE" else -amount
+            elif kind=="PAYMENT" and category in ("RENT","RENT_TENANT","RENT_HOUSING"):
+                if category=="RENT_HOUSING" or method=="HOUSING_AUTHORITY": hap+=amount
+                else: payments+=amount
             else: other+=amount
-        months.append({"month":month,"rent_charges":str(charges),"non_hap_rent_payments":str(payments),"hap_rent_payments":str(hap),"late_fee_charges":str(fees),"other_entries_unsigned_total":str(other),"late_fee_cap_review":fees>Decimal("100")})
+        months.append({"month":month,"rent_charges":str(charges),"tenant_rent_net":str(tenant_charges),"housing_rent_net":str(housing_charges),"non_hap_rent_payments":str(payments),"hap_rent_payments":str(hap),"late_fee_charges":str(fees),"other_entries_unsigned_total":str(other),"late_fee_cap_review":fees>Decimal("100")})
+    baseline=reconciliation_baseline(user)
+    posted_by_month={m["month"]:m for m in months}
+    discrepancies=[]
+    for expected in baseline.get("months",[]):
+        month=expected["month"]
+        posted=posted_by_month.get(month,{})
+        due=Decimal(expected["tenant_due"])
+        paid=Decimal(expected["recorded_paid"])-Decimal(expected["non_tenant_paid"])
+        # February opening balance already deducts both known former-manager payments.
+        opening=month=="2026-02" and any(v["date"].startswith(month) and "OPENING" in v["reference"] and v["type"]=="CHARGE" for v in details)
+        if opening:
+            due-=paid
+            paid=Decimal("0")
+        charge_gap=due-Decimal(posted.get("tenant_rent_net","0"))
+        payment_gap=paid-Decimal(posted.get("non_hap_rent_payments","0"))
+        if charge_gap or payment_gap: discrepancies.append({"month":month,"tenant_charge_difference":str(charge_gap),"tenant_payment_difference":str(payment_gap),"note":"Compare against owner evidence before posting; receipt month may differ from rent month."})
     nov=next((m for m in months if m["month"]=="2026-11"),None)
-    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"entries":details,"baseline":reconciliation_baseline(user),"november_candidates":[v for v in details if v["date"].startswith("2026-11") and v["type"]=="PAYMENT" and v["method"]!="HOUSING_AUTHORITY"],"note":"Payment-date grouping, not verified rent-month allocation. Non-HAP payments may include other sources. Other entries are not a balance. Inspect original categories, payment methods, references and memos before reclassification. No balance or fees posted."}
+    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"entries":details,"baseline":baseline,"discrepancies":discrepancies,"november_candidates":[v for v in details if v["date"].startswith("2026-11") and v["type"]=="PAYMENT" and v["method"]!="HOUSING_AUTHORITY"],"note":"Net rent charges include rent credits; legacy RENT is provisionally attributed to tenant unless explicitly housing assistance. Payment-date grouping is not verified rent-month allocation. Other entries are not a balance. No balance or fees posted."}
 
 
 RECON_BASELINE="sync_assist.pm.recon_baseline"
