@@ -206,6 +206,13 @@ def roxana_accounting_report(user):
     if result.get("status")!="REVIEW_REQUIRED": return result
     row=AuditLog.objects.filter(actor=user,action=ROXANA_ACCOUNTING).order_by("-id").first()
     facts=row.metadata if row else {}
+    # Keep original categories visible instead of guessing which entries count as rent.
+    from pm_workspace.models import PMLedgerEntry, PMTenant
+    tenants=list(PMTenant.objects.filter(workspace__owner=user,property_id=result["property_id"]).exclude(status="INACTIVE")[:2])
+    if len(tenants)!=1: return {"status":"BLOCKED","reason":"Tenant association changed during review."}
+    tenant=tenants[0]
+    rows=list(PMLedgerEntry.objects.filter(workspace=tenant.workspace,tenant=tenant).order_by("entry_date","id")[:2000])
+    details=[{"id":str(v.pk),"date":v.entry_date.isoformat(),"type":v.entry_type,"category":v.category,"method":v.payment_method,"amount":str(v.amount),"reference":v.reference[:180],"memo":v.memo[:500]} for v in rows]
     months=[]
     for month,buckets in sorted(result["months"].items()):
         charges=Decimal("0"); payments=Decimal("0"); hap=Decimal("0"); other=Decimal("0"); fees=Decimal("0")
@@ -219,4 +226,4 @@ def roxana_accounting_report(user):
             else: other+=amount
         months.append({"month":month,"rent_charges":str(charges),"non_hap_rent_payments":str(payments),"hap_rent_payments":str(hap),"late_fee_charges":str(fees),"other_entries_unsigned_total":str(other),"late_fee_cap_review":fees>Decimal("100")})
     nov=next((m for m in months if m["month"]=="2026-11"),None)
-    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"note":"Payment-date grouping, not verified rent-month allocation. Non-HAP payments may include other sources. No balance or fees posted."}
+    return {"status":"REVIEW_REQUIRED","entry_count":result["entry_count"],"months":months,"owner_facts":facts,"november_difference":str(Decimal(facts["november_2026_tenant_paid"])-Decimal(nov["non_hap_rent_payments"] if nov else "0")) if facts else None,"truncated":result["truncated"],"entries":details,"november_candidates":[v for v in details if v["date"].startswith("2026-11") and v["type"]=="PAYMENT" and v["method"]!="HOUSING_AUTHORITY"],"note":"Payment-date grouping, not verified rent-month allocation. Non-HAP payments may include other sources. Other entries are not a balance. Inspect original categories, payment methods, references and memos before reclassification. No balance or fees posted."}
