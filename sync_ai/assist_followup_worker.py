@@ -35,6 +35,31 @@ def ledger_snapshot(user):
         monthly[key][bucket]+=row.amount
     return {"status":"REVIEW_REQUIRED","property_id":prop.pk,"entry_count":rows.count(),"months":{m:{k:str(v) for k,v in b.items()} for m,b in monthly.items()},"truncated":rows.count()>2000,"reason":"Recorded ledger only; compare with MHA, Adair and actual deposits before adjusting balances.","ledger_modified":False}
 
+def read_recent_mail(user, cfg, account_id):
+    """Bounded shared mailbox snapshot; validate Graph pagination URLs."""
+    from urllib.parse import urlsplit
+    from .assist_multi_mailbox_views import graph
+    route="/me/mailFolders/inbox/messages"
+    params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,webLink,bodyPreview"}
+    data=graph(user,cfg,account_id,route,params=params)
+    messages=list(data.get("value",[]))
+    pages=1
+    link=data.get("@odata.nextLink")
+    while link and pages<3:
+        parsed=urlsplit(link)
+        if parsed.scheme!="https" or parsed.netloc!="graph.microsoft.com" or parsed.path.lower()!="/v1.0/me/mailfolders/inbox/messages":
+            break
+        try:
+            data=graph(user,cfg,account_id,parsed.path[len("/v1.0"):]+("?" + parsed.query if parsed.query else ""))
+        except Exception:
+            logging.getLogger(__name__).warning("Additional inbox page unavailable")
+            break
+        messages.extend(data.get("value",[]))
+        pages+=1
+        link=data.get("@odata.nextLink")
+    return {"value":messages,"@odata.nextLink":link,"coverage":"Checked "+str(len(messages))+" recent Inbox messages across "+str(pages)+" page(s); not a full mailbox search."}
+
+
 def scan_followup(user, task):
     from .assist_multi_mailbox_views import settings,snapshot,graph
     key=task.metadata["sydney_action_key"].split(":",1)[1]
@@ -308,7 +333,7 @@ def executive_inbox_highlights(user):
     if not cfg or len(accounts)!=1:
         return {"status":"BLOCKED","reason":"Primary Outlook connection unavailable."}
     try:
-        data=graph(user,cfg,accounts[0]["account_id"],"/me/mailFolders/inbox/messages",params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,bodyPreview"})
+        data=read_recent_mail(user,cfg,accounts[0]["account_id"])
     except Exception:
         logging.getLogger(__name__).exception("Executive inbox highlights failed")
         return {"status":"BLOCKED","reason":"Recent inbox highlights could not be retrieved."}
@@ -318,10 +343,11 @@ def executive_inbox_highlights(user):
         address=str(sender.get("address") or "").lower()
         name=str(sender.get("name") or "")
         normalized="".join(ch for ch in name.lower() if ch.isalnum())
-        key="dakeesha" if any(n in normalized for n in ("dakeeshanorman","dakeshanorman","dakeeshanorman")) else "upwork" if address.rsplit("@",1)[-1]=="upwork.com" or address.rsplit("@",1)[-1].endswith(".upwork.com") else None
+        localpart="".join(ch for ch in address.split("@",1)[0] if ch.isalnum())
+        key="dakeesha" if any(n in normalized or n in localpart for n in ("dakeeshanorman","dakeshanorman","dakeishanorman","dakeeshanorm","dakeshanorm")) else "upwork" if address.rsplit("@",1)[-1]=="upwork.com" or address.rsplit("@",1)[-1].endswith(".upwork.com") else None
         if key and len(groups[key])<5:
             groups[key].append({"subject":str(m.get("subject") or "")[:180],"sender":name or address,"received_at":m.get("receivedDateTime"),"preview":str(m.get("bodyPreview") or "")[:600]})
-    return {"status":"CHECKED","checked_at":timezone.now().isoformat(),"groups":groups,"coverage":"Newest 100 Inbox messages; email notifications only, not live Upwork account status."}
+    return {"status":"CHECKED","checked_at":timezone.now().isoformat(),"groups":groups,"coverage":data["coverage"]+" Upwork email notifications only, not live account status."}
 
 
 def executive_correspondence_review(user, keys=None):
