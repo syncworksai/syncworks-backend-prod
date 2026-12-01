@@ -58,15 +58,17 @@ def scan_followup(user, task):
     fresh=[m for m in matches if m["id"] and m["id"] not in seen]
     return {"status":"CHECKED","matches":matches[:20],"new_matches":len(fresh),"seen_ids":list(dict.fromkeys([m["id"] for m in matches if m["id"]]+list(seen)))[:300],"coverage":"Newest 100 Inbox messages only; not a complete mailbox search.","more_available":bool(data.get("@odata.nextLink"))}
 
-def run_user_followup(user):
+def run_user_followup(user, keys=None):
     """Execute one due read-only check, shared by the scheduler and owner request."""
     if not _pilot(user): return {"processed":0,"reason":"Not authorized."}
     with transaction.atomic():
         get_user_model().objects.select_for_update().get(pk=user.pk)
         candidates=list(open_tasks(user).order_by("id")[:30])
+        if keys is not None:
+            candidates=[t for t in candidates if t.metadata.get("sydney_action_key","").split(":",1)[-1] in keys]
         order={"inspection":0,"rent":1,"marcus":2,"tiffany":3,"ymca":4}
         candidates.sort(key=lambda t:order.get(t.metadata.get("sydney_action_key","").split(":",1)[-1],99))
-        task=next((t for t in candidates if t.metadata.get("sydney_action_key","").split(":",1)[-1] in order and not AuditLog.objects.filter(actor=user,action=CLAIM,metadata__task_id=t.pk,created_at__gte=timezone.now()-timedelta(hours=6)).exists()),None)
+        task=next((t for t in candidates if t.metadata.get("sydney_action_key","").split(":",1)[-1] in order and not AuditLog.objects.filter(actor=user,action=CLAIM,metadata__task_id=t.pk,created_at__gte=timezone.now()-timedelta(hours=1)).exists()),None)
         if not task: return {"processed":0,"reason":"No eligible check is due; recent attempts are rate limited."}
         AuditLog.objects.create(actor=user,action=CLAIM,metadata={"task_id":task.pk})
     try:
@@ -295,3 +297,48 @@ def reconciliation_baseline(user):
     due=sum(Decimal(m["tenant_due"]) for m in months)
     paid=sum(Decimal(m["recorded_paid"])-Decimal(m["non_tenant_paid"]) for m in months)
     return {"months":months,"tenant_due":str(due),"provisional_credits":str(paid),"provisional_balance":str(due-paid),"status":"PROVISIONAL","note":"Owner spreadsheet evidence only; verify mixed payments, rent allocation and actual receipts. Excludes fees. Not posted or tenant-facing."}
+
+def executive_correspondence_review(user, keys=None):
+    """Bounded owner-only review. Never sends email or calls a model."""
+    if not _pilot(user):
+        return {"status":"BLOCKED","reason":"Not authorized.","items":[]}
+    allowed=("inspection","tiffany","marcus")
+    keys=tuple(k for k in allowed if keys is None or k in keys)
+    results=[]
+    for key in keys:
+        result=run_user_followup(user, keys=(key,))
+        results.append({"key":key,**result})
+    evidence=followup_evidence(user)
+    return {"results":results,"items":[t for t in evidence["items"] if t["key"] in keys],
+            "coverage":"Tracked Outlook inbox checks, not ticket messages. Recent attempts may be reused.",
+            "model_calls":0,"emails_sent":0}
+
+
+REVIEW_CLAIM="sync_assist.chief.correspondence_review.claim"
+REVIEW_RECEIPT="sync_assist.chief.correspondence_review.receipt"
+
+
+def run_due_executive_correspondence_review(user):
+    """One review per local morning, midday and evening; existing open tasks are opt-in."""
+    from zoneinfo import ZoneInfo
+    if not _pilot(user) or not open_tasks(user).filter(metadata__sydney_action_key__in=["followup:inspection","followup:tiffany","followup:marcus"]).exists():
+        return {"processed":0}
+    now=timezone.now().astimezone(ZoneInfo("America/Chicago"))
+    minute=now.hour*60+now.minute
+    slot=next((name for start,name in [(19*60,"evening"),(12*60,"midday"),(7*60+30,"morning")] if start<=minute<start+60),None)
+    if not slot:
+        return {"processed":0}
+    key=now.date().isoformat()+":"+slot
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        if AuditLog.objects.filter(actor=user,action=REVIEW_CLAIM,metadata__slot=key).exists():
+            return {"processed":0}
+        AuditLog.objects.create(actor=user,action=REVIEW_CLAIM,metadata={"slot":key})
+    try:
+        report=executive_correspondence_review(user)
+        AuditLog.objects.create(actor=user,action=REVIEW_RECEIPT,metadata={"slot":key,"report":report})
+        return {"processed":1,"slot":key}
+    except Exception:
+        logging.getLogger(__name__).exception("Scheduled executive correspondence review failed")
+        AuditLog.objects.create(actor=user,action=REVIEW_RECEIPT,metadata={"slot":key,"status":"BLOCKED"})
+        return {"processed":1,"slot":key,"status":"BLOCKED"}
