@@ -323,6 +323,35 @@ def reconciliation_baseline(user):
     paid=sum(Decimal(m["recorded_paid"])-Decimal(m["non_tenant_paid"]) for m in months)
     return {"months":months,"tenant_due":str(due),"provisional_credits":str(paid),"provisional_balance":str(due-paid),"status":"PROVISIONAL","note":"Owner spreadsheet evidence only; verify mixed payments, rent allocation and actual receipts. Excludes fees. Not posted or tenant-facing."}
 
+def christy_inbox_review(messages):
+    """Conservative metadata-only triage. Never moves, deletes or marks mail read."""
+    from collections import Counter
+    import re
+    counts=Counter()
+    review=[]
+    for m in messages:
+        sender=(m.get("from") or {}).get("emailAddress") or {}
+        address=str(sender.get("address") or "").lower()
+        name=str(sender.get("name") or "")
+        subject=str(m.get("subject") or "")
+        text=(name+" "+address+" "+subject).lower()
+        domain=address.rsplit("@",1)[-1]
+        if domain=="upwork.com" or domain.endswith(".upwork.com"):
+            category="Piper"
+        elif re.search(r"nanmckay\.com|mhatoday\.org|roxana|section[ -]?8|housing authority|inspection|dake[eis]+sha.{0,3}norman",text):
+            category="Sarah"
+        elif re.search(r"tiffany.{0,3}tolliver|consolidation|loan|mortgage|statement|payment|invoice|receipt|security|verification|password|account alert|subscription|renewal",text):
+            category="Whitney or Christy"
+        elif re.search(r"newsletter|weekly digest|daily digest|unsubscribe|promotional offer|flash sale|% off",subject.lower()) and not re.search(r"^(re|fw|fwd):",subject.lower()):
+            category="Possible newsletter — review before archiving"
+        else:
+            category="Christy — unclassified"
+        counts[category]+=1
+        if category.startswith("Possible newsletter") and len(review)<20:
+            review.append({"sender":name or address,"subject":subject[:180],"received_at":m.get("receivedDateTime")})
+    return {"status":"PREVIEW","employee":"Christy","scanned":len(messages),"categories":dict(counts),"archive_candidates":review,"mailbox_changes":0,"note":"Classification preview only. Uncertain mail stays in Inbox; no deletion, moving, or marking as read."}
+
+
 def executive_inbox_highlights(user):
     """Read-only recent inbox highlights, independent of existing follow-up tasks."""
     from .assist_multi_mailbox_views import settings, snapshot, graph
@@ -347,7 +376,7 @@ def executive_inbox_highlights(user):
         key="dakeesha" if any(n in normalized or n in localpart for n in ("dakeeshanorman","dakeshanorman","dakeishanorman","dakeeshanorm","dakeshanorm")) else "upwork" if address.rsplit("@",1)[-1]=="upwork.com" or address.rsplit("@",1)[-1].endswith(".upwork.com") else None
         if key and len(groups[key])<5:
             groups[key].append({"subject":str(m.get("subject") or "")[:180],"sender":name or address,"received_at":m.get("receivedDateTime"),"preview":str(m.get("bodyPreview") or "")[:600]})
-    return {"status":"CHECKED","checked_at":timezone.now().isoformat(),"groups":groups,"coverage":data["coverage"]+" Upwork email notifications only, not live account status."}
+    return {"status":"CHECKED","checked_at":timezone.now().isoformat(),"groups":groups,"christy":christy_inbox_review(data.get("value",[])),"coverage":data["coverage"]+" Upwork email notifications only, not live account status."}
 
 
 def executive_correspondence_review(user, keys=None):
