@@ -125,8 +125,7 @@ class JarvisChiefBriefingView(APIView):
                 -(p.get("correspondence_count", 0)),
             ),
         )
-        sections=[
-            {"key":"today","title":"Today","headline":f"{len(tasks)} open tasks, {len(high)} high priority","items":[
+        # Piper reports only owner-recorded internal task outcomes and handoffs.\n        # Do not represent these as Upwork-verified updates or autonomous completion.\n        from .freelance_piper_handoffs import _read_handoffs as piper_handoffs\n        from .freelance_piper_task_workroom import _tasks as piper_tasks\n        piper_queue = [x for x in piper_handoffs(request.user) if x["status"] == "NEEDS_REVIEW"]\n        piper_current = piper_tasks(request.user)\n        sections=[\n            {"key":"today","title":"Today","headline":f"{len(tasks)} open tasks, {len(high)} high priority","items":[
                 {"title":x["title"],"source":x["source"],"category":x["category"],"next_action":x["action"]}
                 for x in tasks[:3]],"scope":"Owner tasks and selected SyncWorks records"},
             {"key":"cases","title":"Unresolved issues","headline":f"{len(open_cases)} unresolved case files ({len(priority_cases)} high priority)","items":[
@@ -149,6 +148,17 @@ class JarvisChiefBriefingView(APIView):
                           key=lambda pair: (pair[1]["priority"] != "HIGH", pair[0]["id"], pair[1]["category"])
                       )[:15]],
              "scope":"Suggested verification actions from owner-reviewed emails; no payment, inspection or resolution confirmed."},
+            {"key":"piper_freelance","title":"Piper · Freelance Operations",
+             "headline":f"{len(piper_queue)} handoffs awaiting Sydney review; {len([t for t in piper_current if t['status'] not in {'COMPLETED','CANCELLED'}])} internal tasks open",
+             "items":[{
+                "title":f"{h['client_label']} · {h['kind'].replace('_', ' ').title()}",
+                "source":"piper_owner_entered_internal_handoff",
+                "category":"BUSINESS",
+                "next_action":h["next_action"],
+                "priority":"HIGH" if h["priority"] >= 80 else "MEDIUM",
+                "detail_url":"/customer/freelance",
+             } for h in piper_queue[:5]],
+             "scope":"Founder-only manual metadata and owner-confirmed task outcomes. No Upwork authentication or external work verification."},
             {"key":"email","title":"Email","headline":"Outlook connected; open Mail Desk for an on-demand inbox brief" if outlook_connected else "Outlook is not connected inside SyncWorks","items":[],"scope":"Reviewed property email reference counts only; no direct mailbox scan"},
         ]
         # Reuse the existing owner-scoped daily context instead of inventing
