@@ -527,6 +527,12 @@ class JarvisChiefExecutionView(APIView):
         if command=="show_property_findings":
             row=AuditLog.objects.filter(actor=request.user,action=PROPERTY_RECEIPT).order_by("-id").first()
             return Response({"report":row.metadata if row else None})
+        if command=="executive_correspondence_review":
+            from .assist_followup_worker import executive_correspondence_review
+            keys=request.data.get("keys")
+            if keys is not None and (not isinstance(keys,list) or len(keys)>3 or any(k not in ("inspection","tiffany","marcus") for k in keys)):
+                return Response({"detail":"Unsupported correspondence objective."},status=400)
+            return Response(executive_correspondence_review(request.user,keys))
         if command=="run_next_followup":
             from .assist_followup_worker import run_user_followup
             return Response(run_user_followup(request.user))
