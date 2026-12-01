@@ -81,7 +81,7 @@ class PiperTaskWorkroomView(APIView):
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 160 or
             not isinstance(client, str) or not 1 <= len(client.strip()) <= 80 or
             any(ord(c) < 32 for c in (title + client)) or
-            kind not in KINDS):
+            not isinstance(kind, str) or kind not in KINDS):
             return Response({"detail": "Invalid task metadata."}, status=400)
         with transaction.atomic():
             type(request.user).objects.select_for_update().get(pk=request.user.pk)
