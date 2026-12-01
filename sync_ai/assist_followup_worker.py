@@ -298,6 +298,32 @@ def reconciliation_baseline(user):
     paid=sum(Decimal(m["recorded_paid"])-Decimal(m["non_tenant_paid"]) for m in months)
     return {"months":months,"tenant_due":str(due),"provisional_credits":str(paid),"provisional_balance":str(due-paid),"status":"PROVISIONAL","note":"Owner spreadsheet evidence only; verify mixed payments, rent allocation and actual receipts. Excludes fees. Not posted or tenant-facing."}
 
+def executive_inbox_highlights(user):
+    """Read-only recent inbox highlights, independent of existing follow-up tasks."""
+    from .assist_multi_mailbox_views import settings, snapshot, graph
+    if not _pilot(user):
+        return {"status":"BLOCKED","reason":"Not authorized."}
+    cfg=settings()
+    accounts=[a for a in snapshot(user) if a.get("email","").lower()==str(user.email).lower()]
+    if not cfg or len(accounts)!=1:
+        return {"status":"BLOCKED","reason":"Primary Outlook connection unavailable."}
+    try:
+        data=graph(user,cfg,accounts[0]["account_id"],"/me/mailFolders/inbox/messages",params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,bodyPreview"})
+    except Exception:
+        logging.getLogger(__name__).exception("Executive inbox highlights failed")
+        return {"status":"BLOCKED","reason":"Recent inbox highlights could not be retrieved."}
+    groups={"dakeesha":[],"upwork":[]}
+    for m in data.get("value",[]):
+        sender=(m.get("from") or {}).get("emailAddress") or {}
+        address=str(sender.get("address") or "").lower()
+        name=str(sender.get("name") or "")
+        normalized="".join(ch for ch in name.lower() if ch.isalnum())
+        key="dakeesha" if any(n in normalized for n in ("dakeeshanorman","dakeshanorman","dakeeshanorman")) else "upwork" if address.rsplit("@",1)[-1]=="upwork.com" or address.rsplit("@",1)[-1].endswith(".upwork.com") else None
+        if key and len(groups[key])<5:
+            groups[key].append({"subject":str(m.get("subject") or "")[:180],"sender":name or address,"received_at":m.get("receivedDateTime"),"preview":str(m.get("bodyPreview") or "")[:600]})
+    return {"status":"CHECKED","checked_at":timezone.now().isoformat(),"groups":groups,"coverage":"Newest 100 Inbox messages; email notifications only, not live Upwork account status."}
+
+
 def executive_correspondence_review(user, keys=None):
     """Bounded owner-only review. Never sends email or calls a model."""
     if not _pilot(user):
@@ -311,7 +337,7 @@ def executive_correspondence_review(user, keys=None):
     evidence=followup_evidence(user)
     return {"results":results,"items":[t for t in evidence["items"] if t["key"] in keys],
             "coverage":"Tracked Outlook inbox checks, not ticket messages. Recent attempts may be reused.",
-            "model_calls":0,"emails_sent":0}
+            "highlights":executive_inbox_highlights(user), "model_calls":0,"emails_sent":0}
 
 
 REVIEW_CLAIM="sync_assist.chief.correspondence_review.claim"
