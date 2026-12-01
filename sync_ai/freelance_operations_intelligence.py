@@ -12,6 +12,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .freelance_pilot_views import FounderFreelancePermission, FreelanceThrottle
+from .freelance_project_economics import estimate_project_economics
 
 CATEGORIES = {
     "RESEARCH": {"fit": 3, "worker": "Research Agent", "tasks": ["Collect sources", "Build a cited findings tracker"]},
@@ -24,7 +25,7 @@ CATEGORIES = {
 }
 MAX_JOBS = 12
 TIERS = {"fewer_than_5": 3, "5_to_10": 2, "10_to_15": 1, "15_to_20": 0, "20_to_50": -2, "50_plus": -4, "unknown": -1}
-FIELDS = {"job_id", "title", "category", "payment_verified", "proposal_competition", "scope_clear", "client_has_hires", "human_performance_required", "budget_usd"}
+FIELDS = {"job_id", "title", "category", "payment_verified", "proposal_competition", "scope_clear", "client_has_hires", "human_performance_required", "budget_usd", "project_total_usd", "participants", "hours_per_person", "extra_hours_per_person", "contract_active", "qa_revisions_defined"}
 
 
 def assess(row):
@@ -40,13 +41,14 @@ def assess(row):
         raise ValueError("Each job needs a title of 1–160 characters.")
     if not isinstance(category, str) or not isinstance(competition, str) or category not in CATEGORIES or competition not in TIERS:
         raise ValueError("Unknown job category or proposal competition.")
-    for name in ("payment_verified", "scope_clear", "client_has_hires", "human_performance_required"):
+    for name in ("payment_verified", "scope_clear", "client_has_hires", "human_performance_required", "contract_active", "qa_revisions_defined"):
         if name in row and type(row[name]) is not bool:
             raise ValueError(f"{name} must be a boolean.")
     budget = row.get("budget_usd")
     if budget is not None:
         if type(budget) not in (int, float) or not math.isfinite(budget) or not 0 <= budget <= 100000:
             raise ValueError("budget_usd must be a finite number from 0 to 100000.")
+    economics = estimate_project_economics(row)
     info = CATEGORIES[category]
     human = row.get("human_performance_required", category in {"VOICE", "PHONE_CALLS"})
     score = info["fit"] + TIERS[competition]
@@ -75,6 +77,10 @@ def assess(row):
         reasons.append("Payment verification has not been established.")
     if budget is None:
         reasons.append("Budget not independently verified.")
+    if row.get("contract_active") is False:
+        reasons.append("No active contract verified; do not begin client work.")
+    if row.get("qa_revisions_defined") is False:
+        reasons.append("Client has not agreed to a paid QA and revision policy.")
     if human:
         verdict = "HUMAN_REQUIRED"
     elif row.get("payment_verified") is False or row.get("scope_clear") is False:
@@ -87,7 +93,7 @@ def assess(row):
         "job_id": identifier, "title": title.strip(), "category": category, "score": score,
         "verdict": verdict, "worker": info["worker"], "agent_can_prepare": info["tasks"],
         "requires_human_review": True, "warnings": reasons,
-        "decision": "HUMAN_APPROVAL_REQUIRED",
+        "decision": "HUMAN_APPROVAL_REQUIRED", "economics": economics,
     }
 
 
@@ -101,6 +107,7 @@ class FreelanceOperationsIntelligenceView(APIView):
             "mode": "RULE_BASED_PILOT", "model_calls": 0, "model_cost_usd": "0.00",
             "upwork_authenticated": False, "auto_apply": False, "client_delivery_enabled": False,
             "available_categories": sorted(CATEGORIES), "max_jobs": MAX_JOBS,
+            "economics": "Optional gross equal-split per-person estimates only; no fee or tax assumptions.",
             "notice": "Evaluate founder-supplied job facts only; no live Upwork sync or external actions.",
         })
 
