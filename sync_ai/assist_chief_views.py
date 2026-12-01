@@ -530,6 +530,9 @@ class JarvisChiefExecutionView(APIView):
         if command=="run_next_followup":
             from .assist_followup_worker import run_user_followup
             return Response(run_user_followup(request.user))
+        if command=="save_reconciliation_baseline":
+            from .assist_followup_worker import save_reconciliation_baseline
+            return Response(save_reconciliation_baseline(request.user,request.data))
         if command=="confirm_roxana_accounting":
             from .assist_followup_worker import confirm_roxana_accounting
             return Response(confirm_roxana_accounting(request.user))
