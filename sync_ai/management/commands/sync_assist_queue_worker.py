@@ -37,6 +37,8 @@ class Command(BaseCommand):
         from sync_ai.assist_pilot_views import PILOT_EMAIL
         owner = get_user_model().objects.filter(email__iexact=PILOT_EMAIL, is_active=True).first()
         if owner and options["scheduled"]:
+            from sync_ai.assist_followup_worker import run_due_executive_correspondence_review
+            run_due_executive_correspondence_review(owner)
             AuditLog.objects.create(
                 actor=owner, action="sync_assist.queue.worker_tick",
                 metadata={"run_source": "independent_worker", "processed": len(results),
