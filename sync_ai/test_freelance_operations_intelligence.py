@@ -56,3 +56,37 @@ class FreelanceOperationsIntelligenceTests(TestCase):
             self.assertEqual(self.client.post(ROOT, {"jobs": rows}, format="json").status_code, 400)
         from user_accounts.models import AuditLog
         self.assertEqual(AuditLog.objects.filter(actor=self.founder).count(), 0)
+
+    def test_project_economics_and_contract_qa_warnings(self):
+        self.client.force_authenticate(user=self.founder)
+        response = self.client.post(ROOT, {"jobs": [{
+            "job_id": "voice450", "title": "Two-person conversation recording",
+            "category": "VOICE", "human_performance_required": True,
+            "project_total_usd": 300, "participants": 2,
+            "hours_per_person": 7.5, "extra_hours_per_person": 4.5,
+            "contract_active": False, "qa_revisions_defined": False,
+        }]}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        result = response.data["ranked"][0]
+        self.assertEqual(result["economics"]["gross_share_per_person_usd"], 150)
+        self.assertEqual(result["economics"]["effective_hourly_gross_usd"], 12.5)
+        self.assertEqual(result["economics"]["hours_per_person_including_extra"], 12)
+        self.assertEqual(result["verdict"], "HUMAN_REQUIRED")
+        self.assertTrue(any("No active contract" in item for item in result["warnings"]))
+        self.assertTrue(any("QA" in item for item in result["warnings"]))
+        self.assertEqual(response.data["external_actions"], 0)
+
+    def test_economics_rejects_partial_or_invalid_assumptions(self):
+        self.client.force_authenticate(user=self.founder)
+        base = {"job_id": "voice450", "title": "Voice test", "category": "VOICE"}
+        invalid = [
+            {"project_total_usd": 300},
+            {"project_total_usd": 300, "participants": 0, "hours_per_person": 7.5},
+            {"project_total_usd": 300, "participants": 2, "hours_per_person": 0},
+            {"project_total_usd": 300, "participants": 2, "hours_per_person": 7.5, "extra_hours_per_person": -1},
+            {"project_total_usd": True, "participants": 2, "hours_per_person": 7.5},
+            {"project_total_usd": 300, "participants": 2, "hours_per_person": 7.5, "contract_active": "true"},
+        ]
+        for extra in invalid:
+            response = self.client.post(ROOT, {"jobs": [{**base, **extra}]}, format="json")
+            self.assertEqual(response.status_code, 400, (extra, response.data))
