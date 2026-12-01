@@ -47,11 +47,11 @@ def configured_voice_id(role: str = "sync") -> str:
     if configured:
         return configured
     if role == "founder_chief":
-        return "3F0Z2rlB8b72i7fhQVJ1"
+        return "INGJ3D4cspO0CizrVQu2"
     if role == "founder_property":
         return "6fLd3vCll0LutxnciLI8"
     if role == "founder_finance":
-        return "NpLMBUIyEqztA0S4OsRV"
+        return "k5o05luU9jyX4sn92sFW"
     if role == "founder_qa":
         return "hpp4J3VqNfWAUOO0d1Us"
     if role in {"sync", "forge"}:
