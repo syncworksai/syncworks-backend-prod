@@ -69,10 +69,26 @@ def triage(event):
         warnings.append(f"Do not spend {cost} Connects until required screening is complete.")
     if kind == "PROPOSAL_VIEWED":
         score = 15
+    # Presentation hints only: no actual message text is supplied or invented here.
+    # The UI must fetch the verified message via an independently authorized provider
+    # connection, and only after explicit approval may an external send be attempted.
+    if kind == "CLIENT_REPLY":
+        action_card = {
+            "heading": "New message from your Upwork client",
+            "message_source": "PROVIDER_NOT_CONNECTED",
+            "message_body": None,
+            "prompt": "Would you like me to respond?",
+            "actions": ["REVIEW_AND_DRAFT", "LATER", "OPEN_UPWORK"],
+            "send_enabled": False,
+            "send_requires_approval": True,
+        }
+    else:
+        action_card = None
     return {
         "event_id": event_id, "provider_job_id": provider_job_id, "kind": kind,
         "priority": min(score, 100), "next_action": next_action,
         "warnings": warnings, "approval_required": True,
+        "action_card": action_card,
         "external_actions_taken": 0,
     }
 
