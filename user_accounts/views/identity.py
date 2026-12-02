@@ -169,7 +169,7 @@ def _set_location_values(location: UserLocation, data) -> None:
                 except (InvalidOperation, TypeError, ValueError):
                     value = None
         elif field == "is_default_service":
-            value = bool(value)
+            value = value.strip().lower() in {"1", "true", "yes", "on"} if isinstance(value, str) else bool(value)
         elif field == "kind":
             value = str(value or UserLocation.Kind.SAVED).upper()
             allowed = {choice[0] for choice in UserLocation.Kind.choices}
@@ -183,9 +183,27 @@ def _set_location_values(location: UserLocation, data) -> None:
 def _normalize_location_uniqueness(location: UserLocation) -> None:
     if location.kind == UserLocation.Kind.HOME:
         UserLocation.objects.filter(user=location.user, kind=UserLocation.Kind.HOME).exclude(pk=location.pk).update(kind=UserLocation.Kind.SAVED)
-        location.is_default_service = True
+        if not UserLocation.objects.filter(user=location.user, is_default_service=True).exclude(pk=location.pk).exists():
+            location.is_default_service = True
     if location.is_default_service:
         UserLocation.objects.filter(user=location.user, is_default_service=True).exclude(pk=location.pk).update(is_default_service=False)
+
+
+def _lock_location_owner(user):
+    # Serialize address mutations for a user, including first-address creation.
+    type(user).objects.select_for_update().get(pk=user.pk)
+
+
+def _sync_service_address(user):
+    rows = UserLocation.objects.filter(user=user)
+    selected = rows.filter(is_default_service=True).first() or rows.filter(kind=UserLocation.Kind.HOME).first() or rows.first()
+    if selected and not selected.is_default_service:
+        selected.is_default_service = True
+        selected.save(update_fields=["is_default_service", "updated_at"])
+    legacy, _ = CustomerSettings.objects.get_or_create(user=user)
+    legacy.default_address = selected.formatted_address if selected else ""
+    legacy.default_zip = selected.postal_code if selected else ""
+    legacy.save(update_fields=["default_address", "default_zip", "updated_at"])
 
 
 class IdentityProfileAPIView(APIView):
@@ -246,17 +264,14 @@ class IdentityLocationsAPIView(APIView):
         address = str(request.data.get("address_line1") or "").strip()
         if not address:
             return Response({"address_line1": "Street address is required."}, status=status.HTTP_400_BAD_REQUEST)
+        _lock_location_owner(request.user)
         location = UserLocation(user=request.user, address_line1=address)
         _set_location_values(location, request.data)
         _normalize_location_uniqueness(location)
         location.save()
 
-        # Preserve compatibility with the existing request prefill path.
-        if location.kind == UserLocation.Kind.HOME:
-            legacy, _ = CustomerSettings.objects.get_or_create(user=request.user)
-            legacy.default_address = location.formatted_address
-            legacy.default_zip = location.postal_code
-            legacy.save(update_fields=["default_address", "default_zip", "updated_at"])
+        _sync_service_address(request.user)
+        location.refresh_from_db()
         return Response(_location_payload(location), status=status.HTTP_201_CREATED)
 
 
@@ -268,24 +283,27 @@ class IdentityLocationDetailAPIView(APIView):
 
     @transaction.atomic
     def patch(self, request, location_id):
+        _lock_location_owner(request.user)
         location = self._get(request, location_id)
         if not location:
             return Response({"detail": "Location not found."}, status=status.HTTP_404_NOT_FOUND)
         _set_location_values(location, request.data)
+        if not location.address_line1:
+            return Response({"address_line1": "Street address is required."}, status=status.HTTP_400_BAD_REQUEST)
         _normalize_location_uniqueness(location)
         location.save()
-        if location.kind == UserLocation.Kind.HOME:
-            legacy, _ = CustomerSettings.objects.get_or_create(user=request.user)
-            legacy.default_address = location.formatted_address
-            legacy.default_zip = location.postal_code
-            legacy.save(update_fields=["default_address", "default_zip", "updated_at"])
+        _sync_service_address(request.user)
+        location.refresh_from_db()
         return Response(_location_payload(location))
 
+    @transaction.atomic
     def delete(self, request, location_id):
+        _lock_location_owner(request.user)
         location = self._get(request, location_id)
         if not location:
             return Response(status=status.HTTP_204_NO_CONTENT)
         location.delete()
+        _sync_service_address(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
