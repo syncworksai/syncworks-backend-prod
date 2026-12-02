@@ -4,6 +4,7 @@ import os
 import time
 
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -68,13 +69,24 @@ class SyncVoiceSynthesizeView(APIView):
                 {"detail": "text is required"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if role == "founder_piper" and len(text) > 360:
-            return Response({"detail": "Piper voice preview is limited to 360 characters to protect the pilot budget."}, status=400)
+        if role == "founder_piper" and len(text) > 300:
+            return Response({"detail": "Piper voice preview is limited to 300 characters to protect the pilot budget."}, status=400)
         if len(text) > 10000:
             return Response(
                 {"detail": "text is too long"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        if role == "founder_piper":
+            # Six bounded voice requests daily; existing Sydney limits are unchanged.
+            day_start = timezone.localdate()
+            count = AuditLog.objects.filter(
+                actor=request.user, action="sync_voice.completed",
+                created_at__date=day_start,
+                metadata__role="founder_piper",
+            ).count()
+            if count >= 6:
+                return Response({"detail": "Piper's daily ElevenLabs voice budget has been reached."}, status=429)
 
         started = time.monotonic()
         metadata = {
