@@ -72,7 +72,10 @@ def setup_status(business, setup):
         "payouts_enabled": payouts,
         "stripe_status_checked_at": stripe_profile.last_checked_at if stripe_profile else None,
         "online_rent_collection_enabled": False,
+        "processing_fee_payer": setup.processing_fee_payer,
         "fee_policy": {"amount_cents": 100, "basis": "successful_eligible_online_payment",
+                       "scope": "all_eligible_pm_online_charges", "manual_recording_fee_cents": 0,
+                       "tenant_fee_eligibility_verified": False,
                        "live": False, "processing_cost": "not_finalized"},
         "readiness_reasons": reasons,
         "updated_at": setup.updated_at,
@@ -94,7 +97,7 @@ class PMCollectionSetupAPIView(APIView):
         if error:
             return error
         incoming = request.data or {}
-        allowed = {"method", "external_provider_name", "external_provider_url", "trust_account_reviewed"}
+        allowed = {"method", "external_provider_name", "external_provider_url", "trust_account_reviewed", "processing_fee_payer"}
         if set(incoming) - allowed:
             raise ValidationError({"detail": "Unsupported payment setup fields."})
         setup, _ = PMCollectionSetup.objects.get_or_create(business_id=business.id)
@@ -107,6 +110,10 @@ class PMCollectionSetupAPIView(APIView):
         provider_url = _external_url(str(incoming.get("external_provider_url", setup.external_provider_url)))
         if method == PMCollectionSetup.Method.EXTERNAL and not provider_name:
             raise ValidationError({"external_provider_name": "Name your existing processor."})
+        payer = incoming.get("processing_fee_payer", setup.processing_fee_payer)
+        if payer not in PMCollectionSetup.ProcessingFeePayer.values:
+            raise ValidationError({"processing_fee_payer": "Choose BUSINESS or TENANT."})
+        setup.processing_fee_payer = payer
         setup.method = method
         setup.external_provider_name = provider_name if method == PMCollectionSetup.Method.EXTERNAL else ""
         setup.external_provider_url = provider_url if method == PMCollectionSetup.Method.EXTERNAL else ""
