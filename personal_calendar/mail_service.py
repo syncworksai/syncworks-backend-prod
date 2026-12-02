@@ -116,8 +116,18 @@ def classify_for_workspace(workspace, sender_email, subject, text):
     if any(term in lower for term in COLLECTIONS_HINTS):
         return {"kind": "PM_MESSAGE", "category": PMConversation.Category.COLLECTIONS, "confidence": 90, "reason": "Collections/legal language"}
     source = _source(sender_email, subject, text)
-    if source != PMLead.Source.OTHER or any(term in lower for term in LEAD_HINTS):
-        return {"kind": "LEAD", "source": source, "lead_type": _lead_type(subject, text), "confidence": 94 if source != PMLead.Source.OTHER else 82, "reason": "Rental lead source or inquiry language"}
+    # A platform domain identifies the source, not the intent of an email.
+    subject_lower = subject.lower()
+    inquiry_subject = bool(re.search(r"direct message from|new (?:rental |tenant |traveler |housing )?(?:lead|inquiry|message)|(?:rental|property|booking|availability|housing) (?:inquiry|request)|traveler message|interested in your property|(?:sent you|you received) a (?:new )?message", subject_lower))
+    promotion_subject = bool(re.search(r"cyber (?:week|monday)|black friday|final hours|flash sale|\bdiscount\b|\bpromo(?:tion)?\b|\bnewsletter\b|\bwebinar\b|\b\d+% off\b|\bfree lease doc\b|\b\$\d+ off\b", subject_lower))
+    if source != PMLead.Source.OTHER:
+        if promotion_subject and not inquiry_subject:
+            return {"kind": "IGNORE", "confidence": 95, "reason": "Platform promotion, not a rental inquiry"}
+        if inquiry_subject or any(term in lower for term in LEAD_HINTS):
+            return {"kind": "LEAD", "source": source, "lead_type": _lead_type(subject, text), "confidence": 90, "reason": "Platform inquiry language"}
+        return {"kind": "IGNORE", "confidence": 55, "reason": "Platform email without verified inquiry signal"}
+    if any(term in lower for term in LEAD_HINTS) and not promotion_subject:
+        return {"kind": "LEAD", "source": source, "lead_type": _lead_type(subject, text), "confidence": 82, "reason": "Rental inquiry language"}
     if any(term in lower for term in SECTION8_HINTS):
         return {"kind": "PM_MESSAGE", "category": PMConversation.Category.INTERNAL, "confidence": 86, "reason": "Housing authority / Section 8 language"}
     if any(term in lower for term in MAINTENANCE_HINTS):
@@ -131,11 +141,24 @@ def _upsert_lead(user, connection, workspace, remote, sender_email, sender_name,
     thread_id = str(remote.get("conversationId") or "")
     external_id = str(remote.get("id") or "")
     lead = None
+    mailbox_id = str(connection.get("id") or "")
+    source = classification.get("source") or PMLead.Source.OTHER
+    platform = source != PMLead.Source.OTHER
+    # Check exact message identity before thread matching; platform sender addresses
+    # can be shared by unrelated prospects and must not be used as their identity.
+    if external_id:
+        previous = PMLeadMessage.objects.filter(lead__workspace=workspace, mailbox_connection_id=mailbox_id, external_message_id=external_id).select_related("lead").first()
+        if previous:
+            return previous.lead
     if thread_id:
-        lead = PMLead.objects.filter(workspace=workspace, external_thread_id=thread_id).first()
-    if not lead and sender_email:
+        lead = PMLead.objects.filter(workspace=workspace, mailbox_connection_id=mailbox_id, external_thread_id=thread_id).first()
+    if not lead and sender_email and not platform:
         lead = PMLead.objects.filter(workspace=workspace, email__iexact=sender_email).exclude(stage__in=[PMLead.Stage.WON, PMLead.Stage.LOST]).order_by("-updated_at").first()
-    first, last = _parse_name(subject, sender_name)
+    first, last = _parse_name(subject, "" if platform else sender_name)
+    original_received = parse_datetime(str(remote.get("receivedDateTime") or ""))
+    if original_received and timezone.is_naive(original_received):
+        original_received = timezone.make_aware(original_received, dt_timezone.utc)
+    historical = bool(original_received and original_received < timezone.now() - __import__("datetime").timedelta(days=30))
     prop = _property_match(workspace, subject, text)
     if not lead:
         lead = PMLead.objects.create(
@@ -147,14 +170,14 @@ def _upsert_lead(user, connection, workspace, remote, sender_email, sender_name,
             source_label=PMLead.Source(classification.get("source") or PMLead.Source.OTHER).label,
             first_name=first,
             last_name=last,
-            email=sender_email,
+            email="" if platform else sender_email,
             summary=text[:2000],
             classification_confidence=classification.get("confidence") or 0,
             classification_reason=classification.get("reason") or "",
             mailbox_connection_id=connection.get("id") or "",
             external_thread_id=thread_id,
             source_subject=subject[:255],
-            metadata={"provider": connection.get("provider"), "mailbox": connection.get("email"), "web_link": remote.get("webLink") or ""},
+            metadata={"provider": connection.get("provider"), "mailbox": connection.get("email"), "web_link": remote.get("webLink") or "", "original_inquiry_at": original_received.isoformat() if original_received else None, "historical_lead": historical, "lead_age_label": "Old Lead" if historical else "New Lead" if original_received else "Date unknown", "platform_sender_email": sender_email if platform else "", "automatic_reply_allowed": False},
             created_by=user,
         )
     else:
