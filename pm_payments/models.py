@@ -9,6 +9,11 @@ class PMCollectionSetup(models.Model):
         EXTERNAL = "EXTERNAL", "Existing payment processor"
         MANUAL = "MANUAL", "Cash/check/manual tracking"
 
+    class ProcessingFeePayer(models.TextChoices):
+        BUSINESS = "BUSINESS", "Business absorbs processing fees"
+        TENANT = "TENANT", "Tenant pays eligible processing fees"
+
+    processing_fee_payer = models.CharField(max_length=8, choices=ProcessingFeePayer.choices, default=ProcessingFeePayer.BUSINESS)
     business_id = models.PositiveIntegerField(unique=True, db_index=True)
     method = models.CharField(max_length=20, choices=Method.choices, default=Method.UNCONFIGURED)
     external_provider_name = models.CharField(max_length=100, blank=True, default="")
