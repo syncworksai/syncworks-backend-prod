@@ -379,10 +379,82 @@ def executive_inbox_highlights(user):
     return {"status":"CHECKED","checked_at":timezone.now().isoformat(),"groups":groups,"christy":christy_inbox_review(data.get("value",[])),"coverage":data["coverage"]+" Upwork email notifications only, not live account status."}
 
 
+CHRISTY_BATCH_RECEIPT = "sync_assist.christy.inbox_batch.v1"
+
+def christy_next_batch(user):
+    """Owner-only read-only backfill; commit a page and its cursor together."""
+    from urllib.parse import urlsplit
+    from .assist_multi_mailbox_views import settings, snapshot, graph
+    if not _pilot(user):
+        return {"status":"BLOCKED","reason":"Not authorized."}
+    cfg=settings()
+    accounts=[a for a in snapshot(user) if a.get("email","").lower()==str(user.email).lower()]
+    if not cfg or len(accounts)!=1:
+        return {"status":"BLOCKED","reason":"Primary Outlook connection unavailable."}
+    account=accounts[0]["account_id"]
+    receipts=AuditLog.objects.filter(actor=user,action=CHRISTY_BATCH_RECEIPT,metadata__account_id=account)
+    previous=receipts.order_by("-id").first()
+    state=(previous.metadata or {}) if previous else {}
+    if state.get("complete"):
+        return {"status":"COMPLETE","total_scanned":state.get("total_scanned",0),"mailbox_changes":0,"note":"Historical preview finished. New mail requires a separate incremental scan."}
+    route="/me/mailFolders/inbox/messages"
+    params={"$top":50,"$orderby":"receivedDateTime desc","$select":"id,internetMessageId,subject,from,receivedDateTime,hasAttachments,importance"}
+    cursor=state.get("next_link")
+    if cursor:
+        parsed=urlsplit(cursor)
+        if parsed.scheme!="https" or parsed.netloc!="graph.microsoft.com" or parsed.path.lower()!="/v1.0/me/mailfolders/inbox/messages":
+            return {"status":"BLOCKED","reason":"Saved paging link is invalid; no progress advanced."}
+        route=parsed.path[len("/v1.0"):]+("?" + parsed.query if parsed.query else "")
+        params=None
+    try:
+        data=graph(user,cfg,account,route,params=params)
+    except Exception:
+        logging.getLogger(__name__).warning("Christy inbox page retrieval failed")
+        return {"status":"BLOCKED","reason":"Outlook page unavailable. Saved checkpoint unchanged."}
+    # Serialize the database commit, not the network request. A competing request
+    # must re-read the checkpoint before advancing it.
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        latest=receipts.order_by("-id").first()
+        if (latest.pk if latest else None)!=(previous.pk if previous else None):
+            return {"status":"RETRY","reason":"Another batch already advanced the checkpoint."}
+        seen=set()
+        for meta in receipts.values_list("metadata",flat=True).iterator():
+            seen.update((meta or {}).get("message_keys",[]))
+        import hashlib
+        messages=[]
+        keys=[]
+        for m in data.get("value",[]):
+            raw=m.get("internetMessageId") or m.get("id")
+            if not raw:
+                continue
+            key=hashlib.sha256(str(raw).encode("utf-8")).hexdigest()
+            if key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+            messages.append(m)
+        report=christy_inbox_review(messages)
+        next_link=data.get("@odata.nextLink")
+        if next_link and next_link==cursor:
+            return {"status":"BLOCKED","reason":"Outlook pagination did not advance."}
+        total=int(state.get("total_scanned",0))+len(messages)
+        AuditLog.objects.create(actor=user,action=CHRISTY_BATCH_RECEIPT,metadata={
+            "account_id":account,"message_keys":keys,"next_link":next_link,
+            "complete":not bool(next_link),"total_scanned":total,
+            "categories":report["categories"],"scanned":len(messages),
+            "mailbox_changes":0})
+    return {**report,"status":"PREVIEW","total_scanned":total,
+            "has_more":bool(next_link),"duplicate_skips":len(data.get("value",[]))-len(messages),
+            "note":"Saved batch checkpoint. No messages moved and no financial or lead records imported."}
+
+
 def executive_correspondence_review(user, keys=None):
     """Bounded owner-only review. Never sends email or calls a model."""
     if not _pilot(user):
         return {"status":"BLOCKED","reason":"Not authorized.","items":[]}
+    if keys == ["christy_batch"]:
+        return {"christy_batch":christy_next_batch(user),"model_calls":0,"emails_sent":0}
     allowed=("inspection","tiffany","marcus")
     keys=tuple(k for k in allowed if keys is None or k in keys)
     results=[]
