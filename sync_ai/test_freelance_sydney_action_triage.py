@@ -1,5 +1,6 @@
 """Security and prioritization tests for Sydney's metadata-only freelance action triage."""
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -8,6 +9,9 @@ ROOT = "/api/v1/sync-ai/freelance/pilot/sydney-action-triage/"
 
 class FreelanceSydneyActionTriageTests(TestCase):
     def setUp(self):
+        # Shared freelance pilot throttle counters from earlier suites must not
+        # make independent API tests return 429 before reaching validation.
+        cache.clear()
         User = get_user_model()
         self.owner = User.objects.create_user(
             username="sydney-founder", email="jacoblord7@outlook.com", password="x"
