@@ -57,3 +57,28 @@ class DirectoryWorkflowTests(TestCase):
         self.assertEqual(self.call(CandidateList, "post", dict(self.payload, name="EXAMPLE TEST CLEANING")).status_code, 409)
         self.assertEqual(self.call(CandidateList, "post", dict(self.payload, name="Bad URL", website="javascript:alert(1)")).status_code, 400)
         self.assertEqual(DirectoryListing.objects.count(), 1)
+
+
+from .demand import RecordDemand, DemandSummary
+from .models import DemandSignal
+from user_accounts.models.categories import ServiceCategory
+from django.utils import timezone
+
+class DemandTests(DirectoryWorkflowTests):
+    def test_demand_consent_deduplication_and_aggregation(self):
+        ServiceCategory.objects.create(name="Test Cleaning",key="test-cleaning")
+        payload = dict(category_key="test-cleaning",city="Montgomery",state="AL",consent=True)
+        self.assertEqual(self.call(RecordDemand,"post",dict(payload,consent=False)).status_code,400)
+        self.assertEqual(self.call(RecordDemand,"post",dict(payload,category_key="unknown")).status_code,400)
+        self.assertEqual(self.call(RecordDemand,"post",payload).status_code,201)
+        self.assertEqual(self.call(RecordDemand,"post",dict(payload,city=" MONTGOMERY ")).status_code,200)
+        self.assertEqual(DemandSignal.objects.count(),1)
+        self.assertEqual(self.call(DemandSummary,founder=False).status_code,403)
+        self.assertEqual(self.call(DemandSummary).data["results"],[])
+        for i in range(4):
+            user = get_user_model().objects.create(email=f"demand-{i}@example.invalid")
+            DemandSignal.objects.create(user=user,day=timezone.localdate(),category_key="test-cleaning",city="montgomery",state="AL")
+        rows = self.call(DemandSummary).data["results"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["unique_customers"],5)
+        self.assertNotIn("user",rows[0])
