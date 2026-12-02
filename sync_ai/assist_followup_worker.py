@@ -401,6 +401,55 @@ def christy_paging_route(cursor):
     return "/me/mailFolders/inbox/messages?"+parsed.query
 
 
+def christy_archive_five(user):
+    """Explicit founder request; archive only conservative promotional matches."""
+    import re
+    import requests
+    from urllib.parse import quote
+    from .assist_multi_mailbox_views import settings, snapshot, graph, access_token, account_event, decrypt, GRAPH
+    if not _pilot(user):
+        return {"status":"BLOCKED","reason":"Not authorized."}
+    cfg=settings()
+    accounts=[a for a in snapshot(user) if a.get("email","").lower()==str(user.email).lower()]
+    if not cfg or len(accounts)!=1:
+        return {"status":"BLOCKED","reason":"Primary Outlook connection unavailable."}
+    account=accounts[0]["account_id"]
+    if not accounts[0].get("archive_permission"):
+        return {"status":"CONSENT_REQUIRED","reason":"Reconnect Outlook with archive permission before Christy can move emails."}
+    try:
+        token=access_token(user,cfg,account)
+        if "mail.readwrite" not in str(decrypt(cfg,account_event(user,account)).get("scope","")).lower().split():
+            return {"status":"CONSENT_REQUIRED","reason":"Microsoft has not granted mailbox write access."}
+        data=graph(user,cfg,account,"/me/mailFolders/inbox/messages",params={"$top":100,"$orderby":"receivedDateTime desc","$select":"id,subject,from,receivedDateTime,hasAttachments,importance"})
+    except Exception:
+        return {"status":"BLOCKED","reason":"Could not verify Outlook access."}
+    candidates=[]
+    for m in data.get("value",[]):
+        address=str(((m.get("from") or {}).get("emailAddress") or {}).get("address") or "").lower()
+        subject=str(m.get("subject") or "")
+        if not m.get("id") or m.get("hasAttachments") is not False or m.get("importance")!="normal":
+            continue
+        if re.search(r"^(re|fw|fwd):|\b(payment|statement|invoice|receipt|renewal|security|account|order|appointment|interview|inquiry|lead|property|tenant|inspection|verification|password|contract|application)\b",subject,re.I):
+            continue
+        if address=="newsletters-noreply@linkedin.com" or (address in {"shop@beauty.sephora.com","totalwine@email-totalwine.com","information@harperwilde.com"} and re.search(r"sale|% off|last chance|free shipping|sneak peek|holiday|deal|offer",subject,re.I)) or (address.endswith("@mail.industryrockstar.com") and re.search(r"webinar",subject,re.I)):
+            candidates.append((m,address))
+    moved=[]
+    uncertain=False
+    for m,address in candidates[:5]:
+        try:
+            response=requests.post(GRAPH+"/me/messages/"+quote(m["id"],safe="")+"/move",headers={"Authorization":"Bearer "+token},json={"destinationId":"archive"},timeout=8)
+            if response.status_code!=201:
+                break
+            result=response.json()
+            receipt={"sender":address,"subject":str(m.get("subject") or "")[:255],"received_at":m.get("receivedDateTime"),"original_id":m["id"],"moved_id":result.get("id"),"destination":"archive"}
+            moved.append(receipt)
+            AuditLog.objects.create(actor=user,action="sync_assist.christy.archive.v1",metadata={"account_id":account,**receipt})
+        except Exception:
+            uncertain=True
+            break
+    return {"status":"PARTIAL" if len(moved)<5 else "DONE","archived":len(moved),"items":[{k:v for k,v in m.items() if k not in ("original_id","moved_id")} for m in moved],"uncertain":uncertain,"note":"Only confirmed moves are counted. No permanent deletion. If a request failed, verify Archive before retrying."}
+
+
 def christy_next_batch(user):
     """Owner-only read-only backfill; commit a page and its cursor together."""
     from .assist_multi_mailbox_views import settings, snapshot, graph
