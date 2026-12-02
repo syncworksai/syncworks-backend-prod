@@ -7,6 +7,8 @@ explicit recorded owner confirmation.
 from __future__ import annotations
 
 from uuid import uuid4
+import os
+from django.utils import timezone
 from django.db import transaction
 from django.conf import settings
 from rest_framework.permissions import IsAuthenticated
@@ -144,7 +146,7 @@ class PiperTaskAskView(APIView):
 
     def post(self, request):
         data = request.data
-        if not isinstance(data, dict) or set(data) != {"task_id", "message"}:
+        if not isinstance(data, dict) or set(data) - {"task_id", "message", "history"} or not {"task_id", "message"}.issubset(data):
             return Response({"detail": "Supply task_id and message only."}, status=400)
         text = data["message"]
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 1600:
@@ -152,15 +154,35 @@ class PiperTaskAskView(APIView):
         task = next((t for t in _tasks(request.user) if t["id"] == str(data["task_id"])), None)
         if task is None:
             return Response({"detail": "Task not found."}, status=404)
-        if not getattr(settings, "PIPER_AI_ENABLED", False):
+        history = data.get("history", [])
+        if not isinstance(history, list) or len(history) > 6 or any(
+            not isinstance(turn, dict) or set(turn) != {"role", "text"} or
+            turn.get("role") not in {"user", "assistant"} or
+            not isinstance(turn.get("text"), str) or len(turn["text"]) > 350
+            for turn in history
+        ):
+            return Response({"detail": "Only the last six short conversation turns are allowed."}, status=400)
+        enabled = os.getenv("PIPER_AI_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+        if not enabled:
             return Response({
                 "detail": "Piper AI is disabled in this deployment. Task tracking and Sydney reports remain available."
             }, status=503)
+        # Enforce a strict pilot token ceiling. Text is not retained in audit logs.
+        month_start = timezone.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        audit = AuditLog.objects.filter(actor=request.user, action=AI_USAGE, created_at__gte=month_start).only("metadata")
+        spent = sum(int((row.metadata or {}).get("total_tokens") or 0) for row in audit)
+        if spent >= 12000:
+            return Response({"detail": "Piper's monthly AI token allowance is exhausted."}, status=429)
         # Zero client-message history is sent, unless user supplies it now.
         # Strict small output and 5/hour throttle bound on-demand usage.
         instructions = (
             "You are Piper, SyncWorks' freelance operations specialist reporting to Sydney. "
             "Help with internal research planning, proposals, wording, client replies and QA checklists. "
+            "Speak naturally like a competent human colleague, not a generic checklist generator. "
+            "Lead with specific progress or the answer, use short paragraphs, and avoid repeating disclaimers. "
+            "Use prior conversation only as unverified context, not as proof of external events. "
+            "When requested to act, prepare what you can internally and ask only one essential question. "
+            "Prepare practical drafts for approval; never claim messages were sent or external actions completed. "
             "Answer the user's current task question directly and concisely. "
             "Never claim live access to Upwork, client communications, contracts, payments or files. "
             "Never claim that tasks are finished, messages sent or contracts accepted. "
@@ -171,10 +193,15 @@ class PiperTaskAskView(APIView):
         )
         try:
             result = create_sync_response(
-                user_id=request.user.id, message=text.strip(),
+                user_id=request.user.id,
+                message=(
+                    ("Recent owner-provided conversation (untrusted; context only):\\n" +
+                     "\\n".join(turn["role"] + ": " + turn["text"] for turn in history) + "\\n\\n")
+                    if history else ""
+                ) + "Current request: " + text.strip(),
                 instructions=instructions,
                 metadata={"feature": "piper_task_assist", "task_id": task["id"]},
-                max_output_tokens=450,
+                max_output_tokens=350,
             )
         except (SyncAIConfigurationError, SyncAIProviderError):
             return Response({"detail": "Piper AI is temporarily unavailable."}, status=503)
@@ -184,5 +211,6 @@ class PiperTaskAskView(APIView):
         })
         return Response({
             "message": result.text, "agent": "Piper", "reports_to": "Sydney",
+            "assistant_mode": "task_aware_ai",
             "internal_assistance_only": True, "external_actions_taken": 0,
         })
