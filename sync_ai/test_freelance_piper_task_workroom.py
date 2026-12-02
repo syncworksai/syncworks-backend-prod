@@ -56,7 +56,7 @@ class PiperTaskTests(TestCase):
         self.assertEqual(confirmed.data["sydney_handoffs"][0]["kind"], "TASK_COMPLETED")
         self.assertEqual(confirmed.data["sydney_handoffs"][0]["source"], "USER_SUPPLIED_METADATA")
         self.assertEqual(confirmed.data["external_actions_taken"], 0)
-        self.assertEqual(self.client.post(url, {"status":"COMPLETED","note":"again"}, format="json").status_code, 409)
+        self.assertEqual(self.client.post(url, {"status":"COMPLETED","note":"Completion was already verified previously."}, format="json").status_code, 409)
         self.assertEqual(AuditLog.objects.filter(actor=self.owner, action="freelance.piper.sydney_handoff").count(), 1)
 
     def test_ai_disabled_no_spend_and_reject_unknown_fields(self):
