@@ -518,6 +518,15 @@ class JarvisChiefExecutionView(APIView):
         from django.utils.dateparse import parse_datetime
         import requests
         command = request.data.get("command")
+        if command=="christy_archive_five":
+            from .assist_followup_worker import christy_archive_five
+            return Response(christy_archive_five(request.user))
+        if command=="christy_archive_consent":
+            from .assist_multi_mailbox_views import MultiMailboxConnect
+            # Use the existing signed OAuth flow with explicit write opt-in.
+            request._full_data={"label":"Personal Outlook","category":"PERSONAL","priority":"HIGH","write_access":True}
+            return MultiMailboxConnect().post(request)
+
         if command in {"enable_daily_review","disable_daily_review"}:
             enabled=command=="enable_daily_review"
             with transaction.atomic():
