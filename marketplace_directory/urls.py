@@ -6,3 +6,9 @@ urlpatterns = [
     path("candidates/", CandidateList.as_view()),
     path("candidates/<int:pk>/decision/", ListingDecision.as_view()),
 ]
+
+from .demand import RecordDemand, DemandSummary
+urlpatterns += [
+    path("demand/", RecordDemand.as_view()),
+    path("demand/summary/", DemandSummary.as_view()),
+]
