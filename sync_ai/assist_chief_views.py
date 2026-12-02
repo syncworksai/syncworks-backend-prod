@@ -547,6 +547,9 @@ class JarvisChiefExecutionView(APIView):
         if command=="executive_correspondence_review":
             from .assist_followup_worker import executive_correspondence_review
             keys=request.data.get("keys")
+            if keys == ["christy_batch"]:
+                from .assist_followup_worker import christy_next_batch
+                return Response({"christy_batch":christy_next_batch(request.user),"model_calls":0,"emails_sent":0})
             if keys is not None and (not isinstance(keys,list) or len(keys)>3 or any(k not in ("inspection","tiffany","marcus") for k in keys)):
                 return Response({"detail":"Unsupported correspondence objective."},status=400)
             return Response(executive_correspondence_review(request.user,keys))
