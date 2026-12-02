@@ -126,3 +126,19 @@ class PMCollectionSetupTests(TestCase):
         missing = self.client.patch(url, {"request_test_review": True}, format="json", **self.header)
         self.assertEqual(missing.status_code, 400)
         self.assertFalse(self.client.get(url, **self.header).data["online_collection_enabled"])
+
+    def test_fixed_pm_fee_policy_and_processing_payer_preference(self):
+        self.client.force_authenticate(user=self.owner)
+        initial = self.client.get(self.url, **self.header)
+        self.assertEqual(initial.data["processing_fee_payer"], "BUSINESS")
+        saved = self.client.patch(self.url, {"processing_fee_payer": "TENANT"}, format="json", **self.header)
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.data["processing_fee_payer"], "TENANT")
+        self.assertEqual(saved.data["fee_policy"]["amount_cents"], 100)
+        self.assertEqual(saved.data["fee_policy"]["scope"], "all_eligible_pm_online_charges")
+        self.assertFalse(saved.data["fee_policy"]["live"])
+        self.assertFalse(saved.data["fee_policy"]["tenant_fee_eligibility_verified"])
+        for payload in ({"processing_fee_payer": "PLATFORM"}, {"platform_fee_cents": 200}):
+            self.assertEqual(self.client.patch(self.url, payload, format="json", **self.header).status_code, 400)
+        self.client.force_authenticate(user=self.other)
+        self.assertEqual(self.client.patch(self.url, {"processing_fee_payer": "BUSINESS"}, format="json", **self.header).status_code, 403)
