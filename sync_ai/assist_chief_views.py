@@ -125,7 +125,14 @@ class JarvisChiefBriefingView(APIView):
                 -(p.get("correspondence_count", 0)),
             ),
         )
-        # Piper reports only owner-recorded internal task outcomes and handoffs.\n        # Do not represent these as Upwork-verified updates or autonomous completion.\n        from .freelance_piper_handoffs import _read_handoffs as piper_handoffs\n        from .freelance_piper_task_workroom import _tasks as piper_tasks\n        piper_queue = [x for x in piper_handoffs(request.user) if x["status"] == "NEEDS_REVIEW"]\n        piper_current = piper_tasks(request.user)\n        sections=[\n            {"key":"today","title":"Today","headline":f"{len(tasks)} open tasks, {len(high)} high priority","items":[
+        # Piper reports only owner-recorded internal task outcomes and handoffs.
+        # Do not represent these as Upwork-verified updates or autonomous completion.
+        from .freelance_piper_handoffs import _read_handoffs as piper_handoffs
+        from .freelance_piper_task_workroom import _tasks as piper_tasks
+        piper_queue = [x for x in piper_handoffs(request.user) if x["status"] == "NEEDS_REVIEW"]
+        piper_current = piper_tasks(request.user)
+        sections=[
+            {"key":"today","title":"Today","headline":f"{len(tasks)} open tasks, {len(high)} high priority","items":[
                 {"title":x["title"],"source":x["source"],"category":x["category"],"next_action":x["action"]}
                 for x in tasks[:3]],"scope":"Owner tasks and selected SyncWorks records"},
             {"key":"cases","title":"Unresolved issues","headline":f"{len(open_cases)} unresolved case files ({len(priority_cases)} high priority)","items":[
