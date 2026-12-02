@@ -1,5 +1,6 @@
 """Owner-only Piper internal task lifecycle, reporting and AI safety tests."""
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from user_accounts.models import AuditLog
@@ -10,6 +11,9 @@ ASK = "/api/v1/sync-ai/freelance/pilot/piper-task-ask/"
 
 class PiperTaskTests(TestCase):
     def setUp(self):
+        # Shared freelance pilot throttle counters from earlier suites must not
+        # make independent API tests return 429 before reaching validation.
+        cache.clear()
         User = get_user_model()
         self.owner = User.objects.create_user(username="piper-task-owner", email="jacoblord7@outlook.com", password="x")
         self.owner.email_verified = True
