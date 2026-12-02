@@ -30,6 +30,7 @@ from .assist_pilot_views import _pilot
 GRAPH = "https://graph.microsoft.com/v1.0"
 AUTH = "https://login.microsoftonline.com/common/oauth2/v2.0"
 SCOPES = "offline_access User.Read Mail.Read"
+WRITE_SCOPES = "offline_access User.Read Mail.ReadWrite"
 EVENT = "sync_assist.mailbox.connected"
 LABEL = "sync_assist.mailbox.label"
 REMOVED = "sync_assist.mailbox.removed"
@@ -77,7 +78,7 @@ def snapshot(user):
             items[key] = {"account_id":key, "email":m.get("email",""),
                 "label":m.get("label",""), "category":m.get("category","OTHER"),
                 "priority":m.get("priority","NORMAL"), "connected_at":event.created_at.isoformat(),
-                "connected":True}
+                "connected":True,"archive_permission":bool(m.get("archive_permission"))}
         elif event.action == LABEL and key in items:
             items[key].update({k:m[k] for k in ("label","category","priority") if k in m})
         elif event.action == REMOVED and key in items:
@@ -110,7 +111,7 @@ def access_token(user, cfg, identifier):
     try:
         r = requests.post(AUTH+"/token",data={
             "client_id":cfg[0],"client_secret":cfg[1],"grant_type":"refresh_token",
-            "refresh_token":token["refresh_token"],"scope":SCOPES},timeout=15)
+            "refresh_token":token["refresh_token"],"scope":WRITE_SCOPES if "mail.readwrite" in str(token.get("scope","")).lower().split() else SCOPES},timeout=15)
         r.raise_for_status()
         updated = r.json()
         if not updated.get("access_token"):
@@ -119,6 +120,7 @@ def access_token(user, cfg, identifier):
         raise ValueError("Microsoft authorization expired; reconnect this mailbox.")
     token.update({"access_token":updated["access_token"],
         "refresh_token":updated.get("refresh_token") or token["refresh_token"],
+        "scope":updated.get("scope") or token.get("scope",""),
         "expires_at":timezone.now().timestamp()+int(updated.get("expires_in",3600))})
     meta = dict(record.metadata)
     meta["encrypted"] = encrypt(cfg,token)
@@ -189,10 +191,10 @@ class MultiMailboxConnect(APIView):
         digest=hashlib.sha256(nonce.encode()).hexdigest()
         AuditLog.objects.create(actor=request.user,action=START,metadata={"nonce_hash":digest})
         state=signing.dumps({"user_id":request.user.pk,"nonce":nonce,
-            "label":label,"category":category,"priority":priority},salt=STATE_SALT)
+            "label":label,"category":category,"priority":priority,"write_access":request.data.get("write_access") is True},salt=STATE_SALT)
         url=AUTH+"/authorize?"+urlencode({"client_id":cfg[0],"response_type":"code",
-            "redirect_uri":cfg[2],"response_mode":"query","scope":SCOPES,
-            "state":state,"prompt":"select_account"})
+            "redirect_uri":cfg[2],"response_mode":"query","scope":WRITE_SCOPES if request.data.get("write_access") is True else SCOPES,
+            "state":state,"prompt":"consent" if request.data.get("write_access") is True else "select_account"})
         return Response({"authorization_url":url})
 
 class MultiMailboxCallback(APIView):
@@ -249,7 +251,7 @@ class MultiMailboxCallback(APIView):
                 "client_id":cfg[0],
                 "client_secret":cfg[1],
                 "redirect_uri":cfg[2],
-                "scope":SCOPES,
+                "scope":WRITE_SCOPES if state.get("write_access") is True else SCOPES,
             }, timeout=20)
             if response.status_code != 200:
                 # Microsoft may provide AADSTS numeric codes. Only the number
@@ -294,10 +296,12 @@ class MultiMailboxCallback(APIView):
                     "encrypted":encrypt(cfg, {
                         "access_token":token["access_token"],
                         "refresh_token":token["refresh_token"],
+                        "scope":token.get("scope",""),
                         "expires_at":timezone.now().timestamp() + int(token.get("expires_in",3600)),
                     }),
                     "provider":"microsoft_graph",
                     "encrypted_at_rest":True,
+                    "archive_permission":"mail.readwrite" in str(token.get("scope","")).lower().split(),
                 })
             return finish("connected")
         except signing.SignatureExpired:
