@@ -1,0 +1,59 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.test import TestCase
+from django.contrib.auth import get_user_model
+from rest_framework.test import APIRequestFactory, force_authenticate
+from .models import DirectoryListing, ListingEvent
+from .views import CandidateList, ListingDecision, DirectorySearch, identity_key
+
+class DirectoryWorkflowTests(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        User = get_user_model()
+        self.user = User.objects.create(email="directory-test@example.invalid")
+        self.payload = dict(name="Example Test Cleaning", category="Cleaning",
+                            city="Montgomery", state="AL",
+                            website="https://example.invalid",
+                            source_url="https://example.invalid/contact",
+                            source_basis="OWNER_SITE")
+
+    def call(self, view, method="get", data=None, founder=True, **kwargs):
+        req = getattr(self.factory, method)("/", data or {}, format="json")
+        force_authenticate(req, user=self.user)
+        with patch("marketplace_directory.views.is_god_mode", return_value=founder):
+            return view.as_view()(req, **kwargs)
+
+    def test_review_publication_and_removal(self):
+        created = self.call(CandidateList, "post", self.payload)
+        self.assertEqual(created.status_code, 201)
+        pk = created.data["id"]
+        def decision(action, **extra):
+            return self.call(ListingDecision, "post", dict(action=action, **extra), pk=pk)
+        def visible():
+            response = self.call(DirectorySearch, founder=False)
+            return response.data["results"] if isinstance(response.data, dict) else response.data
+        self.assertEqual(visible(), [])
+        self.assertEqual(decision("PUBLISH").status_code, 409)
+        self.assertEqual(decision("VERIFY").status_code, 400)
+        self.assertEqual(decision("VERIFY", source_checked=True, publication_permitted=True).status_code, 200)
+        self.assertEqual(visible(), [])
+        self.assertEqual(decision("PUBLISH").status_code, 200)
+        self.assertEqual(len(visible()), 1)
+        self.assertEqual(visible()[0]["participation"], "EXTERNAL_UNCLAIMED")
+        self.assertNotIn("source_url", visible()[0])
+        self.assertEqual(decision("REMOVE").status_code, 200)
+        self.assertEqual(visible(), [])
+        self.assertEqual(ListingEvent.objects.filter(listing_id=pk).count(), 4)
+
+    def test_nonfounder_cannot_create_or_review(self):
+        self.assertEqual(self.call(CandidateList, "post", self.payload, founder=False).status_code, 403)
+        created = self.call(CandidateList, "post", self.payload)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(self.call(ListingDecision, "post", {"action":"PUBLISH"}, founder=False, pk=created.data["id"]).status_code, 403)
+
+    def test_duplicate_and_invalid_contact(self):
+        self.assertEqual(self.call(CandidateList, "post", self.payload).status_code, 201)
+        self.assertEqual(self.call(CandidateList, "post", dict(self.payload, name="EXAMPLE TEST CLEANING")).status_code, 409)
+        self.assertEqual(self.call(CandidateList, "post", dict(self.payload, name="Bad URL", website="javascript:alert(1)")).status_code, 400)
+        self.assertEqual(DirectoryListing.objects.count(), 1)
