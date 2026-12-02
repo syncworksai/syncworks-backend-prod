@@ -35,3 +35,14 @@ class ListingEvent(models.Model):
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
     action = models.CharField(max_length=24)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class DemandSignal(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.CASCADE,related_name="+")
+    day = models.DateField(db_index=True)
+    category_key = models.SlugField(max_length=140)
+    city = models.CharField(max_length=80)
+    state = models.CharField(max_length=2)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["user","day","category_key","city","state"],name="md_demand_daily_unique")]
