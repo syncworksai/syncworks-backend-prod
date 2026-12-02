@@ -159,9 +159,9 @@ class JarvisChiefBriefingView(APIView):
              "headline":f"{len(piper_queue)} handoffs awaiting Sydney review; {len([t for t in piper_current if t['status'] not in {'COMPLETED','CANCELLED'}])} internal tasks open",
              "items":[{
                 "title":f"{h['client_label']} · {h['kind'].replace('_', ' ').title()}",
-                "source":"piper_owner_entered_internal_handoff",
+                "source":h["source"].lower(),
                 "category":"BUSINESS",
-                "next_action":h["next_action"],
+                "next_action":h["next_action"] + ((" · Owner confirmation: " + h["completion_note"][:160]) if h.get("completion_note") else ""),
                 "priority":"HIGH" if h["priority"] >= 80 else "MEDIUM",
                 "detail_url":"/customer/freelance",
              } for h in piper_queue[:5]],
