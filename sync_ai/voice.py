@@ -19,6 +19,7 @@ VOICE_ROLES = {
     "founder_property": "ELEVENLABS_FOUNDER_PROPERTY_VOICE_ID",
     "founder_qa": "ELEVENLABS_FOUNDER_QA_VOICE_ID",
     "founder_finance": "ELEVENLABS_FOUNDER_FINANCE_VOICE_ID",
+    "founder_piper": "ELEVENLABS_FOUNDER_PIPER_VOICE_ID",
 }
 
 
@@ -52,6 +53,8 @@ def configured_voice_id(role: str = "sync") -> str:
         return "6fLd3vCll0LutxnciLI8"
     if role == "founder_finance":
         return "k5o05luU9jyX4sn92sFW"
+    if role == "founder_piper":
+        return "U9VgC8Xinl7nnNsyDd3J"
     if role == "founder_qa":
         return "hpp4J3VqNfWAUOO0d1Us"
     if role in {"sync", "forge"}:
@@ -100,9 +103,9 @@ def synthesize_sync_voice(text: str, role: str = "sync") -> SyncVoiceAudio:
                 "model_id": model_id,
                 "voice_settings": {
                     "stability": 0.68 if role == "founder_chief" else 0.55,
-                    **({"speed": 0.88} if role == "founder_chief" else {}),
+                    **({"speed": 0.88} if role == "founder_chief" else ({"speed": 0.92} if role == "founder_piper" else {})),
                     "similarity_boost": 0.88 if role == "founder_chief" else 0.78,
-                    "style": 0.05 if role == "founder_chief" else 0.18,
+                    "style": 0.05 if role == "founder_chief" else (0.10 if role == "founder_piper" else 0.18),
                     "use_speaker_boost": True,
                 },
             },
