@@ -381,9 +381,28 @@ def executive_inbox_highlights(user):
 
 CHRISTY_BATCH_RECEIPT = "sync_assist.christy.inbox_batch.v1"
 
+def christy_paging_route(cursor):
+    """Use Graph's opaque query on the fixed, owner-scoped Inbox endpoint.
+
+    Graph may canonicalize folder aliases to IDs or OData key syntax.
+    Never follow a supplied host or path with mailbox credentials.
+    """
+    from urllib.parse import urlsplit
+    if not isinstance(cursor, str) or not cursor or len(cursor)>32000:
+        raise ValueError("Invalid paging link")
+    parsed=urlsplit(cursor)
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme.lower()!="https" or parsed.netloc.lower()!="graph.microsoft.com":
+            raise ValueError("Untrusted paging origin")
+    elif not parsed.path.startswith("/") or cursor.startswith("//"):
+        raise ValueError("Invalid relative paging link")
+    if parsed.fragment or not parsed.query or not parsed.path.lower().rstrip("/").endswith("/messages"):
+        raise ValueError("Invalid paging resource")
+    return "/me/mailFolders/inbox/messages?"+parsed.query
+
+
 def christy_next_batch(user):
     """Owner-only read-only backfill; commit a page and its cursor together."""
-    from urllib.parse import urlsplit
     from .assist_multi_mailbox_views import settings, snapshot, graph
     if not _pilot(user):
         return {"status":"BLOCKED","reason":"Not authorized."}
@@ -401,10 +420,10 @@ def christy_next_batch(user):
     params={"$top":50,"$orderby":"receivedDateTime desc","$select":"id,internetMessageId,subject,from,receivedDateTime,hasAttachments,importance"}
     cursor=state.get("next_link")
     if cursor:
-        parsed=urlsplit(cursor)
-        if parsed.scheme!="https" or parsed.netloc!="graph.microsoft.com" or parsed.path.lower()!="/v1.0/me/mailfolders/inbox/messages":
+        try:
+            route=christy_paging_route(cursor)
+        except ValueError:
             return {"status":"BLOCKED","reason":"Saved paging link is invalid; no progress advanced."}
-        route=parsed.path[len("/v1.0"):]+("?" + parsed.query if parsed.query else "")
         params=None
     try:
         data=graph(user,cfg,account,route,params=params)
