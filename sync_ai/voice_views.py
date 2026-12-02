@@ -45,7 +45,7 @@ class SyncVoiceStatusView(APIView):
                     role: {"configured": bool(configured_voice_id(role)) and elevenlabs_configured(),
                            "label": {"sync": "SYNC", "forge": "SYNC Voice / Forge",
                                      "female_assistant": "Gemma / Female Assistant",
-                                     "health": "Female Workout Voice / Health", "founder_chief": "Sydney", "founder_property": "Sarah", "founder_qa": "Kylee"}.get(role, role)}
+                                     "health": "Female Workout Voice / Health", "founder_chief": "Sydney", "founder_property": "Sarah", "founder_qa": "Kylee", "founder_piper": "Piper"}.get(role, role)}
                     for role in VOICE_ROLES if not role.startswith("founder_") or str(request.user.email or "").strip().lower() == "jacoblord7@outlook.com"
                 },
             }
@@ -68,6 +68,8 @@ class SyncVoiceSynthesizeView(APIView):
                 {"detail": "text is required"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if role == "founder_piper" and len(text) > 360:
+            return Response({"detail": "Piper voice preview is limited to 360 characters to protect the pilot budget."}, status=400)
         if len(text) > 10000:
             return Response(
                 {"detail": "text is too long"},
