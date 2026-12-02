@@ -82,3 +82,25 @@ class DemandTests(DirectoryWorkflowTests):
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]["unique_customers"],5)
         self.assertNotIn("user",rows[0])
+
+
+from .research import ResearchIntake
+
+class ResearchIntakeTests(DirectoryWorkflowTests):
+    def test_research_intake_is_bounded_and_requires_approval(self):
+        from uuid import uuid4
+        key = str(uuid4())
+        assignment = {"assignment_id":key,"role":"RESEARCH_ANALYST","kind":"TASK",
+                      "description":"[Marketplace acquisition] Research cleaning businesses",
+                      "state":"ACKNOWLEDGED"}
+        payload = {"assignment_id":key,"candidates":[self.payload]}
+        with patch("marketplace_directory.research._snapshot",return_value={"assignments":[assignment]}):
+            self.assertEqual(self.call(ResearchIntake,"post",payload,founder=False).status_code,403)
+            self.assertEqual(self.call(ResearchIntake,"post",dict(payload,candidates=[self.payload]*21)).status_code,400)
+            result=self.call(ResearchIntake,"post",payload)
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.data["created_count"],1)
+            self.assertEqual(self.call(ResearchIntake,"post",payload).data["created_count"],0)
+            self.assertEqual(DirectoryListing.objects.get().status,"DRAFT")
+        with patch("marketplace_directory.research._snapshot",return_value={"assignments":[dict(assignment,state="AWAITING_REVIEW")]}):
+            self.assertEqual(self.call(ResearchIntake,"post",payload).status_code,403)
