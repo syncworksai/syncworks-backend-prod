@@ -35,3 +35,59 @@ def topup_provider_capacity(processing_cents, other_direct_cents):
 def supplemental_capacity(net_revenue_cents, committed_cents):
     """Conservative aggregate headroom, not a transfer of customer entitlements."""
     return max(0, _nonnegative(net_revenue_cents) // 5 - _nonnegative(committed_cents))
+
+
+def next_offer(used_cents, limit_cents, *, initial_sent=False,
+               initial_declined=False, reminder_sent=False, purchased=False):
+    """Pure decision for one verified billing period.
+
+    Caller must atomically persist notification delivery claims. No notification
+    is sent by this function; a purchase suppresses further unsolicited offers.
+    """
+    flags = (initial_sent, initial_declined, reminder_sent, purchased)
+    if any(type(flag) is not bool for flag in flags):
+        raise ValueError("Expected boolean offer state")
+    if (initial_declined or reminder_sent) and not initial_sent:
+        raise ValueError("Invalid offer history")
+    if reminder_sent and not initial_declined:
+        raise ValueError("Reminder requires a declined initial offer")
+    decision = usage_decision(used_cents, limit_cents)
+    if purchased:
+        return None
+    if decision["offer_topup"] and not initial_sent:
+        return "initial"
+    if decision["reminder"] and initial_declined and not reminder_sent:
+        return "reminder"
+    return None
+
+
+def current_period_credit(*, now, period_start, period_end, credit_cents):
+    """Return remaining eligible credit amount for its original billing period.
+
+    Caller supplies verified payment/grant amount and canonical billing bounds;
+    this does not reconcile spending, authorize a purchase or reserve a call.
+    """
+    from datetime import datetime, timezone
+    dates = (now, period_start, period_end)
+    if any(not isinstance(value, datetime) or value.utcoffset() is None for value in dates):
+        raise ValueError("Expected timezone-aware billing timestamps")
+    now, start, end = (value.astimezone(timezone.utc) for value in dates)
+    if start >= end:
+        raise ValueError("Invalid billing period")
+    credit = _nonnegative(credit_cents)
+    return credit if start <= now < end else 0
+
+
+def validate_manual_grant(amount_cents, available_reserve_cents, *, approved):
+    """Check a proposed preset/custom grant; not a persistent authorization.
+
+    Caller must verify founder authority, approval identity, period, reason,
+    and recheck aggregate reserve under an atomic lock before recording a grant.
+    """
+    amount = _nonnegative(amount_cents)
+    reserve = _nonnegative(available_reserve_cents)
+    if approved is not True:
+        raise ValueError("Explicit founder approval required")
+    if amount == 0 or amount > reserve:
+        raise ValueError("Grant exceeds available discretionary reserve")
+    return amount
