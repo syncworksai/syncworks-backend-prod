@@ -243,3 +243,30 @@ class WorkdayPilotTests(APITestCase):
         self.assertFalse(
             AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists()
         )
+
+
+    def test_pipeline_stage_priority_and_suppression(self):
+        from sync_ai.assist_growth_prospects import CREATE, UPDATE
+        from sync_ai.assist_workday_execution import _latest_prospects, _sales, WORKFLOW_VERSION
+        from uuid import uuid4
+        ids = {}
+        for stage in ("RESPONDED", "READY_FOR_REVIEW", "TRIAL", "DO_NOT_CONTACT"):
+            key = str(uuid4())
+            ids[stage] = key
+            AuditLog.objects.create(actor=self.owner, action=CREATE, metadata={
+                "prospect_id":key, "company":stage, "stage":stage,
+                "niche":"home_services", "draft":"Initial introduction",
+            })
+        self.assertEqual([p["stage"] for p in _latest_prospects(self.owner)],
+                         ["RESPONDED", "TRIAL", "READY_FOR_REVIEW"])
+        goal={"steps":[{"role":"RESEARCH_ANALYST","status":"COMPLETED","verified_by":"owner",
+            "worker_receipt":{"status":"AWAITING_APPROVAL","workflow_version":WORKFLOW_VERSION,
+                "step_id":"research","receipt_id":"receipt",
+                "output":[{"prospect_id":v} for v in ids.values()]}}]}
+        AuditLog.objects.create(actor=self.owner,action=UPDATE,metadata={
+            "prospect_id":ids["TRIAL"],"stage":"DO_NOT_CONTACT"})
+        result=_sales(self.owner,goal,None)
+        self.assertEqual([p["stage"] for p in result["output"]],["RESPONDED","READY_FOR_REVIEW"])
+        self.assertEqual(result["output"][0]["draft_kind"],"REVIEW_CHECKLIST")
+        self.assertEqual(result["output"][1]["draft_kind"],"INTRODUCTION")
+        self.assertTrue(all(not p["sent"] for p in result["output"]))

@@ -23,6 +23,17 @@ MAX_PUBLIC_REQUESTS_PER_DAY = 10
 SUPPORTED = {"RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER", "CHIEF_OF_STAFF", "EXECUTIVE_ASSISTANT"}
 WORKFLOW_VERSION = "internal-prospect-v1"
 
+# Priority represents the next recorded pipeline action, not a predicted conversion.
+STAGE_ACTIONS = {
+    "RESPONDED": (10, "Review reply and prepare a response"),
+    "DEMO_BOOKED": (20, "Prepare demo agenda and confirm owner-recorded meeting details"),
+    "TRIAL": (30, "Review onboarding and ask about unresolved issues"),
+    "CONTACTED_MANUALLY": (40, "Review prior contact before proposing follow-up"),
+    "READY_FOR_REVIEW": (50, "Verify business fit and review introduction"),
+    "RESEARCH": (60, "Complete source verification before outreach"),
+}
+
+
 
 def _latest_prospects(user):
     """Return only explicit owner-entered prospects, never inferred contacts."""
@@ -45,10 +56,10 @@ def _latest_prospects(user):
             }
         elif key in rows:
             rows[key]["stage"] = str(m.get("stage") or rows[key]["stage"])
-    return [
-        item for item in reversed(list(rows.values()))
-        if item["stage"] not in {"DO_NOT_CONTACT", "NOT_INTERESTED", "CLOSED_WON"}
-    ][:MAX_PROSPECTS]
+    return sorted(
+        (item for item in reversed(list(rows.values())) if item["stage"] in STAGE_ACTIONS),
+        key=lambda item: STAGE_ACTIONS[item["stage"]][0],
+    )[:MAX_PROSPECTS]
 
 
 def _research(user, goal, _step):
@@ -119,8 +130,11 @@ def _sales(user, goal, _step):
     source_ids = {x.get("prospect_id") for x in source.get("output", []) if isinstance(x, dict)}
     current = [p for p in _latest_prospects(user) if p["id"] in source_ids]
     drafts = [
-        {"prospect_id": p["id"], "company": p["company"], "draft": p["draft"],
-         "channel": "OWNER_REVIEW_ONLY", "sent": False}
+        {"prospect_id": p["id"], "company": p["company"],
+         "channel": "OWNER_REVIEW_ONLY", "sent": False,
+         "stage": p["stage"], "next_action": STAGE_ACTIONS[p["stage"]][1],
+         "draft_kind": "INTRODUCTION" if p["stage"] == "READY_FOR_REVIEW" else "REVIEW_CHECKLIST",
+         "draft": p["draft"] if p["stage"] == "READY_FOR_REVIEW" else STAGE_ACTIONS[p["stage"]][1] + ". Review the actual record before drafting a message."}
         for p in current if p["draft"]
     ]
     # Public search listings are not automatically qualified, imported, or contacted.
@@ -181,11 +195,10 @@ def _marketing(user, goal, _step):
     if not source:
         return {"status": "BLOCKED", "message": "Owner-approved Research Analyst results are required before a campaign draft.",
                 "output": [], "sources": []}
-    companies = [
-        {"company": str(item.get("company") or item.get("title") or "")[:160],
-         "source_url": str(item.get("website") or "")[:300]}
-        for item in source.get("output", []) if isinstance(item, dict)
-    ][:MAX_PROSPECTS]
+    approved_ids = {item.get("prospect_id") for item in source.get("output", []) if isinstance(item, dict)}
+    companies = [{"company": p["company"], "source_url": p["website"], "niche": p["niche"]}
+                 for p in _latest_prospects(user) if p["id"] in approved_ids]
+    # Do not use suppressed prospects or unverified public snippets as campaign targets.
     if not companies:
         return {"status": "BLOCKED", "message": "The approved research contains no usable company records.",
                 "output": [], "sources": []}
@@ -196,7 +209,12 @@ def _marketing(user, goal, _step):
             {"title": "Internal campaign draft", "channel": "OWNER_REVIEW_ONLY", "sent": False,
              "draft": "Proposed theme: explain SyncWorks scheduling, service coordination, and business operations. "
                       "Verify company suitability, claims, and consent before any outreach.",
-             "records": len(companies), "companies": companies}
+             "records": len(companies), "companies": companies,
+             "deliverables": [
+                 {"kind": "ORGANIC_SOCIAL_DRAFT", "text": "Run a local service business? Explore SyncWorks for customer requests, scheduling and operations. Ask us for a demo."},
+                 {"kind": "DEMO_OUTLINE", "text": "Show customer request intake, scheduling and business workflow. Verify available features and current pricing before the demo."},
+                 {"kind": "MEASUREMENT_PLAN", "metrics": ["published_posts", "inbound_inquiries", "demos_booked", "verified_signups"], "actuals": None}
+             ]}
         ],
         "sources": [{"type": "approved_workday_receipt", "receipt_id": source["receipt_id"]}],
     }
