@@ -270,3 +270,25 @@ class WorkdayPilotTests(APITestCase):
         self.assertEqual(result["output"][0]["draft_kind"],"REVIEW_CHECKLIST")
         self.assertEqual(result["output"][1]["draft_kind"],"INTRODUCTION")
         self.assertTrue(all(not p["sent"] for p in result["output"]))
+
+
+    def test_rebecca_triage_is_founder_only_and_read_only(self):
+        from user_accounts.models.support_requests import SupportRequest
+        from sync_ai.assist_workday_execution import _support
+        billing=SupportRequest.objects.create(requester=self.other,kind="BILLING",title="Invoice question",body="Private customer details")
+        feature=SupportRequest.objects.create(requester=self.other,kind="FEATURE",title="Feature")
+        SupportRequest.objects.create(requester=self.other,kind="BUG",status="CLOSED")
+        self.assertEqual(_support(self.other,{},None)["status"],"BLOCKED")
+        report=_support(self.owner,{},None)
+        self.assertEqual(report["status"],"AWAITING_APPROVAL")
+        self.assertEqual([r["support_id"] for r in report["output"]],[billing.pk,feature.pk])
+        self.assertTrue(all(not r["sent"] for r in report["output"]))
+        self.assertNotIn("Private customer details",str(report))
+        self.assertEqual(SupportRequest.objects.get(pk=billing.pk).status,"OPEN")
+        self.client.force_authenticate(self.owner)
+        goal=self.client.post(BASE,{"goal":"Review support","steps":[{"role":"CUSTOMER_SERVICE","task":"Triage support requests"},{"role":"CHIEF_OF_STAFF","task":"Review support results"}]},format="json").data["goals"][0]
+        result=self.client.post(BASE+goal["id"]+"/run/")
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.data["last_execution"]["role"],"CUSTOMER_SERVICE")
+        self.assertEqual(result.data["last_execution"]["model_calls"],0)
+        self.assertEqual(result.data["last_execution"]["messages_sent"],0)
