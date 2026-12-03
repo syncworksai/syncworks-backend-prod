@@ -36,6 +36,9 @@ class UserJarvisProfileView(APIView):
         return Response(product_payload(request.user))
 
     def patch(self, request):
+        # Plan changes are server-owned; profile editing must not grant paid access.
+        if "plan" in request.data:
+            return Response({"detail": "Subscription plan is managed by billing."}, status=400)
         save_profile(request.user, request.data)
         AuditLog.objects.create(actor=request.user, action="sync_assistant.profile.updated", metadata={"fields": sorted(request.data.keys())})
         return Response(product_payload(request.user))
