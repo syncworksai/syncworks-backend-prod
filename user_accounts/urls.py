@@ -51,6 +51,7 @@ from user_accounts.viewsets.platform_broadcasts import (
 )
 
 from user_accounts.viewsets.platform_business_prospects import PlatformBusinessProspectViewSet
+from user_accounts.viewsets.concierge_demand import record_demand, demand_summary
 from user_accounts.viewsets.platform_pilot_readiness import PilotReadinessAPIView
 from user_accounts.viewsets.platform_console import (
     PlatformBillingSummaryViewSet,
@@ -623,6 +624,8 @@ urlpatterns = [
     path("sales-os/stages/", salesos_stage_list, name="sales-os-stages"),
     path("sales-os/stages/<int:pk>/", salesos_stage_detail, name="sales-os-stage-detail"),
 
+    path("concierge/demand/", record_demand, name="concierge-demand"),
+    path("platform/concierge/demand/", demand_summary, name="platform-concierge-demand"),
     path("salesos/prospects/", salesos_prospect_list, name="salesos-prospects"),
     path("salesos/prospects/<int:pk>/", salesos_prospect_detail, name="salesos-prospect-detail"),
     path("sales-os/prospects/", salesos_prospect_list, name="sales-os-prospects"),
