@@ -104,3 +104,28 @@ class ResearchIntakeTests(DirectoryWorkflowTests):
             self.assertEqual(DirectoryListing.objects.get().status,"DRAFT")
         with patch("marketplace_directory.research._snapshot",return_value={"assignments":[dict(assignment,state="AWAITING_REVIEW")]}):
             self.assertEqual(self.call(ResearchIntake,"post",payload).status_code,403)
+
+
+from datetime import timedelta
+from .reporting import SalesEvidence
+
+class SalesEvidenceTests(DirectoryWorkflowTests):
+    def test_report_filters_privacy_and_source_labels(self):
+        today=timezone.localdate()
+        ServiceCategory.objects.create(name="Test Plumbing",key="test-plumbing")
+        for i in range(5):
+            user=get_user_model().objects.create(email=f"sales-evidence-{i}@example.invalid")
+            for offset in (0,10):
+                DemandSignal.objects.create(user=user,day=today-timedelta(days=offset),category_key="test-plumbing",city="montgomery",state="AL")
+        filters={"days":30,"city":"Montgomery","state":"AL","category_key":"test-plumbing"}
+        self.assertEqual(self.call(SalesEvidence,data=filters,founder=False).status_code,403)
+        self.assertEqual(self.call(SalesEvidence,data={"days":2}).status_code,400)
+        response=self.call(SalesEvidence,data=filters)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.data["external_sources"]["count"],None)
+        self.assertEqual(len(response.data["results"]),1)
+        row=response.data["results"][0]
+        self.assertEqual(row["accounts"],5)
+        self.assertIn("not a confirmed lead",row["sales_copy"])
+        self.assertNotIn("user",row)
+        self.assertEqual(self.call(SalesEvidence,data=dict(filters,city="Other")).data["results"],[])
