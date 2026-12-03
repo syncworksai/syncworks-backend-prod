@@ -1,42 +1,52 @@
-"""Account-scoped sandbox preference endpoint; never grants premium access."""
+"""Authenticated scheduling preferences with isolated persistence and optimistic locking."""
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from user_accounts.models import AuditLog, CustomerSettings
+from user_accounts.models import AuditLog
+from personal_calendar.models import SydneySchedulingPreference
 from .scheduling_preferences import default_preferences, validate_preferences
 
 
-KEY = "sydney_schedule_preferences_v1"
+def reply(body, status=200):
+    return Response(body, status=status, headers={"Cache-Control": "private, no-store"})
 
 
 class SydneySchedulingPreferencesView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        row = CustomerSettings.objects.filter(user=request.user).first()
-        root = row.finance_profile or {} if row else {}
-        stored = root.get(KEY)
+        row = SydneySchedulingPreference.objects.filter(owner=request.user).first()
         try:
-            preferences = validate_preferences(stored) if stored is not None else default_preferences()
+            preferences = validate_preferences(row.preferences) if row else default_preferences()
         except ValueError:
-            return Response({"detail": "Stored scheduling preferences require review."}, status=409)
-        return Response({"preferences": preferences, "configured": stored is not None,
-                         "automation_active": False})
+            return reply({"detail": "Stored scheduling preferences require review."}, 409)
+        return reply({"preferences": preferences, "configured": row is not None,
+                      "revision": row.revision if row else 0, "automation_active": False})
 
     def put(self, request):
+        if not isinstance(request.data, dict) or set(request.data) != {"preferences", "revision"}:
+            return reply({"detail": "Provide preferences and revision."}, 400)
+        revision = request.data["revision"]
+        if type(revision) is not int or revision < 0:
+            return reply({"detail": "Invalid revision."}, 400)
         try:
-            preferences = validate_preferences(request.data)
+            preferences = validate_preferences(request.data["preferences"])
         except ValueError as exc:
-            return Response({"detail": str(exc)}, status=400)
+            return reply({"detail": str(exc)}, 400)
         with transaction.atomic():
-            get_user_model().objects.select_for_update().get(pk=request.user.pk)
-            row, _ = CustomerSettings.objects.select_for_update().get_or_create(user=request.user)
-            root = dict(row.finance_profile or {})
-            root[KEY] = preferences
-            row.finance_profile = root
-            row.save(update_fields=["finance_profile", "updated_at"])
-            AuditLog.objects.create(actor=request.user, action="sydney.schedule_preferences.updated",
-                                    metadata={"schema_version": 1})
-        return Response({"preferences": preferences, "configured": True, "automation_active": False})
+            owner = get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            row = SydneySchedulingPreference.objects.select_for_update().filter(owner=owner).first()
+            if revision != (row.revision if row else 0):
+                return reply({"detail": "Preferences changed elsewhere. Reload before saving."}, 409)
+            if row is None:
+                row = SydneySchedulingPreference.objects.create(owner=owner, preferences=preferences)
+            else:
+                row.preferences = preferences
+                row.revision += 1
+                row.save(update_fields=["preferences", "revision", "updated_at"])
+            AuditLog.objects.create(actor=owner, action="sydney.schedule_preferences.updated",
+                                    metadata={"schema_version": 1, "revision": row.revision})
+        return reply({"preferences": preferences, "configured": True,
+                      "revision": row.revision, "automation_active": False})
