@@ -1,5 +1,6 @@
 from unittest import TestCase
-from sync_ai.commercial_usage_policy import usage_decision, topup_provider_capacity, supplemental_capacity
+from datetime import datetime, timedelta, timezone
+from sync_ai.commercial_usage_policy import usage_decision, topup_provider_capacity, supplemental_capacity, next_offer, current_period_credit, validate_manual_grant
 
 
 class CommercialUsagePolicyTests(TestCase):
@@ -21,3 +22,25 @@ class CommercialUsagePolicyTests(TestCase):
         for invalid in (-1, True, 1.5, None):
             with self.assertRaises(ValueError):
                 usage_decision(invalid, 100)
+
+    def test_offer_history(self):
+        self.assertIsNone(next_offer(79, 100))
+        self.assertEqual(next_offer(80, 100), "initial")
+        self.assertIsNone(next_offer(90, 100, initial_sent=True))
+        self.assertEqual(next_offer(90, 100, initial_sent=True, initial_declined=True), "reminder")
+        self.assertIsNone(next_offer(99, 100, initial_sent=True, initial_declined=True, reminder_sent=True))
+        self.assertIsNone(next_offer(99, 100, purchased=True))
+        with self.assertRaises(ValueError):
+            next_offer(90, 100, initial_declined=True)
+
+    def test_period_expiration(self):
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        end = start + timedelta(days=31)
+        self.assertEqual(current_period_credit(now=start, period_start=start, period_end=end, credit_cents=50), 50)
+        self.assertEqual(current_period_credit(now=end, period_start=start, period_end=end, credit_cents=50), 0)
+
+    def test_grant_approval_and_capacity(self):
+        self.assertEqual(validate_manual_grant(25, 100, approved=True), 25)
+        for amount, approved in [(0, True), (101, True), (25, False)]:
+            with self.assertRaises(ValueError):
+                validate_manual_grant(amount, 100, approved=approved)
