@@ -879,7 +879,15 @@ class JarvisChiefOrchestratorView(APIView):
         match=re.fullmatch(r"(?:please )?(?:assign|ask|delegate to)\s+(sarah|kylee|yasmine|christy|whitney|olivia|naomi|rebecca|sophia|fitness coach)\s+(?:to\s+)?(.+)",objective,re.I)
         roles={"sarah":"PROPERTY_MANAGER","kylee":"QUALITY_ASSURANCE","yasmine":"TECHNOLOGY_RESEARCH","christy":"EXECUTIVE_ASSISTANT","whitney":"BUSINESS_MANAGER","olivia":"SALES_MANAGER","naomi":"MARKETING_MANAGER","rebecca":"CUSTOMER_SERVICE","sophia":"RESEARCH_ANALYST","fitness coach":"PERSONAL_TRAINER"}
         growth=bool(re.fullmatch(r"(?:please )?(?:coordinate|run|prepare|review) (?:my |the )?(?:internal )?(?:prospect|sales) (?:review|outreach review|research workflow)[.!]?",objective,re.I))
-        if not match and not growth:
+        # Narrow explicit business-acquisition command, never a hiring request.
+        growth_review = bool(re.fullmatch(
+            r"(?:please )?(?:run|coordinate|review) (?:our |my |the )?(?:current )?(?:business growth review|business recruitment pipeline|business acquisition pipeline)[.!]?",
+            objective,re.I))
+        if growth_review:
+            from user_accounts.services.god_mode import is_god_mode
+            if not is_god_mode(request.user):
+                return Response({"detail":"Founder access required."},status=403)
+        if not match and not growth and not growth_review:
             return Response({"handled":False,"reason":"No supported execution objective matched."})
         with transaction.atomic():
             get_user_model().objects.select_for_update().get(pk=request.user.pk)
@@ -900,16 +908,18 @@ class JarvisChiefOrchestratorView(APIView):
             if AuditLog.objects.filter(actor=request.user,action=GOAL_CREATED).count()>=MAX_GOALS:
                 return Response({"detail":"Pilot goal limit reached."},status=429)
             identifier=str(uuid4())
-            steps=[{"id":str(uuid4()),"role":role,"task":task} for role,task in [
+            from .assist_delegation_views import TEMPLATES
+            assignments = TEMPLATES["BUSINESS_GROWTH_REVIEW"] if growth_review else [
                 ("RESEARCH_ANALYST","Review existing internal prospect records."),
                 ("SALES_MANAGER","Prepare unsent outreach from approved research."),
-                ("CHIEF_OF_STAFF","Summarize approved results and decisions.")]]
+                ("CHIEF_OF_STAFF","Summarize approved results and decisions.")]
+            steps=[{"id":str(uuid4()),"role":role,"task":task} for role,task in assignments]
             AuditLog.objects.create(actor=request.user,action=GOAL_CREATED,metadata={"goal_id":identifier,"goal":objective,"steps":steps,"source_mode":"INTERNAL_ONLY","public_search_query":"","sydney_request_id":key,"sydney_objective":objective})
             job,result=enqueue_goal(request.user,identifier)
             if job is None:
                 transaction.set_rollback(True)
                 return Response({"detail":"Could not enroll internal workflow."},status=409)
-            return Response({"handled":True,"kind":"goal","id":identifier,"created":True,"job":serialize_job(job),"message":"Internal prospect review queued with research, sales drafts and executive review. Each handoff requires review. No external messages will be sent.","url":"/sync/assist/daily"},status=201)
+            return Response({"handled":True,"kind":"goal","id":identifier,"created":True,"job":serialize_job(job),"message":("Business acquisition review queued. Goal "+identifier+"; job "+job.state+". Sophia, Olivia, Naomi, Rebecca and Sydney are assigned. Each handoff requires review; no external messages will be sent." if growth_review else "Internal prospect review queued with research, sales drafts and executive review. Each handoff requires review. No external messages will be sent."),"url":"/sync/assist/daily"},status=201)
 
 
 def refresh_due_sydney_sports():
