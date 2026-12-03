@@ -77,6 +77,33 @@ def record_demand(request):
 def demand_summary(request):
     if not is_god_mode(request.user):
         return Response({"detail": "Forbidden."}, status=403)
+    if request.query_params.get("report") == "business_activity":
+        from django.db.models import Count
+        from django.db.models.fields.json import KeyTextTransform
+        from user_accounts.models import Business
+        now = timezone.localtime()
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        rows = AuditLog.objects.filter(
+            action__in=["marketplace.accepted.v1", "marketplace.declined.v1"],
+            created_at__gte=month_start, created_at__lte=now,
+        ).annotate(business_key=KeyTextTransform("business_id", "metadata")).values(
+            "business_key", "action"
+        ).annotate(total=Count("pk"))
+        groups = {}
+        for row in rows:
+            key = row["business_key"]
+            if not key or not str(key).isdigit():
+                continue
+            business_id = int(key)
+            group = groups.setdefault(business_id, {"business_id": business_id, "accepted": 0, "declined": 0})
+            field = "accepted" if row["action"] == "marketplace.accepted.v1" else "declined"
+            group[field] += row["total"]
+        names = dict(Business.objects.filter(pk__in=list(groups)).values_list("pk", "name"))
+        for key, group in groups.items():
+            group["business_name"] = names.get(key, "Unavailable business")
+        return Response({"month_start": month_start.isoformat(), "as_of": now.isoformat(),
+                         "businesses": sorted(groups.values(), key=lambda item: (-item["accepted"], item["business_id"])),
+                         "note": "Recorded marketplace acceptance and decline events only; historical events before instrumentation are not backfilled."})
     days = request.query_params.get("days", "7")
     if days not in {"7", "30"}:
         return Response({"detail": "Choose 7 or 30 days."}, status=400)
