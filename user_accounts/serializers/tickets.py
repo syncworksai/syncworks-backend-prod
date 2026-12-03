@@ -696,11 +696,32 @@ class TicketSerializer(serializers.ModelSerializer):
         }
 
     def to_representation(self, instance):
-        data = super().to_representation(instance)
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        owner = getattr(user, "id", None) == instance.customer_id
+        owner = user is not None and getattr(user, "id", None) == instance.customer_id
         admin = bool(getattr(user, "is_superuser", False) or getattr(user, "is_platform_admin", False))
+        if instance.is_marketplace and not instance.assigned_business_id and not owner and not admin:
+            # Serialize only public fields, rather than constructing and discarding
+            # private quotes, invoices, workflow and customer representations.
+            data = {
+                "id": instance.pk,
+                "ticket_code": self.get_ticket_code(instance),
+                "category": instance.category_id,
+                "category_name": self.get_category_name(instance),
+                "category_key": self.get_category_key(instance),
+                "category_path": self.get_category_path(instance),
+                "category_root_key": self.get_category_root_key(instance),
+                "status": instance.status,
+                "is_marketplace": True,
+                "service_zip": instance.service_zip or getattr(instance.service_request, "zip_code", ""),
+                "service_radius_miles": instance.service_radius_miles,
+                "created_at": serializers.DateTimeField().to_representation(instance.created_at),
+                "archived_at": None,
+                "is_archived": instance.is_archived,
+            }
+            data.update(self._marketplace_activity(instance))
+            return data
+        data = super().to_representation(instance)
         if owner or (instance.is_marketplace and not instance.assigned_business_id):
             data.update(self._marketplace_activity(instance))
         if owner or admin:
@@ -708,17 +729,6 @@ class TicketSerializer(serializers.ModelSerializer):
                 ticket=instance, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE,
                 business_id__isnull=False,
             ).values("business_id").distinct().count()
-        # Unclaimed marketplace opportunities must never expose contact details
-        # or free-form customer content, even through retrieve/list endpoints.
-        if instance.is_marketplace and not instance.assigned_business_id and not owner and not admin:
-            allowed = {
-                "id", "ticket_code", "category", "category_name", "category_key",
-                "category_path", "category_root_key", "status", "is_marketplace",
-                "service_zip", "service_radius_miles", "created_at",
-                "archived_at", "is_archived", "queue_entered_at", "queue_current_seconds",
-                "queue_recorded_seconds", "queue_history_available",
-            }
-            return {key: value for key, value in data.items() if key in allowed}
         return data
 
     def _is_customer_request(self) -> bool:
