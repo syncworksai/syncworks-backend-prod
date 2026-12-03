@@ -20,7 +20,7 @@ WORKED = "sync_assist.workday.worker_receipt"
 MAX_PROSPECTS = 15
 MAX_ATTEMPTS = 3
 MAX_PUBLIC_REQUESTS_PER_DAY = 10
-SUPPORTED = {"RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER", "CHIEF_OF_STAFF", "EXECUTIVE_ASSISTANT"}
+SUPPORTED = {"RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER", "CHIEF_OF_STAFF", "EXECUTIVE_ASSISTANT", "CUSTOMER_SERVICE"}
 WORKFLOW_VERSION = "internal-prospect-v1"
 
 # Priority represents the next recorded pipeline action, not a predicted conversion.
@@ -166,10 +166,35 @@ def _sales(user, goal, _step):
     }
 
 
+def _support(user, goal, _step):
+    from user_accounts.services.god_mode import is_god_mode
+    from user_accounts.models.support_requests import SupportRequest
+    from django.db.models import Case, When, Value, IntegerField
+    if not is_god_mode(user):
+        return {"status":"BLOCKED","message":"Founder authorization required for platform support review.","output":[],"sources":[]}
+    active = SupportRequest.objects.filter(status__in=["OPEN","IN_PROGRESS"])
+    rows = list(active.annotate(priority_order=Case(
+        When(kind="UNLOCK",then=Value(0)),When(kind="BILLING",then=Value(1)),
+        When(kind="BUG",then=Value(2)),default=Value(3),output_field=IntegerField()
+    )).order_by("priority_order","created_at","id")[:15])
+    actions = {"UNLOCK":"Review account access and confirm authorized recovery",
+               "BILLING":"Review invoice and payment evidence before replying",
+               "BUG":"Reproduce issue and prepare technical handoff",
+               "FEATURE":"Record feedback and evaluate impact",
+               "OTHER":"Review request and identify next action"}
+    return {"status":"AWAITING_APPROVAL","message":"Reviewed active support records; no replies sent or cases closed.",
+            "output":[{"support_id":r.pk,"kind":r.kind,"status":r.status,
+                       "priority":"HIGH" if r.kind in {"UNLOCK","BILLING","BUG"} else "MEDIUM",
+                       "next_action":actions.get(r.kind,actions["OTHER"]),
+                       "response_draft":"Thank you for contacting SyncWorks. We are reviewing your request and will confirm the next steps.",
+                       "sent":False} for r in rows],
+            "sources":[{"type":"platform_support_request","id":r.pk} for r in rows]}
+
+
 def _chief(user, goal, _step):
     receipts = [
         s["worker_receipt"] for s in goal["steps"]
-        if s["role"] in {"RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER"} and s["status"] == "COMPLETED"
+        if s["role"] in {"RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER", "CUSTOMER_SERVICE"} and s["status"] == "COMPLETED"
         and s.get("verified_by") == "owner" and s.get("worker_receipt")
     ]
     if not receipts:
@@ -248,7 +273,7 @@ def _executive_assistant(user, goal, _step):
 HANDLERS = {
     "RESEARCH_ANALYST": _research, "SALES_MANAGER": _sales,
     "MARKETING_MANAGER": _marketing, "CHIEF_OF_STAFF": _chief,
-    "EXECUTIVE_ASSISTANT": _executive_assistant,
+    "EXECUTIVE_ASSISTANT": _executive_assistant, "CUSTOMER_SERVICE": _support,
 }
 
 
@@ -286,7 +311,7 @@ def execute_one(user, goal_id):
                 continue
             if item["role"] == "CHIEF_OF_STAFF" and not any(
                 _source_output(user, goal, role)
-                for role in ("RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER")
+                for role in ("RESEARCH_ANALYST", "SALES_MANAGER", "MARKETING_MANAGER", "CUSTOMER_SERVICE")
             ):
                 continue
             candidate = item
