@@ -669,6 +669,24 @@ class TicketSerializer(serializers.ModelSerializer):
             "opportunity_profile",
         ]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        owner = getattr(user, "id", None) == instance.customer_id
+        admin = bool(getattr(user, "is_superuser", False) or getattr(user, "is_platform_admin", False))
+        # Unclaimed marketplace opportunities must never expose contact details
+        # or free-form customer content, even through retrieve/list endpoints.
+        if instance.is_marketplace and not instance.assigned_business_id and not owner and not admin:
+            allowed = {
+                "id", "ticket_code", "category", "category_name", "category_key",
+                "category_path", "category_root_key", "status", "is_marketplace",
+                "service_zip", "service_radius_miles", "created_at",
+                "archived_at", "is_archived",
+            }
+            return {key: value for key, value in data.items() if key in allowed}
+        return data
+
     def _is_customer_request(self) -> bool:
         try:
             request = self.context.get("request")
