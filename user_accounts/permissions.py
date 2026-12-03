@@ -1,11 +1,10 @@
 # backend/user_accounts/permissions.py
 from __future__ import annotations
 
-from rest_framework.exceptions import NotFound
+from django.db.models import Q
 from rest_framework.permissions import BasePermission
 
 from user_accounts.models import Business, BusinessMember, Ticket
-from user_accounts.services.tickets import marketplace_tickets_for_business
 
 
 # ----------------------------
@@ -181,136 +180,62 @@ class CanManageTeam(BasePermission):
 # Ticket isolation permissions (keep this!)
 # ----------------------------
 
-def _ticket_from_view(view, request) -> Ticket | None:
-    tid = request.query_params.get("ticket") or request.data.get("ticket")
-    if tid:
-        try:
-            return Ticket.objects.get(pk=int(tid))
-        except Exception:
-            raise NotFound("Ticket not found.")
-
-    pk = getattr(view, "kwargs", {}).get("pk")
-    if pk:
-        try:
-            return Ticket.objects.get(pk=int(pk))
-        except Exception:
-            pass
-
-    try:
-        obj = view.get_object()
-    except Exception:
-        return None
-
-    if isinstance(obj, Ticket):
-        return obj
-
-    if hasattr(obj, "ticket"):
-        try:
-            return obj.ticket
-        except Exception:
-            return None
-
-    if hasattr(obj, "ticket_id"):
-        try:
-            return Ticket.objects.get(pk=int(obj.ticket_id))
-        except Exception:
-            return None
-
-    return None
-
-
 class TicketParticipantRequired(BasePermission):
-    """
-    Gate access to ticket-related objects (messages/attachments/quotes/invoices).
-    Allowed if:
-      - platform admin / superuser
-      - customer who owns the ticket
-      - SBO who owns the assigned business OR can see the marketplace ticket (eligible)
-      - EMPLOYEE who is member of assigned business OR can see the marketplace ticket (eligible via any business they belong to)
-    """
+    """Private related records require actual participation, not marketplace eligibility."""
     message = "You do not have access to this ticket."
 
     def has_permission(self, request, view):
         user = request.user
         if not user or not user.is_authenticated:
             return False
-
-        if _is_platform_admin(user):
+        # Detail access is checked against the related object's actual ticket,
+        # never against a caller-supplied ticket identifier or object primary key.
+        if getattr(view, "detail", False):
             return True
-
-        ticket = _ticket_from_view(view, request)
-        if ticket is None:
-            # list endpoints without ?ticket= can pass; queryset filtering should still apply
-            return True
-
+        action = getattr(view, "action", None)
+        tid = request.data.get("ticket") if action == "create" else request.query_params.get("ticket")
+        if not tid:
+            return False
+        try:
+            ticket = Ticket.objects.select_related("assigned_business").get(pk=int(tid))
+        except (TypeError, ValueError, Ticket.DoesNotExist):
+            return False
         return self._user_can_access_ticket(user, ticket)
 
     def has_object_permission(self, request, view, obj):
         user = request.user
-        if not user or not user.is_authenticated:
-            return False
-
-        if _is_platform_admin(user):
-            return True
-
         ticket = obj if isinstance(obj, Ticket) else getattr(obj, "ticket", None)
-        if ticket is None and hasattr(obj, "ticket_id"):
-            try:
-                ticket = Ticket.objects.get(pk=int(obj.ticket_id))
-            except Exception:
-                return False
-
-        if ticket is None:
+        if ticket is None or not self._user_can_access_ticket(user, ticket):
             return False
-
-        return self._user_can_access_ticket(user, ticket)
+        # Related objects cannot be moved to a different ticket through update.
+        if request.method in ("PUT", "PATCH") and "ticket" in request.data:
+            try:
+                if int(request.data["ticket"]) != ticket.pk:
+                    return False
+            except (ValueError, TypeError):
+                return False
+        return True
 
     @staticmethod
     def _user_can_access_ticket(user, ticket: Ticket) -> bool:
-        # Customer owns it
-        if _role_is(user, "CUSTOMER") and getattr(ticket, "customer_id", None) == user.id:
+        if not user or not user.is_authenticated:
+            return False
+        if _is_platform_admin(user):
             return True
-
-        biz_id = getattr(ticket, "assigned_business_id", None)
-        if biz_id:
-            # SBO owns assigned business
-            if _role_is(user, "SBO"):
-                try:
-                    return ticket.assigned_business and ticket.assigned_business.owner_id == user.id
-                except Exception:
-                    return False
-
-            # Employee is member of assigned business
-            if _role_is(user, "EMPLOYEE"):
-                return BusinessMember.objects.filter(
-                    user_id=user.id,
-                    business_id=biz_id,
-                    is_active=True,
-                ).exists()
-
-        # Marketplace: ONLY if eligible (not global)
-        if getattr(ticket, "is_marketplace", False) and _role_is(user, "SBO", "EMPLOYEE"):
-            if _role_is(user, "SBO"):
-                biz = Business.objects.filter(owner_id=user.id, is_active=True).first()
-                if not biz:
-                    return False
-                eligible_ids = set(marketplace_tickets_for_business(biz).values_list("id", flat=True))
-                return ticket.id in eligible_ids
-
-            if _role_is(user, "EMPLOYEE"):
-                biz_ids = list(
-                    BusinessMember.objects.filter(user_id=user.id, is_active=True)
-                    .values_list("business_id", flat=True)
-                )
-                if not biz_ids:
-                    return False
-                for biz in Business.objects.filter(id__in=biz_ids, is_active=True):
-                    eligible_ids = set(marketplace_tickets_for_business(biz).values_list("id", flat=True))
-                    if ticket.id in eligible_ids:
-                        return True
-                return False
-
-        return False
+        if ticket.customer_id == user.id:
+            return True
+        if not ticket.assigned_business_id:
+            return False
+        business = ticket.assigned_business
+        if not business or not business.is_active:
+            return False
+        if business.owner_id == user.id:
+            return True
+        return BusinessMember.objects.filter(
+            user_id=user.id, business_id=business.id, is_active=True,
+        ).filter(
+            Q(can_assign_tickets=True) | Q(can_manage_schedule=True) | Q(can_close_tickets=True) | Q(user_id=ticket.assigned_member_id)
+        ).exists()
 
 
 # ----------------------------
