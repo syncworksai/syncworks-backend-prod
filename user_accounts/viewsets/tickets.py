@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Optional, Any, Dict
 from decimal import Decimal, ROUND_HALF_UP
 
+from django.db import transaction
 from django.db.models import Q, Case, When, IntegerField, Value
 from django.template import Context, Engine, TemplateSyntaxError
 from django.utils import timezone
@@ -1319,84 +1320,46 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "ticket_id": ticket.id, "business_id": active_biz.id})
 
     @action(detail=True, methods=["post"], url_path="accept")
+    @transaction.atomic
     def accept(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        # Lock the base row, not the nullable joins of the visibility queryset.
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
-
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot accept tickets."}, status=403)
 
-        active_biz = _get_active_business_from_request(request)
-
-        if active_biz:
-            locked_resp = _enforce_business_not_locked(active_biz)
-            if locked_resp:
-                return locked_resp
-
-            if ticket.is_marketplace and not is_ticket_eligible_for_business(ticket, active_biz):
-                return Response({"detail": "Ticket not eligible for your business region/services."}, status=403)
-
-            if not ticket.assigned_business_id:
-                assign_ticket_to_business(ticket, active_biz)
-
-            mem = get_active_membership(u, active_biz.id)
-            if mem and not _employee_can_change_status(mem) and getattr(active_biz, "owner_id", None) != u.id:
-                return Response({"detail": "Not allowed."}, status=403)
-
-            try:
-                provider_accept(ticket, u)
-            except ValueError as e:
-                return Response({"detail": str(e)}, status=400)
-
-            ticket.refresh_from_db()
-            return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
-
-        if role_is(u, "SBO"):
+        business = _get_active_business_from_request(request)
+        explicit_scope = request.headers.get("X-Business-Id") or request.query_params.get("business_id")
+        if explicit_scope and not business:
+            return Response({"detail": "Invalid business scope."}, status=403)
+        if not business and role_is(u, "SBO"):
             business = Business.objects.filter(owner_id=u.id, is_active=True).order_by("id").first()
-            if not business:
-                return Response({"detail": "No active business found for SBO."}, status=400)
-
-            locked_resp = _enforce_business_not_locked(business)
-            if locked_resp:
-                return locked_resp
-
-            if ticket.is_marketplace and not is_ticket_eligible_for_business(ticket, business):
+        if not business and role_is(u, "EMPLOYEE") and ticket.assigned_business_id:
+            business = Business.objects.filter(pk=ticket.assigned_business_id, is_active=True).first()
+        if not business:
+            return Response({"detail": "Active provider business required."}, status=403)
+        locked_resp = _enforce_business_not_locked(business)
+        if locked_resp:
+            return locked_resp
+        mem = get_active_membership(u, business.id)
+        if business.owner_id != u.id and not _employee_can_change_status(mem):
+            return Response({"detail": "Not allowed."}, status=403)
+        if ticket.assigned_business_id and ticket.assigned_business_id != business.id:
+            return Response({"detail": "This opportunity has already been claimed."}, status=409)
+        if ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED):
+            return Response({"detail": "Ticket is no longer available for acceptance."}, status=409)
+        if not ticket.assigned_business_id:
+            if not ticket.is_marketplace or ticket.status != Ticket.Status.NEW:
+                return Response({"detail": "Ticket is not open for marketplace claiming."}, status=409)
+            if not marketplace_tickets_for_business(business).filter(pk=ticket.pk).exists():
                 return Response({"detail": "Ticket not eligible for your business region/services."}, status=403)
-
-            if not ticket.assigned_business_id:
-                assign_ticket_to_business(ticket, business)
-
-            try:
-                provider_accept(ticket, u)
-            except ValueError as e:
-                return Response({"detail": str(e)}, status=400)
-
-            ticket.refresh_from_db()
-            return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
-
-        if role_is(u, "EMPLOYEE"):
-            if not ticket.assigned_business_id:
-                return Response({"detail": "Ticket not assigned to a business."}, status=400)
-
-            biz = Business.objects.filter(id=ticket.assigned_business_id, is_active=True).first()
-            if biz:
-                locked_resp = _enforce_business_not_locked(biz)
-                if locked_resp:
-                    return locked_resp
-
-            mem = get_active_membership(u, ticket.assigned_business_id)
-            if not _employee_can_change_status(mem):
-                return Response({"detail": "Not allowed."}, status=403)
-
-            try:
-                provider_accept(ticket, u)
-            except ValueError as e:
-                return Response({"detail": str(e)}, status=400)
-
-            ticket.refresh_from_db()
-            return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
-
-        return Response({"detail": "Only provider can accept."}, status=403)
+            assign_ticket_to_business(ticket, business)
+        elif ticket.is_marketplace and not is_ticket_eligible_for_business(ticket, business):
+            return Response({"detail": "Ticket not eligible for your business region/services."}, status=403)
+        provider_accept(ticket, u)
+        ticket.refresh_from_db()
+        return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="schedule")
     def schedule(self, request, pk=None):
