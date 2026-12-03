@@ -36,8 +36,14 @@ if cfg.get("ENGINE") != "django.db.backends.postgresql":
     sys.exit("ERROR: Scheduled worker requires Django PostgreSQL configuration (DB_ENGINE=postgres).")
 if str(cfg.get("NAME", "")) != "syncworks_db":
     sys.exit("ERROR: Scheduled worker must use the designated Ohio pilot database.")
-if not cfg.get("HOST") or not cfg.get("USER") or not cfg.get("PASSWORD"):
-    sys.exit("ERROR: Scheduled worker PostgreSQL connection is incomplete.")
+missing = [env_name for setting, env_name in (
+    ("HOST", "POSTGRES_HOST"), ("USER", "POSTGRES_USER"),
+    ("PASSWORD", "POSTGRES_PASSWORD"),
+) if not str(cfg.get(setting) or "").strip()]
+if missing:
+    sys.exit("ERROR: Scheduled worker PostgreSQL connection is incomplete. Missing effective settings: " + ", ".join(missing) + ".")
+if str(cfg.get("HOST")).strip().lower() in {"localhost", "127.0.0.1", "::1"}:
+    sys.exit("ERROR: Scheduled worker POSTGRES_HOST points to loopback; configure the designated Ohio database host.")
 
 import django
 django.setup()

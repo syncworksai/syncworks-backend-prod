@@ -48,3 +48,7 @@ Do not disable, redeploy, or delete the production web server. Existing receipts
 
 A successful export is not a tested restore. Production cron scheduling, deploy health,
 and lease recovery must all be verified separately before claiming autonomous production readiness.
+
+### Missing effective settings
+
+Preflight reports missing HOST/USER/PASSWORD setting names only, never their values. A loopback host is rejected before attempting a connection. Configure the existing Ohio database credentials in Render Environment (not in source control). A successful build does not demonstrate a successful database preflight or job execution.

@@ -94,3 +94,27 @@ class ScheduledWorkerEntrypointTests(SimpleTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("designated Ohio pilot database", result.stderr)
         self.assertNotIn("Processed", result.stdout)
+
+
+    def test_missing_password_diagnostic_never_echoes_credentials(self):
+        result = self._invoke(
+            SYNC_ASSIST_PREFLIGHT_ONLY="true", DB_ENGINE="postgres",
+            POSTGRES_DB="syncworks_db", POSTGRES_HOST="private-host.invalid",
+            POSTGRES_USER="private-user-marker", POSTGRES_PASSWORD="",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Missing effective settings: POSTGRES_PASSWORD", result.stderr)
+        self.assertNotIn("private-host.invalid", result.stderr)
+        self.assertNotIn("private-user-marker", result.stderr)
+        self.assertNotIn("Processed", result.stdout)
+
+    def test_rejects_loopback_before_connection(self):
+        result = self._invoke(
+            SYNC_ASSIST_PREFLIGHT_ONLY="true", DB_ENGINE="postgres",
+            POSTGRES_DB="syncworks_db", POSTGRES_HOST="localhost",
+            POSTGRES_USER="private-user-marker", POSTGRES_PASSWORD="private-password-marker",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("POSTGRES_HOST points to loopback", result.stderr)
+        self.assertNotIn("private-password-marker", result.stderr)
+        self.assertNotIn("Processed", result.stdout)
