@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from unittest import TestCase
 
-from sync_ai.balanced_planner import FlexibleTask, propose
+from sync_ai.balanced_planner import FlexibleTask, propose, estimate_minutes
 
 
 class BalancedPlannerTests(TestCase):
@@ -44,3 +44,20 @@ class BalancedPlannerTests(TestCase):
             propose([self.task("a"), self.task("a")], [(self.start, self.end)], [])
         with self.assertRaises(ValueError):
             propose([], [(self.start.replace(tzinfo=None), self.end)], [])
+
+    def test_custom_weights_and_excluded_area(self):
+        tasks = [self.task("a"), self.task("b", "business"), self.task("c", "other")]
+        result = propose(tasks, [(self.start, self.end)], [],
+                         {"personal": 30, "business": 60},
+                         weights={"personal": 25, "business": 75})
+        self.assertEqual(result["proposed"][0]["id"], "b")
+        self.assertIn(("c", "area_not_allocated"), result["skipped"])
+
+    def test_invalid_weights(self):
+        with self.assertRaises(ValueError):
+            propose([], [(self.start, self.end)], [], weights={"personal": 90})
+
+    def test_duration_learning(self):
+        self.assertEqual(estimate_minutes(30, [45, 60]), 30)
+        self.assertEqual(estimate_minutes(30, [45, 50, 120]), 50)
+        self.assertEqual(estimate_minutes(30, [0, -1, True, 50]), 30)
