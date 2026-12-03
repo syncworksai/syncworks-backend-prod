@@ -4,8 +4,11 @@ from decimal import Decimal
 
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
 from user_accounts.models import (
+    AuditLog,
+    TicketViewEvent,
     ServiceRequest,
     Ticket,
     TicketMessage,
@@ -669,12 +672,42 @@ class TicketSerializer(serializers.ModelSerializer):
             "opportunity_profile",
         ]
 
+    def _marketplace_activity(self, instance):
+        events = list(AuditLog.objects.filter(
+            action__in=["marketplace.queue_entered.v1", "marketplace.queue_exited.v1"],
+            metadata__ticket_id=instance.pk,
+        ).order_by("created_at", "pk").values_list("action", "created_at"))
+        entered = None
+        elapsed = 0
+        for action, stamp in events:
+            if action == "marketplace.queue_entered.v1":
+                if entered is None:
+                    entered = stamp
+            elif entered is not None:
+                elapsed += max(0, int((stamp - entered).total_seconds()))
+                entered = None
+        open_now = instance.is_marketplace and not instance.assigned_business_id and instance.status == Ticket.Status.NEW
+        current = max(0, int((timezone.now() - entered).total_seconds())) if entered and open_now else None
+        return {
+            "queue_entered_at": entered.isoformat() if entered and open_now else None,
+            "queue_current_seconds": current,
+            "queue_recorded_seconds": elapsed + (current or 0) if events else None,
+            "queue_history_available": bool(events),
+        }
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
         request = self.context.get("request")
         user = getattr(request, "user", None)
         owner = getattr(user, "id", None) == instance.customer_id
         admin = bool(getattr(user, "is_superuser", False) or getattr(user, "is_platform_admin", False))
+        if owner or (instance.is_marketplace and not instance.assigned_business_id):
+            data.update(self._marketplace_activity(instance))
+        if owner or admin:
+            data["marketplace_declined_count"] = TicketViewEvent.objects.filter(
+                ticket=instance, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE,
+                business_id__isnull=False,
+            ).values("business_id").distinct().count()
         # Unclaimed marketplace opportunities must never expose contact details
         # or free-form customer content, even through retrieve/list endpoints.
         if instance.is_marketplace and not instance.assigned_business_id and not owner and not admin:
@@ -682,7 +715,8 @@ class TicketSerializer(serializers.ModelSerializer):
                 "id", "ticket_code", "category", "category_name", "category_key",
                 "category_path", "category_root_key", "status", "is_marketplace",
                 "service_zip", "service_radius_miles", "created_at",
-                "archived_at", "is_archived",
+                "archived_at", "is_archived", "queue_entered_at", "queue_current_seconds",
+                "queue_recorded_seconds", "queue_history_available",
             }
             return {key: value for key, value in data.items() if key in allowed}
         return data
