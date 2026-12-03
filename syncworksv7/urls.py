@@ -7,6 +7,7 @@ from django.urls import include, path, re_path
 from django.views.static import serve
 
 urlpatterns = [
+    path("api/v1/marketplace/", include("marketplace_directory.urls")),
     path("api/v1/business/technician/time/", include("technician_time.urls")),
     path("api/v1/feature-entitlements/", include("feature_entitlements.urls")),
     path("api/v1/health/", include("health_profiles.urls")),

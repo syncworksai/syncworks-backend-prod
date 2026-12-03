@@ -213,6 +213,7 @@ INSTALLED_APPS = [
     "pm",
     "billing",
     "platform_growth.apps.PlatformGrowthConfig",
+    "marketplace_directory.apps.MarketplaceDirectoryConfig",
     "platform_affiliates.apps.PlatformAffiliatesConfig",
     "customer_health.apps.CustomerHealthConfig",
     "personal_calendar.apps.PersonalCalendarConfig",
