@@ -10,6 +10,7 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 
 from user_accounts.models import (
+    AuditLog,
     Ticket,
     ServiceRequest,
     Business,
@@ -784,6 +785,8 @@ def create_request_and_ticket(
     )
 
     t = sr.ticket
+    if t.is_marketplace:
+        AuditLog.objects.create(actor=customer, action="marketplace.queue_entered.v1", metadata={"ticket_id": t.id})
 
     TicketMessage.objects.create(
         ticket=t,
@@ -806,6 +809,8 @@ def create_request_and_ticket(
 
 @transaction.atomic
 def assign_ticket_to_business(ticket: Ticket, business: Business, assigned_member: BusinessMember | None = None):
+    if ticket.is_marketplace and not ticket.assigned_business_id and ticket.status == Ticket.Status.NEW:
+        AuditLog.objects.create(actor=business.owner, action="marketplace.queue_exited.v1", metadata={"ticket_id": ticket.id, "business_id": business.id, "reason": "assignment"})
     ticket.assigned_business = business
     ticket.assigned_member = assigned_member.user if assigned_member else None
     ticket.status = Ticket.Status.ASSIGNED
@@ -853,6 +858,9 @@ def send_ticket_to_marketplace(ticket: Ticket):
     if not z:
         raise ValueError("Ticket must have service_zip (or ServiceRequest.zip_code) before sending to marketplace.")
 
+    was_open = ticket.is_marketplace and not ticket.assigned_business_id and ticket.status == Ticket.Status.NEW
+    if not was_open:
+        AuditLog.objects.create(actor=ticket.customer, action="marketplace.queue_entered.v1", metadata={"ticket_id": ticket.id})
     ticket.is_marketplace = True
     ticket.status = Ticket.Status.NEW
     ticket.assigned_business = None
@@ -1237,6 +1245,8 @@ def cancel_ticket(ticket: Ticket, actor_user, *, actor_is_customer: bool = False
     if actor_is_customer and not customer_can_cancel_ticket(ticket):
         raise ValueError("Customer cannot cancel after a provider picks up the ticket.")
 
+    if ticket.is_marketplace and not ticket.assigned_business_id and ticket.status == Ticket.Status.NEW:
+        AuditLog.objects.create(actor=actor_user, action="marketplace.queue_exited.v1", metadata={"ticket_id": ticket.id, "reason": "cancellation"})
     ticket.status = Ticket.Status.CANCELLED
     ticket.cancelled_at = timezone.now()
     ticket.save(update_fields=["status", "cancelled_at"])
