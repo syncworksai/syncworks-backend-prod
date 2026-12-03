@@ -14,6 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from user_accounts.models import (
+    AuditLog,
     Ticket,
     Business,
     BusinessMember,
@@ -1286,38 +1287,36 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response({"ok": True, "ticket_id": ticket.id})
 
     @action(detail=True, methods=["post"], url_path="decline_marketplace")
+    @transaction.atomic
     def decline_marketplace(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
-
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot decline marketplace tickets."}, status=403)
-
-        active_biz = _get_active_business_from_request(request)
-        if not active_biz:
-            return Response({"detail": "X-Business-Id required."}, status=400)
-
-        if not ticket.is_marketplace:
-            return Response({"detail": "Ticket is not a marketplace ticket."}, status=400)
-
-        if ticket.assigned_business_id is not None:
-            return Response({"detail": "Ticket is already assigned."}, status=400)
-
-        if str(ticket.status or "").upper() != Ticket.Status.NEW:
-            return Response({"detail": "Only NEW marketplace tickets can be declined."}, status=400)
-
-        if not is_ticket_eligible_for_business(ticket, active_biz):
+        business = _get_active_business_from_request(request)
+        if not business:
+            return Response({"detail": "Active business required."}, status=400)
+        locked_resp = _enforce_business_not_locked(business)
+        if locked_resp:
+            return locked_resp
+        if business.owner_id != u.id and not _employee_can_change_status(get_active_membership(u, business.id)):
+            return Response({"detail": "Not allowed."}, status=403)
+        reasons = {"capacity", "area", "service", "timing", "scope", "details", "other"}
+        reason = str(request.data.get("reason", "")).strip().lower()
+        if reason not in reasons:
+            return Response({"detail": "Choose a valid decline reason.", "reason_codes": sorted(reasons)}, status=400)
+        if not ticket.is_marketplace or ticket.assigned_business_id or ticket.status != Ticket.Status.NEW:
+            return Response({"detail": "Ticket is no longer open."}, status=409)
+        if not is_ticket_eligible_for_business(ticket, business):
             return Response({"detail": "Ticket not eligible for your business region/services."}, status=403)
-
-        TicketViewEvent.objects.create(
-            ticket=ticket,
-            actor=u,
-            business=active_biz,
-            event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE,
-        )
-
-        _system_msg(ticket, u, f"{active_biz.name} declined marketplace ticket.")
-        return Response({"ok": True, "ticket_id": ticket.id, "business_id": active_biz.id})
+        events = TicketViewEvent.objects.filter(ticket=ticket, business=business, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE)
+        if events.exists():
+            return Response({"ok": True, "duplicate": True, "ticket_id": ticket.id})
+        event = TicketViewEvent.objects.create(ticket=ticket, actor=u, business=business, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE)
+        AuditLog.objects.create(actor=u, action="marketplace.declined.v1", metadata={"ticket_id": ticket.id, "business_id": business.id, "event_id": event.id, "reason": reason})
+        _system_msg(ticket, u, "A business declined this marketplace opportunity.")
+        return Response({"ok": True, "ticket_id": ticket.id, "business_id": business.id})
 
     @action(detail=True, methods=["post"], url_path="accept")
     @transaction.atomic
@@ -1349,6 +1348,7 @@ class TicketViewSet(viewsets.ModelViewSet):
             return Response({"detail": "This opportunity has already been claimed."}, status=409)
         if ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED):
             return Response({"detail": "Ticket is no longer available for acceptance."}, status=409)
+        marketplace_claim = not ticket.assigned_business_id and ticket.is_marketplace
         if not ticket.assigned_business_id:
             if not ticket.is_marketplace or ticket.status != Ticket.Status.NEW:
                 return Response({"detail": "Ticket is not open for marketplace claiming."}, status=409)
@@ -1358,6 +1358,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         elif ticket.is_marketplace and not is_ticket_eligible_for_business(ticket, business):
             return Response({"detail": "Ticket not eligible for your business region/services."}, status=403)
         provider_accept(ticket, u)
+        if marketplace_claim:
+            AuditLog.objects.create(actor=u, action="marketplace.accepted.v1", metadata={"ticket_id": ticket.id, "business_id": business.id})
         ticket.refresh_from_db()
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
