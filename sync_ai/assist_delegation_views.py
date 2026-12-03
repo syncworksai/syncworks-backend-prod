@@ -18,6 +18,13 @@ from .assist_workday_views import CREATED, MAX_GOALS, _snapshot
 from .assist_job_queue import enqueue_goal, serialize_job
 
 TEMPLATES = {
+    "BUSINESS_GROWTH_REVIEW": [
+        ("RESEARCH_ANALYST", "Review recorded SyncWorks business prospects, not job applicants."),
+        ("SALES_MANAGER", "Prioritize business subscriptions and prepare unsent recruitment drafts."),
+        ("MARKETING_MANAGER", "Prepare organic marketing material from reviewed business research."),
+        ("CUSTOMER_SERVICE", "Triage unresolved platform support requests; do not send or close."),
+        ("CHIEF_OF_STAFF", "Compile employee receipts, blockers and approvals into an executive report."),
+    ],
     "PROSPECT_TO_OUTREACH_REVIEW": [
         ("RESEARCH_ANALYST", "Compile owner-entered prospect records with provenance for review."),
         ("SALES_MANAGER", "Prepare unsent outreach drafts using only owner-approved research."),
@@ -37,6 +44,10 @@ class SyncAssistDelegationView(APIView):
         template = request.data.get("template")
         if not isinstance(template, str) or template not in TEMPLATES:
             return Response({"detail": "Unsupported delegation template."}, status=400)
+        if template == "BUSINESS_GROWTH_REVIEW":
+            from user_accounts.services.god_mode import is_god_mode
+            if not is_god_mode(request.user):
+                return Response({"detail":"Founder access required."}, status=403)
         if request.data.get("allow_background_internal") is not True:
             return Response({"detail": "Explicit authorization for internal background execution is required."}, status=400)
         try:
@@ -67,7 +78,7 @@ class SyncAssistDelegationView(APIView):
                 actor=request.user, action=CREATED,
                 metadata={
                     "goal_id": goal_id,
-                    "goal": "Victoria: review internal prospects, draft outreach, and summarize results",
+                    "goal": ("Sydney: SyncWorks business acquisition, marketing and support review" if template == "BUSINESS_GROWTH_REVIEW" else "Victoria: review internal prospects, draft outreach, and summarize results"),
                     "steps": steps, "source_mode": "INTERNAL_ONLY",
                     "public_search_query": "",
                     "delegation_template": template,

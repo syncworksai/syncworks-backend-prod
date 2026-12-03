@@ -90,3 +90,33 @@ class VictoriaDelegationTests(APITestCase):
         self.assertEqual(receipt["status"], "BLOCKED")
         self.assertEqual(receipt["external_actions"], 0)
         self.assertEqual(receipt["provider_requests"] if "provider_requests" in receipt else 0, 0)
+
+
+    def test_business_growth_template_runs_all_five_existing_roles(self):
+        self.assertEqual(self.client.post(BASE+"growth/prospects/",{
+            "company":"Example Service Business","niche":"home_services",
+            "website":"https://example.org","channel":"EMAIL"
+        },format="json").status_code,201)
+        payload={**self.payload(),"template":"BUSINESS_GROWTH_REVIEW"}
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.post(BASE+"delegate/",payload,format="json").status_code,403)
+        self.client.force_authenticate(self.owner)
+        created=self.client.post(BASE+"delegate/",payload,format="json")
+        self.assertEqual(created.status_code,201)
+        goal_id=created.data["goal_id"]
+        self.assertEqual(self.client.post(BASE+"delegate/",payload,format="json").data["goal_id"],goal_id)
+        roles=["RESEARCH_ANALYST","SALES_MANAGER","MARKETING_MANAGER","CUSTOMER_SERVICE","CHIEF_OF_STAFF"]
+        for role in roles:
+            self.assertEqual(run_batch(limit=1),["WAITING"])
+            goal=next(g for g in self.client.get(BASE+"workday/").data["goals"] if g["id"]==goal_id)
+            step=next(s for s in goal["steps"] if s["role"]==role)
+            receipt=step["worker_receipt"]
+            self.assertEqual(receipt["status"],"AWAITING_APPROVAL")
+            self.assertEqual(receipt["model_calls"],0)
+            self.assertEqual(receipt["messages_sent"],0)
+            response=self.client.post(BASE+f"workday/{goal_id}/steps/{step['id']}/",{
+                "status":"COMPLETED","owner_attested":True,
+                "evidence":"Reviewed the recorded internal result and source evidence."
+            },format="json")
+            self.assertEqual(response.status_code,200)
+        self.assertEqual(SyncAssistJob.objects.get(owner=self.owner,goal_id=goal_id).state,"SUCCEEDED")
