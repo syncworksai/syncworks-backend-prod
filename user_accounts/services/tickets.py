@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from threading import Lock
 from math import radians, cos, sin, asin, sqrt
 from typing import Optional
 
@@ -42,26 +44,32 @@ def _haversine_miles(a: _LatLon, b: _LatLon) -> float:
     return 2 * R * asin(sqrt(h))
 
 
+_postal_lookup_lock = Lock()
+_postal_lookup = None
+
+def _postal_directory():
+    global _postal_lookup
+    with _postal_lookup_lock:
+        if _postal_lookup is None:
+            import pgeocode
+            _postal_lookup = pgeocode.Nominatim("us")
+        return _postal_lookup
+
+@lru_cache(maxsize=8192)
+def _cached_zip_to_latlon(z: str) -> Optional[_LatLon]:
+    row = _postal_directory().query_postal_code(z)
+    lat = getattr(row, "latitude", None)
+    lon = getattr(row, "longitude", None)
+    if lat is None or lon is None or str(lat) == "nan" or str(lon) == "nan":
+        return None
+    return _LatLon(float(lat), float(lon))
+
 def _zip_to_latlon(zip_code: str) -> Optional[_LatLon]:
     z = (zip_code or "").strip()
     if not z:
         return None
-
     try:
-        import pgeocode  # type: ignore
-    except Exception:
-        return None
-
-    try:
-        nomi = pgeocode.Nominatim("us")
-        row = nomi.query_postal_code(z)
-        lat = getattr(row, "latitude", None)
-        lon = getattr(row, "longitude", None)
-        if lat is None or lon is None:
-            return None
-        if str(lat) == "nan" or str(lon) == "nan":
-            return None
-        return _LatLon(float(lat), float(lon))
+        return _cached_zip_to_latlon(z)
     except Exception:
         return None
 
@@ -525,6 +533,7 @@ def marketplace_tickets_for_business(business: Business):
         is_marketplace=True,
         assigned_business__isnull=True,
         status=Ticket.Status.NEW,
+        archived_at__isnull=True,
     ).select_related("category", "service_request").order_by("-created_at")
 
     if not business or not getattr(business, "is_active", False):
