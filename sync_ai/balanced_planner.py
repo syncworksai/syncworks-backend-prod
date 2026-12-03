@@ -4,6 +4,8 @@ Callers must supply authorized, normalized records and complete busy intervals.
 Apply is deliberately outside this module.
 """
 from dataclasses import dataclass
+from fractions import Fraction
+from statistics import median
 from datetime import datetime, timedelta, timezone
 
 
@@ -18,7 +20,17 @@ class FlexibleTask:
     dependencies_complete: bool = False
 
 
-def propose(tasks, windows, busy, allocated=None):
+def estimate_minutes(default, completed_minutes):
+    """Robust estimate from recent observed active work, never elapsed calendar time."""
+    if type(default) is not int or not 1 <= default <= 1440:
+        raise ValueError("Invalid default duration")
+    samples = [n for n in completed_minutes if type(n) is int and 1 <= n <= 1440][-10:]
+    if len(samples) < 3:
+        return default
+    return max(1, min(1440, round(median(samples))))
+
+
+def propose(tasks, windows, busy, allocated=None, weights=None):
     """Balance minutes across areas, respecting priority, deadlines and commitments.
 
     All times must be aware; calculations use UTC to preserve elapsed duration.
@@ -45,12 +57,24 @@ def propose(tasks, windows, busy, allocated=None):
     if any(type(v) is not int or v < 0 for v in totals.values()):
         raise ValueError("Invalid allocation")
     pending = list(tasks)
+    if weights is not None:
+        if not isinstance(weights, dict) or not weights or any(
+            not isinstance(k, str) or not k or type(v) is not int or not 0 <= v <= 100
+            for k, v in weights.items()
+        ) or sum(weights.values()) != 100:
+            raise ValueError("Allocation percentages must sum to 100")
+    def allocation_score(task):
+        weight = weights.get(task.area, 0) if weights is not None else 1
+        return Fraction(totals.get(task.area, 0), weight) if weight else Fraction(0)
     if len({t.id for t in pending}) != len(pending):
         raise ValueError("Duplicate task identity")
     proposals, skipped = [], []
     while pending:
-        pending.sort(key=lambda t: (-t.priority, totals.get(t.area, 0), utc(t.deadline), t.id))
+        pending.sort(key=lambda t: (-t.priority, allocation_score(t), utc(t.deadline), t.id))
         task = pending.pop(0)
+        if weights is not None and not weights.get(task.area, 0):
+            skipped.append((task.id, "area_not_allocated"))
+            continue
         if not task.flexible or not task.dependencies_complete:
             skipped.append((task.id, "not_authorized_or_dependencies_pending"))
             continue
