@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from user_accounts.models import AuditLog
@@ -9,6 +10,9 @@ from user_accounts.models import AuditLog
 BASE = "/api/v1/sync-ai/freelance/pilot/"
 class PiperApprovedBriefTests(TestCase):
     def setUp(self):
+        # Other sync_ai test modules exercise the same 30/hour pilot throttle.
+        # Isolate this test case from their shared test-runner cache.
+        cache.clear()
         User = get_user_model()
         self.owner = User.objects.create_user(username="piper-mem-owner", email="jacoblord7@outlook.com", password="x")
         self.owner.email_verified = True
