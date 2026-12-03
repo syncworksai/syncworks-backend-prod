@@ -15,3 +15,6 @@ urlpatterns += [
 
 from .research import ResearchIntake
 urlpatterns += [path("research/intake/", ResearchIntake.as_view())]
+
+from .reporting import SalesEvidence
+urlpatterns += [path("demand/sales-report/", SalesEvidence.as_view())]
