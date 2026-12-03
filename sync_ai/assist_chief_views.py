@@ -233,6 +233,22 @@ class JarvisChiefBriefingView(APIView):
                        "next_action": "Review pipeline stage: " + row["stage"]} for row in prospects["prospects"] if row.get("stage") in actionable][:8],
             "scope": "Saved prospects only; no new leads discovered or contacted by this briefing."})
         goals = workday_snapshot(request.user)["goals"]
+        from user_accounts.models import SyncAssistJob
+        jobs = list(SyncAssistJob.objects.filter(owner=request.user).values("state").annotate(
+            total=__import__("django.db.models",fromlist=["Count"]).Count("id")))
+        steps = [s for g in goals for s in g.get("steps", [])]
+        verified = [s for s in steps if s.get("status")=="COMPLETED" and s.get("verified_by")=="owner" and (s.get("worker_receipt") or {}).get("status")=="AWAITING_APPROVAL"]
+        pending = [s for s in steps if s.get("status")=="AWAITING_APPROVAL"]
+        blocked = [s for s in steps if s.get("status")=="BLOCKED"]
+        workforce = {"scope":"Recent saved workday goals (up to 100)",
+                     "owner_attested_receipts":len(verified),"pending_approval":len(pending),
+                     "blocked_steps":len(blocked),"job_states":{j["state"]:j["total"] for j in jobs}}
+        sections.append({"key":"workforce_execution","title":"Sydney · Workforce execution",
+            "headline":f"{len(verified)} owner-attested worker results · {len(pending)} awaiting approval · {len(blocked)} blocked",
+            "items":[{"title":s["task"],"source":"worker_receipt" if s.get("worker_receipt") else "recorded_assignment",
+                      "category":"BUSINESS","next_action":(s.get("worker_receipt") or {}).get("message") or s["status"]}
+                     for s in (blocked+pending)[:10]],
+            "scope":"Recorded internal results and job states; not proof of external sales or message delivery."})
         for role, name, key in [("MARKETING_MANAGER", "Naomi · Marketing", "elizabeth_marketing"),
                                 ("RESEARCH_ANALYST", "Sophia · Research", "sophia_research"),
                                 ("CHIEF_OF_STAFF", "Sydney · Product and executive work", "victoria_work"),
@@ -298,6 +314,7 @@ class JarvisChiefBriefingView(APIView):
             schedule.append({"id":event.pk,"title":event.title,"start_at":start.isoformat(),"end_at":end.isoformat() if end else None,
                              "status":status,"minutes_until":int((start-local).total_seconds()/60)})
         return Response({
+            "workforce_execution": workforce,
             "project_progress": projects,
             "schedule_outlook": schedule,
             "support": support,
