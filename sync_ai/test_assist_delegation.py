@@ -120,3 +120,18 @@ class VictoriaDelegationTests(APITestCase):
             },format="json")
             self.assertEqual(response.status_code,200)
         self.assertEqual(SyncAssistJob.objects.get(owner=self.owner,goal_id=goal_id).state,"SUCCEEDED")
+
+
+    def test_sydney_business_growth_command_routes_to_real_queue(self):
+        url=BASE+"chief/orchestrate/"
+        payload={"objective":"Run business growth review","request_id":str(uuid4())}
+        result=self.client.post(url,payload,format="json")
+        self.assertEqual(result.status_code,201)
+        self.assertTrue(result.data["handled"])
+        self.assertEqual(result.data["job"]["state"],"QUEUED")
+        goal=next(g for g in self.client.get(BASE+"workday/").data["goals"] if g["id"]==result.data["id"])
+        self.assertEqual([s["role"] for s in goal["steps"]],["RESEARCH_ANALYST","SALES_MANAGER","MARKETING_MANAGER","CUSTOMER_SERVICE","CHIEF_OF_STAFF"])
+        self.assertEqual(self.client.post(url,payload,format="json").data["id"],result.data["id"])
+        self.assertEqual(SyncAssistJob.objects.filter(owner=self.owner).count(),1)
+        other=self.client.post(url,{"objective":"Review hiring candidates","request_id":str(uuid4())},format="json")
+        self.assertFalse(other.data["handled"])
