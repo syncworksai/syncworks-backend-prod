@@ -357,3 +357,34 @@ class DurableWorkdayTests(APITestCase):
         self.assertEqual(job.last_error, "Synthetic retry diagnostic")
         from sync_ai.assist_job_queue import run_batch
         self.assertEqual(run_batch(limit=1), [])
+
+
+    def test_orphaned_running_lease_recovers_without_execution(self):
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from user_accounts.models import AuditLog
+        goal_id = self.make_goal()
+        self.assertEqual(self.enroll(goal_id).status_code, 201)
+        claimed = claim_one()
+        SyncAssistJob.objects.filter(pk=claimed[0]).update(lease_expires_at=None)
+        self.assertEqual(run_claimed(*claimed), "lost_lease")
+        self.assertIsNone(claim_one())
+        job = SyncAssistJob.objects.get(pk=claimed[0])
+        self.assertEqual(job.state, SyncAssistJob.State.RETRY)
+        self.assertEqual(job.attempts, 1)
+        self.assertIsNone(job.lease_token)
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
+
+    def test_missing_lease_token_respects_retry_limit(self):
+        from sync_ai.assist_job_queue import claim_one
+        goal_id = self.make_goal()
+        self.assertEqual(self.enroll(goal_id).status_code, 201)
+        claimed = claim_one()
+        job = SyncAssistJob.objects.get(pk=claimed[0])
+        job.lease_token = None
+        job.attempts = job.max_attempts - 1
+        job.save()
+        self.assertIsNone(claim_one())
+        job.refresh_from_db()
+        self.assertEqual(job.state, SyncAssistJob.State.FAILED)
+        self.assertEqual(job.attempts, job.max_attempts)
+        self.assertIsNone(job.lease_expires_at)
