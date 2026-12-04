@@ -138,3 +138,27 @@ class ForgeConversationEntry(models.Model):
     class Meta:
         ordering = ["created_at", "id"]
         indexes = [models.Index(fields=["user", "chapter_key", "created_at"], name="forge_msg_owner_chapter_idx")]
+
+
+class HealthUsagePeriod(models.Model):
+    """Server-owned spending ledger; amounts are integer millionths of USD."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    period_start = models.DateTimeField()
+    period_end = models.DateTimeField()
+    ai_micros = models.PositiveBigIntegerField(default=0)
+    speech_micros = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "period_start"], name="health_usage_period_unique"),
+            models.CheckConstraint(condition=models.Q(period_end__gt=models.F("period_start")), name="health_usage_period_order"),
+        ]
+
+
+class HealthUsageReservation(models.Model):
+    period = models.ForeignKey(HealthUsagePeriod, on_delete=models.CASCADE)
+    request_id = models.UUIDField(unique=True)
+    channel = models.CharField(max_length=8, choices=[("ai", "AI"), ("speech", "Speech")])
+    reserved_micros = models.PositiveBigIntegerField()
+    settled_micros = models.PositiveBigIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)

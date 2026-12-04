@@ -258,3 +258,48 @@ class CustomerHealthProfileTests(TestCase):
         self.assertEqual(response.status_code, 402)
         self.assertEqual(response.data["code"], "health_ai_upgrade_required")
         provider.assert_not_called()
+
+
+class HealthUsageBudgetTests(TestCase):
+    def setUp(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        self.user = get_user_model().objects.create_user(username="budget-user", email="budget@example.com")
+        now = timezone.now()
+        self.period = {"period_start": now - timedelta(days=1), "period_end": now + timedelta(days=29)}
+
+    def reserve(self, channel, amount, request_id=None, **period):
+        from uuid import uuid4
+        from .usage_budget import reserve_usage
+        return reserve_usage(user=self.user, request_id=request_id or uuid4(), channel=channel,
+                             maximum_micros=amount, **(period or self.period))
+
+    def test_combined_cap(self):
+        from .usage_budget import UsageDenied
+        self.reserve("ai", 1_500_000)
+        self.reserve("speech", 500_000)
+        with self.assertRaises(UsageDenied):
+            self.reserve("speech", 1)
+
+    def test_replay_and_settlement(self):
+        from uuid import uuid4
+        from .usage_budget import settle_usage, UsageDenied
+        from .models import HealthUsagePeriod
+        key = uuid4()
+        self.assertTrue(self.reserve("speech", 500_000, key)[1])
+        self.assertFalse(self.reserve("speech", 500_000, key)[1])
+        settle_usage(user=self.user, request_id=key, actual_micros=200_000)
+        settle_usage(user=self.user, request_id=key, actual_micros=200_000)
+        self.assertEqual(HealthUsagePeriod.objects.get(user=self.user).speech_micros, 200_000)
+        with self.assertRaises(UsageDenied):
+            settle_usage(user=self.user, request_id=key, actual_micros=0)
+
+    def test_invalid_price_and_overlapping_period(self):
+        from datetime import timedelta
+        from .usage_budget import UsageDenied
+        with self.assertRaises(UsageDenied):
+            self.reserve("ai", 0)
+        self.reserve("ai", 1)
+        with self.assertRaises(UsageDenied):
+            self.reserve("ai", 1, period_start=self.period["period_start"]-timedelta(days=1),
+                         period_end=self.period["period_end"])
