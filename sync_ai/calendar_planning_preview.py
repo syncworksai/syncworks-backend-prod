@@ -9,6 +9,8 @@ from django.utils.dateparse import parse_datetime
 from .availability_template import materialize
 from .balanced_planner import FlexibleTask, propose
 from .scheduling_preferences import validate_preferences
+from .recurring_commitments import recurrence_intervals
+from zoneinfo import ZoneInfoNotFoundError
 
 MAX_RECORDS = 500
 PRIORITIES = {"LOW": 0, "NORMAL": 1, "HIGH": 2, "URGENT": 3}
@@ -65,7 +67,11 @@ def build_preview(preferences, records, now):
             continue
         # Recurrences require verified expansion; never assume their future instances are free.
         if row.recurrence_rule:
-            return {"status": "recurrence_requires_review", "proposed": [], "skipped": skipped}
+            try:
+                busy.extend(recurrence_intervals(row, now, end))
+            except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):
+                return {"status": "recurrence_requires_review", "proposed": [], "skipped": skipped}
+            continue
         if row.start_at - timedelta(minutes=row.arrival_buffer_minutes) >= end and not row.all_day:
             continue
         if row.end_at is None:
