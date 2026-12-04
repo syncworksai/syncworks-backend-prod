@@ -14,6 +14,7 @@ from .forge_reflection_views import ForgeReflectionView
 from django.urls import path
 from .scheduling_preferences_views import SydneySchedulingPreferencesView
 from .calendar_planning_preview_views import SydneyCalendarPreviewView
+from .task_planning_views import SydneyTaskPlanningView
 from .assist_pilot_views import SyncAssistPilotControlView, SyncAssistPilotDecisionView, SyncAssistPilotScanView
 from .assist_workday_views import SyncAssistWorkdayView, SyncAssistWorkdayProgressView, SyncAssistWorkdayRunView
 from .assist_job_views import SyncAssistJobView, SyncAssistJobCancelView
@@ -188,6 +189,7 @@ urlpatterns = [
     path("assistant/profile/", UserJarvisProfileView.as_view(), name="sync-assistant-profile"),
     path("assistant/scheduling-preferences/", SydneySchedulingPreferencesView.as_view(), name="sydney-scheduling-preferences"),
     path("assistant/calendar-preview/", SydneyCalendarPreviewView.as_view(), name="sydney-calendar-preview"),
+    path("assistant/tasks/<int:task_id>/planning/", SydneyTaskPlanningView.as_view(), name="sydney-task-planning"),
     path("assistant/check-in/", UserJarvisCheckInView.as_view(), name="sync-assistant-check-in"),
     path("assistant/check-out/", UserJarvisCheckOutView.as_view(), name="sync-assistant-check-out"),
     path("assistant/daily-state/", SyncAssistantDailyStateView.as_view(), name="sync-assistant-daily-state"),
