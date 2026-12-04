@@ -323,33 +323,45 @@ def reconciliation_baseline(user):
     paid=sum(Decimal(m["recorded_paid"])-Decimal(m["non_tenant_paid"]) for m in months)
     return {"months":months,"tenant_due":str(due),"provisional_credits":str(paid),"provisional_balance":str(due-paid),"status":"PROVISIONAL","note":"Owner spreadsheet evidence only; verify mixed payments, rent allocation and actual receipts. Excludes fees. Not posted or tenant-facing."}
 
-def christy_inbox_review(messages):
-    """Conservative metadata-only triage. Never moves, deletes or marks mail read."""
+def christy_inbox_review(messages, preferences=None):
+    """Shared deterministic triage; proposed actions only, never mailbox writes."""
     from collections import Counter
     import re
+    from .assist_mail_router import route
     counts=Counter()
     review=[]
+    attention=0
     for m in messages:
         sender=(m.get("from") or {}).get("emailAddress") or {}
         address=str(sender.get("address") or "").lower()
         name=str(sender.get("name") or "")
         subject=str(m.get("subject") or "")
-        text=(name+" "+address+" "+subject).lower()
         domain=address.rsplit("@",1)[-1]
-        if domain=="upwork.com" or domain.endswith(".upwork.com"):
+        result=route(m, preferences)
+        text=subject+" "+str(m.get("bodyPreview") or "")
+        protected=(m.get("hasAttachments") is True or m.get("importance")=="high"
+                   or result["priority"]=="HIGH" or result.get("job_action")
+                   or bool(re.search(r"\b(legal|tax|security|fraud|contract|invoice|statement|payment|receipt|renewal|account|order|application|inspection|tenant|inquiry)\b",subject,re.I)))
+        promo=bool(re.search(r"newsletter|weekly digest|daily digest|webinar|flash sale|% off|black friday|cyber monday|free shipping|limited.time sale",subject,re.I))
+        if protected:
+            category="Attention / protected correspondence"
+            attention+=1
+        elif domain=="upwork.com" or domain.endswith(".upwork.com"):
             category="Piper"
-        elif re.search(r"nanmckay\.com|mhatoday\.org|roxana|section[ -]?8|housing authority|inspection|dake[eis]+sha.{0,3}norman",text):
+        elif result["category"]=="PROPERTY":
             category="Sarah"
-        elif re.search(r"tiffany.{0,3}tolliver|consolidation|loan|mortgage|statement|payment|invoice|receipt|security|verification|password|account alert|subscription|renewal",text):
-            category="Whitney or Christy"
-        elif re.search(r"newsletter|weekly digest|daily digest|unsubscribe|promotional offer|flash sale|% off",subject.lower()) and not re.search(r"^(re|fw|fwd):",subject.lower()):
+        elif result["category"]=="FINANCE":
+            category="Whitney"
+        elif promo and not re.search(r"^(re|fw|fwd):",subject,re.I) and result["category"] in ("PERSONAL","REVIEW"):
             category="Possible newsletter — review before archiving"
+        elif result["category"]!="REVIEW":
+            category={"SUPPORT":"Customer support","BUSINESS":"Business operations","MARKETS":"Markets","GROWTH":"Employment / growth","PERSONAL":"Personal correspondence"}.get(result["category"],"Christy — unclassified")
         else:
             category="Christy — unclassified"
         counts[category]+=1
         if category.startswith("Possible newsletter") and len(review)<20:
             review.append({"sender":name or address,"subject":subject[:180],"received_at":m.get("receivedDateTime")})
-    return {"status":"PREVIEW","employee":"Christy","scanned":len(messages),"categories":dict(counts),"archive_candidates":review,"mailbox_changes":0,"note":"Classification preview only. Uncertain mail stays in Inbox; no deletion, moving, or marking as read."}
+    return {"status":"PREVIEW","employee":"Christy","scanned":len(messages),"categories":dict(counts),"archive_candidates":review,"protected_count":attention,"mailbox_changes":0,"note":"Shared routing preview. Uncertain and protected mail stays in Inbox; no deletion, moving, or marking as read."}
 
 
 def executive_inbox_highlights(user):
@@ -466,7 +478,7 @@ def christy_next_batch(user):
     if state.get("complete"):
         return {"status":"COMPLETE","total_scanned":state.get("total_scanned",0),"mailbox_changes":0,"note":"Historical preview finished. New mail requires a separate incremental scan."}
     route="/me/mailFolders/inbox/messages"
-    params={"$top":50,"$orderby":"receivedDateTime desc","$select":"id,internetMessageId,subject,from,receivedDateTime,hasAttachments,importance"}
+    params={"$top":50,"$orderby":"receivedDateTime desc","$select":"id,internetMessageId,subject,from,receivedDateTime,hasAttachments,importance,bodyPreview"}
     cursor=state.get("next_link")
     if cursor:
         try:
@@ -502,7 +514,8 @@ def christy_next_batch(user):
             seen.add(key)
             keys.append(key)
             messages.append(m)
-        report=christy_inbox_review(messages)
+        from .assist_mail_router import job_prefs
+        report=christy_inbox_review(messages, job_prefs(user))
         next_link=data.get("@odata.nextLink")
         if next_link and next_link==cursor:
             return {"status":"BLOCKED","reason":"Outlook pagination did not advance."}
