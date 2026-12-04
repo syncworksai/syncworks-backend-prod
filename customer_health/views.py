@@ -17,6 +17,7 @@ from rest_framework.views import APIView
 from user_accounts.models.customer_settings import CustomerSettings
 
 from .models import CustomerHealthFeedback, CustomerHealthProfile
+from .usage_budget import usage_status
 from .calendar_sync import sync_health_plan_to_calendar, sync_nutrition_plan_to_calendar
 from personal_calendar.models import PersonalCalendarEvent
 from .serializers import (
@@ -813,6 +814,7 @@ class HealthAIStatusView(APIView):
                 **access,
                 "openai_configured": bool(api_key),
                 "nutrition_model": _nutrition_model(),
+                "included_usage": usage_status(request.user),
                 "key_fingerprint": _safe_key_fingerprint(api_key),
                 "nutrition_ai_available": bool(
                     api_key and access["has_ai_access"]
