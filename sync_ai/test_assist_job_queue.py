@@ -318,3 +318,18 @@ class DurableWorkdayTests(APITestCase):
         self.assertEqual(self.client.post(BASE+"pause/", {"paused":"false"}, format="json").status_code, 400)
         self.client.force_authenticate(self.other)
         self.assertEqual(self.client.post(BASE+"pause/", {"paused":True}, format="json").status_code, 403)
+
+    def test_worker_heartbeat_does_not_enable_scheduling_during_pause(self):
+        from user_accounts.models import AuditLog
+        for _ in range(2):
+            AuditLog.objects.create(actor=self.owner, action="sync_assist.queue.worker_tick",
+                                    metadata={"run_source": "independent_worker"})
+        self.assertTrue(self.client.get(BASE + "jobs/").data["scheduling_enabled"])
+        self.assertEqual(self.client.post(BASE + "pause/", {"paused": True}, format="json").status_code, 200)
+        state = self.client.get(BASE + "jobs/").data
+        self.assertTrue(state["worker_deployed"])
+        self.assertTrue(state["workday_execution_paused"])
+        self.assertFalse(state["scheduling_enabled"])
+        self.assertFalse(state["external_actions_enabled"])
+        self.assertEqual(self.client.post(BASE + "pause/", {"paused": False}, format="json").status_code, 200)
+        self.assertTrue(self.client.get(BASE + "jobs/").data["scheduling_enabled"])
