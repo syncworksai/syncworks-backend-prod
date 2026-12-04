@@ -399,3 +399,90 @@ class MultiMailboxFolders(APIView):
         return Response({"folders":folders,"complete":not queue,
             "requests":calls,"mailbox_changes":0,"read_only":True,
             "note":"Bounded inventory; incomplete results must not be used to infer missing folders."})
+
+    def post(self, request, account_id):
+        """Create a folder only on explicit owner request; never delete or move mail."""
+        denied=owner_only(request)
+        if denied is not None:
+            return denied
+        identifier=normalize_id(account_id)
+        if not identifier or not account_event(request.user,identifier):
+            return Response({"detail":"Mailbox not found."},status=404)
+        data=request.data
+        if not isinstance(data,dict) or set(data)-{"name","parent_id"}:
+            return Response({"detail":"Provide name and optional parent_id."},status=400)
+        name=data.get("name")
+        parent=data.get("parent_id")
+        if not isinstance(name,str) or not name.strip() or len(name.strip())>100 or any(ord(ch)<32 for ch in name):
+            return Response({"detail":"Folder name must contain 1–100 printable characters."},status=400)
+        if parent is not None and (not isinstance(parent,str) or not parent or len(parent)>1024):
+            return Response({"detail":"Invalid parent folder."},status=400)
+        cfg=settings()
+        if not cfg:
+            return Response({"detail":"Outlook authorization not configured."},status=503)
+        return create_native_folder(request.user,cfg,identifier,name.strip(),parent)
+
+
+def create_native_folder(user,cfg,identifier,name,parent):
+    from urllib.parse import quote,urlsplit
+    # Lock the owner so two SyncInbox requests cannot create the same folder concurrently.
+    # Provider-side concurrent manual changes are still possible.
+    with transaction.atomic():
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+        record=account_event(user,identifier)
+        if not record or not record.metadata.get("archive_permission"):
+            return Response({"detail":"Outlook write authorization is required."},status=403)
+        route="/me/mailFolders"
+        try:
+            token=access_token(user,cfg,identifier)
+            current=account_event(user,identifier)
+            if "mail.readwrite" not in str(decrypt(cfg,current).get("scope","")).lower().split():
+                return Response({"detail":"Microsoft has not granted Mail.ReadWrite."},status=403)
+            if parent is not None:
+                parent_route=route+"/"+quote(parent,safe="")
+                verified=graph(user,cfg,identifier,parent_route)
+                if verified.get("id")!=parent:
+                    return Response({"detail":"Parent folder could not be verified."},status=404)
+                route=parent_route+"/childFolders"
+            next_route=route
+            matches=[]
+            for page in range(5):
+                result=graph(user,cfg,identifier,next_route,params={"$top":100,"$select":"id,displayName"} if page==0 else None)
+                matches.extend(row for row in result.get("value",[]) if str(row.get("displayName","")).casefold()==name.casefold())
+                link=result.get("@odata.nextLink")
+                if not link:
+                    break
+                parsed=urlsplit(link)
+                if parsed.scheme!="https" or parsed.netloc!="graph.microsoft.com" or not parsed.query or parsed.fragment:
+                    raise ValueError("Invalid continuation.")
+                next_route=route+"?"+parsed.query
+            else:
+                return Response({"detail":"Folder inventory incomplete; creation blocked to avoid duplicates."},status=409)
+            if len(matches)>1:
+                return Response({"detail":"Several folders have that name; choose an existing folder."},status=409)
+            if matches:
+                return Response({"status":"EXISTS","folder":{"id":matches[0]["id"],"name":matches[0]["displayName"],"parent_id":parent},"mailbox_changes":0})
+        except (ValueError,requests.RequestException,KeyError,TypeError):
+            return Response({"detail":"Could not verify existing folders or mailbox access."},status=502)
+        # A durable intent is recorded before contacting Microsoft. Do not auto-retry an uncertain POST.
+        intent=AuditLog.objects.create(actor=user,action="syncinbox.folder.create_intent",metadata={
+            "account_id":identifier,"name":name,"parent_id":parent})
+        try:
+            response=requests.post(GRAPH+route,headers={"Authorization":"Bearer "+token},
+                json={"displayName":name},timeout=15)
+            if response.status_code!=201:
+                AuditLog.objects.create(actor=user,action="syncinbox.folder.create_unconfirmed",metadata={
+                    "account_id":identifier,"intent_id":intent.pk,"http_status":response.status_code})
+                return Response({"detail":"Folder creation not confirmed. Refresh inventory before retrying."},status=502)
+            result=response.json()
+            fid=result.get("id")
+            if not isinstance(fid,str) or not fid or result.get("displayName")!=name:
+                raise ValueError("Incomplete creation receipt.")
+            AuditLog.objects.create(actor=user,action="syncinbox.folder.created",metadata={
+                "account_id":identifier,"intent_id":intent.pk,"folder_id":fid,"name":name,"parent_id":parent})
+            return Response({"status":"CREATED","folder":{"id":fid,"name":name,"parent_id":parent},
+                "mailbox_changes":1},status=201)
+        except (ValueError,requests.RequestException,TypeError):
+            AuditLog.objects.create(actor=user,action="syncinbox.folder.create_unconfirmed",metadata={
+                "account_id":identifier,"intent_id":intent.pk})
+            return Response({"detail":"Folder creation outcome uncertain. Refresh inventory before retrying."},status=502)
