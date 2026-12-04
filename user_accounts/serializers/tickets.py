@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import json
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
 
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
@@ -149,6 +152,30 @@ class ServiceRequestCreateSerializer(serializers.Serializer):
         return v
 
     def validate(self, attrs):
+        # Validate the same compatibility intake block used by the ticket service.
+        # Existing unstructured/legacy requests remain supported.
+        description = attrs.get("description", "") or ""
+        marker = "SyncWorks Intake:"
+        if marker in description:
+            raw = description.split(marker, 1)[1].strip()
+            try:
+                intake = json.loads(raw)
+            except (ValueError, TypeError):
+                intake = None
+            if isinstance(intake, dict) and intake.get("schema") == "syncworks_universal_ticket_intake_v1":
+                preference = intake.get("contact_preference")
+                if preference not in ("call", "text", "either", "email"):
+                    raise serializers.ValidationError({"description": "Choose a supported contact preference."})
+                if preference == "email":
+                    email = intake.get("customer_email")
+                    if not isinstance(email, str) or len(email.strip()) > 254:
+                        raise serializers.ValidationError({"description": "A valid contact email is required."})
+                    try:
+                        validate_email(email.strip())
+                    except DjangoValidationError:
+                        raise serializers.ValidationError({"description": "A valid contact email is required."})
+                    if intake.get("best_phone"):
+                        raise serializers.ValidationError({"description": "Email-only intake must not include a contact phone."})
         tb = attrs.get("target_business", None)
         bid = attrs.get("business_id", None)
         chosen = tb if tb is not None else bid
