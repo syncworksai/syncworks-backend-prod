@@ -48,7 +48,7 @@ ALLOWED_STATUSES = {
 def _founder_authorized(user):
     # Fail closed until operators pin the verified founder's immutable user id.
     configured = str(getattr(settings, 'FREELANCE_PILOT_USER_ID', '') or os.getenv('FREELANCE_PILOT_USER_ID', '')).strip()
-    return bool(configured and _pilot(user) and user.email_verified and str(user.pk) == configured)
+    return bool(configured and user.is_active and _pilot(user) and user.email_verified and str(user.pk) == configured)
 
 
 def _feature_enabled(name):
