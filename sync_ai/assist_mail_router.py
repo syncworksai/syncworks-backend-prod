@@ -309,3 +309,14 @@ class AssistMailRoutingView(APIView):
                                 metadata=values)
         return Response({"job_preferences": values, "filing_enabled": False,
                          "notice": "Preferences saved. Outlook has not been modified."})
+
+    def post(self, request, account_id):
+        """Explicit bounded founder filing run using saved owner rules only."""
+        from .syncinbox_filing import run_filing
+        if not _pilot(request.user):
+            return Response({"detail":"Not authorized."},status=403)
+        if not any(a["account_id"]==str(account_id) for a in snapshot(request.user)):
+            return Response({"detail":"Mailbox not connected."},status=404)
+        if request.data.get("command")!="run_saved_rules":
+            return Response({"detail":"Explicit run_saved_rules command required."},status=400)
+        return Response(run_filing(request.user,str(account_id)))
