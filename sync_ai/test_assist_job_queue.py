@@ -268,3 +268,31 @@ class DurableWorkdayTests(APITestCase):
         get_user_model().objects.filter(pk=self.owner.pk).update(is_active=False)
         self.assertEqual(run_claimed(*claimed), "FAILED")
         self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
+
+    def test_cancelled_claim_never_invokes_internal_handler(self):
+        from unittest.mock import patch
+        from sync_ai.assist_job_queue import claim_one, run_claimed, cancel_goal_job
+        goal_id = self.make_goal()
+        self.enroll(goal_id)
+        claimed = claim_one()
+        cancel_goal_job(self.owner, goal_id)
+        with patch("sync_ai.assist_workday_execution.execute_one") as execute:
+            self.assertEqual(run_claimed(*claimed), "lost_lease")
+            execute.assert_not_called()
+
+    def test_receipt_rolls_back_if_job_transition_fails(self):
+        from unittest.mock import patch
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from user_accounts.models import AuditLog
+        goal_id = self.make_goal()
+        self.enroll(goal_id)
+        claimed = claim_one()
+        with patch.object(SyncAssistJob, "save", side_effect=RuntimeError("synthetic transition failure")):
+            with self.assertRaises(RuntimeError):
+                run_claimed(*claimed)
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
+        job = SyncAssistJob.objects.get(pk=claimed[0])
+        self.assertEqual(job.state, SyncAssistJob.State.RUNNING)
+        self.assertIsNone(job.last_receipt_id)
+        self.assertEqual(run_claimed(*claimed), "WAITING")
+        self.assertEqual(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").count(), 1)
