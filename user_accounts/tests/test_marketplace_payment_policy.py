@@ -18,3 +18,25 @@ class FeePolicyQuoteTests(SimpleTestCase):
                 proposed_marketplace_quote(amount)
         with self.assertRaises(ValueError):
             proposed_marketplace_quote("100.00", platform_fee_bps=200)
+
+
+    def test_approved_fee_policy_boundaries(self):
+        from user_accounts.services.marketplace_payment_policy import approved_platform_fee_cents
+        for amount, expected in [(0, 0), (1, 50), (4999, 50), (5000, 50),
+                                 (5049, 50), (5050, 51), (10000, 100),
+                                 (199949, 1999), (199950, 2000),
+                                 (200000, 2000), (1000000, 2000)]:
+            for kind in ("standard", "social_group"):
+                with self.subTest(amount=amount, kind=kind):
+                    self.assertEqual(approved_platform_fee_cents(amount, transaction_kind=kind), expected)
+
+    def test_approved_rent_exception_and_invalid_input(self):
+        from user_accounts.services.marketplace_payment_policy import approved_platform_fee_cents
+        for amount in (1, 5000, 150000, 1000000):
+            self.assertEqual(approved_platform_fee_cents(amount, transaction_kind="rent"), 100)
+        self.assertEqual(approved_platform_fee_cents(0, transaction_kind="rent"), 0)
+        for amount in (-1, True, "100", 1.5, None):
+            with self.assertRaises(ValueError):
+                approved_platform_fee_cents(amount, transaction_kind="standard")
+        with self.assertRaises(ValueError):
+            approved_platform_fee_cents(10000, transaction_kind="unknown")
