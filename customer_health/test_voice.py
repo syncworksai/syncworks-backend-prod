@@ -35,7 +35,7 @@ class HealthVoiceTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["provider"], "elevenlabs")
         self.assertTrue(response.data["provider_ready"])
-        self.assertTrue(response.data["browser_fallback"])
+        self.assertFalse(response.data["browser_fallback"])
         self.assertEqual(
             response.data["default_voice_name"],
             DEFAULT_HEALTH_VOICE_NAME,
