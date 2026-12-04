@@ -247,12 +247,23 @@ class AssistMailRoutingView(APIView):
         preferences = job_prefs(request.user)
         rules = filing_policy(request.user, account_id)
         rows = [apply_filing_policy(msg, route(msg, preferences), rules) for msg in (result.get("value") or [])[:75]]
+        from .syncinbox_intents import classify_intents
+        intent_counts = Counter()
+        for msg, row in zip((result.get("value") or [])[:75], rows):
+            signals = classify_intents(msg)
+            row["business_intelligence"] = signals
+            intent_counts.update(signals["intents"])
+            if signals["keep_visible"]:
+                row["filing_action"] = "KEEP_IN_INBOX"
+                row["reason"] = "Protected or uncertain business correspondence remains visible"
         counts = dict(Counter(x["category"] for x in rows))
-        important = [x for x in rows if x["priority"] == "HIGH" or x["category"] == "REVIEW"]
+        important = [x for x in rows if x["priority"] == "HIGH" or x["category"] == "REVIEW" or x["business_intelligence"]["keep_visible"]]
         return Response({
             "mailbox": {"label": account["label"], "email": account["email"]},
             "total": len(rows), "counts": counts, "job_preferences": preferences, "filing_rules": rules,
             "needs_attention": len(important),
+            "business_intent_counts": dict(intent_counts),
+            "business_intelligence_mode": "PREVIEW_ONLY",
             "messages": rows,
             "brief": {
                 "summary": f"{len(rows)} messages reviewed; {len(important)} require attention or classification review.",
