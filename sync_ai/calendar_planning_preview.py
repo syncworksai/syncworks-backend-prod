@@ -34,14 +34,19 @@ def build_preview(preferences, records, now):
     for row in rows:
         key = str(row.pk)
         meta = row.metadata if isinstance(row.metadata, dict) else {}
-        is_task = meta.get("entity_type") == "TASK"
-        if is_task and meta.get("task_status") in ("DONE", "ARCHIVED"):
+        # Imported, recurring and system-created commitments must not be
+        # reclassified as flexible merely by task metadata.
+        is_task = (meta.get("entity_type") == "TASK"
+                   and row.source == "MANUAL" and not row.created_by_sync
+                   and not row.external_event_id and not row.external_calendar_id
+                   and not row.recurrence_rule and not row.all_day)
+        if is_task and meta.get("task_unscheduled") is True and meta.get("fixed") is False and meta.get("task_status") in ("DONE", "ARCHIVED"):
             continue
-        if is_task and meta.get("task_unscheduled") is True:
+        if is_task and meta.get("task_unscheduled") is True and meta.get("fixed") is False:
             # Explicit, conservative contract. Existing generic tasks remain untouched.
             try:
                 deadline = parse_datetime(meta.get("planning_deadline", ""))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 deadline = None
             area, minutes = meta.get("planning_area"), meta.get("planning_minutes")
             priority = meta.get("task_priority")
@@ -61,7 +66,7 @@ def build_preview(preferences, records, now):
         # Recurrences require verified expansion; never assume their future instances are free.
         if row.recurrence_rule:
             return {"status": "recurrence_requires_review", "proposed": [], "skipped": skipped}
-        if row.start_at >= end:
+        if row.start_at - timedelta(minutes=row.arrival_buffer_minutes) >= end and not row.all_day:
             continue
         if row.end_at is None:
             return {"status": "commitment_duration_requires_review", "proposed": [], "skipped": skipped}
@@ -83,4 +88,4 @@ def build_preview(preferences, records, now):
     return {"status": "preview", "proposed": proposed, "skipped": skipped,
             "allocated_minutes": result["allocated_minutes"], "window_warnings": windows["skipped"],
             "scope": "remaining_week_focus_only", "calendar_changed": False,
-            "existing_allocation_included": False}
+            "existing_allocation_included": False, "timezone": p["timezone"]}
