@@ -248,3 +248,13 @@ class CustomerHealthProfileTests(TestCase):
         self.assertEqual(response.status_code, 400)
         profile.refresh_from_db()
         self.assertTrue(profile.profile_json["health_ai_subscription_active"])
+
+
+    def test_nutrition_ai_requires_entitlement_before_provider_call(self):
+        from unittest.mock import patch
+        with patch("customer_health.views.requests.post") as provider:
+            response = self.client.post("/api/v1/customer-health/nutrition/analyze/",
+                                        {"description": "Chicken and rice"}, format="json")
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.data["code"], "health_ai_upgrade_required")
+        provider.assert_not_called()
