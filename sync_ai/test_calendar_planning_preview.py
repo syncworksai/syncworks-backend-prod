@@ -37,7 +37,7 @@ class CalendarPlanningPreviewTests(TestCase):
         self.assertFalse(r["calendar_changed"])
 
     def test_protected_time_and_unknown_recurrence(self):
-        self.assertEqual(build_preview(self.p, [self.row(1, recurrence_rule="FREQ=WEEKLY")], self.now)["status"], "recurrence_requires_review")
+        self.assertEqual(build_preview(self.p, [self.row(1, recurrence_rule="FREQ=MONTHLY")], self.now)["status"], "recurrence_requires_review")
         self.p["availability"]["mon"][0]["mode"] = "protected"
         self.assertEqual(build_preview(self.p, [self.task(2)], self.now)["proposed"], [])
 
@@ -56,3 +56,19 @@ class CalendarPlanningPreviewTests(TestCase):
                     setattr(commitment, key, value)
                 r = build_preview(self.p, [commitment,self.task(2)], self.now)
                 self.assertEqual(r["proposed"][0]["start"],self.now+timedelta(hours=1))
+
+    def test_weekly_recurring_commitment_blocks_focus(self):
+        row = self.row(1, recurrence_rule="FREQ=WEEKLY;BYDAY=MO",
+                       timezone="America/Chicago",
+                       start_at=self.now-timedelta(days=7),
+                       end_at=self.now-timedelta(days=7)+timedelta(hours=1))
+        r = build_preview(self.p, [row,self.task(2)], self.now)
+        self.assertEqual(r["proposed"][0]["start"], self.now+timedelta(hours=1))
+
+    def test_count_limited_recurrence_ends(self):
+        row = self.row(1, recurrence_rule="FREQ=DAILY;COUNT=1",
+                       timezone="America/Chicago",
+                       start_at=self.now-timedelta(days=7),
+                       end_at=self.now-timedelta(days=7)+timedelta(hours=1))
+        r = build_preview(self.p, [row,self.task(2)], self.now)
+        self.assertEqual(r["proposed"][0]["start"],self.now)
