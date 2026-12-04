@@ -447,10 +447,13 @@ def christy_archive_five(user):
             candidates.append((m,address))
     moved=[]
     uncertain=False
+    failure=None
     for m,address in candidates[:5]:
         try:
             response=requests.post(GRAPH+"/me/messages/"+quote(m["id"],safe="")+"/move",headers={"Authorization":"Bearer "+token},json={"destinationId":"archive"},timeout=8)
             if response.status_code!=201:
+                failure="Microsoft returned HTTP "+str(response.status_code)
+                uncertain=response.status_code>=500
                 break
             result=response.json()
             receipt={"sender":address,"subject":str(m.get("subject") or "")[:255],"received_at":m.get("receivedDateTime"),"original_id":m["id"],"moved_id":result.get("id"),"destination":"archive"}
@@ -458,8 +461,9 @@ def christy_archive_five(user):
             AuditLog.objects.create(actor=user,action="sync_assist.christy.archive.v1",metadata={"account_id":account,**receipt})
         except Exception:
             uncertain=True
+            failure="Move or receipt recording could not be verified"
             break
-    return {"status":"PARTIAL" if len(moved)<5 else "DONE","archived":len(moved),"items":[{k:v for k,v in m.items() if k not in ("original_id","moved_id")} for m in moved],"uncertain":uncertain,"note":"Only confirmed moves are counted. No permanent deletion. If a request failed, verify Archive before retrying."}
+    return {"status":"PARTIAL" if len(moved)<5 else "DONE","archived":len(moved),"items":[{k:v for k,v in m.items() if k not in ("original_id","moved_id")} for m in moved],"uncertain":uncertain,"eligible_candidates":len(candidates),"scanned":len(data.get("value",[])),"note":("Only confirmed moves are counted. No permanent deletion. "+(failure+". Verify Archive before retrying." if failure else "Only "+str(len(candidates))+" eligible promotional messages found in this scan." if len(candidates)<5 else "Requested batch completed."))}
 
 
 def christy_next_batch(user):
