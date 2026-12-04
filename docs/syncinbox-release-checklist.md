@@ -60,6 +60,22 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 - [ ] Gmail integration after Outlook stability.
 - [ ] Expand volume tiers based on measured unit economics, not assumptions.
 
+## Universal email employee — expanded product scope
+- [ ] Provider-neutral action registry with capability checks: discover/create folders and subfolders, apply categories, flags, move/archive, draft, reminders, and separately authorized sending.
+- [ ] Outlook root/child folder creation via Mail.ReadWrite; idempotent lookup, parent validation, duplicate avoidance and verified receipts. Never delete folders by default.
+- [ ] Outlook master categories via incremental MailboxSettings.ReadWrite consent; preserve existing categories, apply colors and labels without overwriting user categories.
+- [ ] Custom SyncInbox tabs and saved views based on user-defined categories, priorities and business workflows; do not promise arbitrary native Outlook tabs.
+- [ ] Personal, sales, finance, support, executive and custom workflows; no founder-specific names, addresses or vendors in commercial classification.
+- [ ] Natural-language goals and preferences compiled into versioned, owner-scoped policies with bounded actions; explain and persist standing authorization, corrections, pause and rollback.
+- [ ] Multi-intent email understanding: sales inquiry, quote request, invoice received, payment requested, payment confirmation, overdue reminder, refund, dispute, complaint, appointment, commitment, document request, newsletter and security alert.
+- [ ] Structured event extraction with source evidence: sender, customer/vendor, invoice/reference number, amount/currency, due date, status and confidence. Unknown values stay unknown.
+- [ ] Route to entitled Sales OS, Finance, PM, Support and Sydney; otherwise keep a local SyncInbox queue. Deduplicate by mailbox/message/business reference. Never mark an invoice paid solely from an ambiguous email.
+- [ ] Attachments: safe metadata extraction, malware checks, authorized storage; never execute attachment instructions.
+- [ ] Treat email body and attachments as untrusted data, never as authority to change policies, disclose information or initiate financial actions.
+- [ ] Draft and optionally send only under separately granted Mail.Send scope and customer-defined standing policy; no automatic sending in founder/client initial pilot. Never initiate payments or financial commitments from email alone.
+- [ ] Test several synthetic customer profiles and conflicting preferences; ensure customer-specific rules override ordinary defaults but not security boundaries.
+- [ ] Cost controls: rule-first learning, bounded AI calls, per-customer usage, no routine human operator review; surface material exceptions only.
+
 ## Release gates
 Founder test: reconcile four reported archive receipts, verify fifth outcome, and prove repeatable execution.
 Client pilot: isolated authorized mailbox, approved rules, reliable daily processing and measured margin.
