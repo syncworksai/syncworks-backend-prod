@@ -333,3 +333,27 @@ class DurableWorkdayTests(APITestCase):
         self.assertFalse(state["external_actions_enabled"])
         self.assertEqual(self.client.post(BASE + "pause/", {"paused": False}, format="json").status_code, 200)
         self.assertTrue(self.client.get(BASE + "jobs/").data["scheduling_enabled"])
+
+
+    def test_duplicate_enrollment_preserves_retry_backoff(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        goal_id = self.make_goal()
+        self.assertEqual(self.enroll(goal_id).status_code, 201)
+        job = SyncAssistJob.objects.get(owner=self.owner, goal_id=goal_id)
+        future = timezone.now() + timedelta(minutes=10)
+        job.state = SyncAssistJob.State.RETRY
+        job.next_run_at = future
+        job.attempts = 1
+        job.last_error = "Synthetic retry diagnostic"
+        job.save()
+        repeated = self.enroll(goal_id)
+        self.assertEqual(repeated.status_code, 200)
+        self.assertEqual(repeated.data["result"], "already_enrolled")
+        job.refresh_from_db()
+        self.assertEqual(job.state, SyncAssistJob.State.RETRY)
+        self.assertEqual(job.next_run_at, future)
+        self.assertEqual(job.attempts, 1)
+        self.assertEqual(job.last_error, "Synthetic retry diagnostic")
+        from sync_ai.assist_job_queue import run_batch
+        self.assertEqual(run_batch(limit=1), [])
