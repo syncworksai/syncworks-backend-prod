@@ -12,6 +12,7 @@ from user_accounts.models import SyncAssistJob, AuditLog
 from .assist_pilot_views import _pilot
 from .assist_job_queue import cancel_goal_job, enqueue_goal, serialize_job
 from .assist_pilot_budget import snapshot as budget_snapshot
+from .workday_pause import is_paused, set_paused
 
 
 class SyncAssistJobView(APIView):
@@ -34,6 +35,7 @@ class SyncAssistJobView(APIView):
             "last_worker_run": ticks[0].created_at.isoformat() if ticks else None,
             "scheduling_enabled": observed,
             "external_actions_enabled": False,
+            "workday_execution_paused": is_paused(request.user),
             "pilot_budget": budget_snapshot(request.user),
             "notice": "Worker status is derived from recorded runs, not the deployment configuration. Two independent runs in 30 minutes are required for a recent activity indicator.",
         })
@@ -67,3 +69,23 @@ class SyncAssistJobCancelView(APIView):
         if not job:
             return Response({"detail": "Job not found."}, status=404)
         return Response({"job": serialize_job(job)})
+
+
+class SyncAssistWorkdayPauseView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not _pilot(request.user) or not request.user.is_active:
+            return Response({"detail": "Private pilot only."}, status=403)
+        return Response({"paused": is_paused(request.user), "scope": "pilot_workday"}, headers={"Cache-Control": "private, no-store"})
+
+    def post(self, request):
+        if not _pilot(request.user) or not request.user.is_active:
+            return Response({"detail": "Private pilot only."}, status=403)
+        if not isinstance(request.data, dict) or set(request.data) != {"paused"} or type(request.data["paused"]) is not bool:
+            return Response({"detail": "Explicit boolean paused required."}, status=400)
+        try:
+            paused = set_paused(request.user, request.data["paused"])
+        except PermissionError:
+            return Response({"detail": "Private pilot only."}, status=403)
+        return Response({"paused": paused, "scope": "pilot_workday"}, headers={"Cache-Control": "private, no-store"})

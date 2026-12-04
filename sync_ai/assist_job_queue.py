@@ -16,6 +16,7 @@ from django.utils import timezone
 from user_accounts.models import SyncAssistJob
 from .assist_workday_views import _snapshot
 from .assist_pilot_views import _pilot
+from .workday_pause import is_paused
 
 RUNNING_LEASE_SECONDS = 90
 MAX_BATCH = 20
@@ -36,6 +37,11 @@ def enqueue_goal(owner, goal_id):
     """Idempotent per-owner/goal queue insertion or resumption."""
     goal_id = UUID(str(goal_id))
     with transaction.atomic():
+        owner = get_user_model().objects.select_for_update().get(pk=owner.pk)
+        if not owner.is_active or not _pilot(owner):
+            return None, "invalid_scope"
+        if is_paused(owner):
+            return None, "execution_paused"
         goal = next((g for g in _snapshot(owner)["goals"] if g["id"] == str(goal_id)), None)
         if not goal:
             return None, "not_found"
@@ -139,6 +145,8 @@ def run_claimed(job_id, token):
             return "lost_lease"
         if not owner.is_active or not _pilot(owner):
             result = {"code": "invalid_scope", "detail": "Worker authorization is no longer valid."}
+        elif is_paused(owner):
+            result = {"code": "execution_paused", "detail": "Workday execution is paused. Explicitly resume and re-enroll to continue."}
         else:
             goal = next((g for g in _snapshot(owner)["goals"] if g["id"] == str(fresh.goal_id)), None)
             if goal is None or goal.get("source_mode") != "INTERNAL_ONLY":
@@ -160,7 +168,7 @@ def run_claimed(job_id, token):
             fresh.last_error = ""
             # Owner must inspect every output before a specialist handoff.
             fresh.state = SyncAssistJob.State.WAITING
-        elif code in {"no_action", "budget_exhausted"}:
+        elif code in {"no_action", "budget_exhausted", "execution_paused"}:
             fresh.state = SyncAssistJob.State.WAITING
             fresh.last_error = str(result.get("detail", ""))[:300]
         elif code in {"not_found", "invalid_scope"}:

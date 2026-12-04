@@ -284,7 +284,13 @@ def execute_one(user, goal_id):
     replayed. No user-controlled URL is fetched or executed.
     """
     with transaction.atomic():
-        get_user_model().objects.select_for_update().get(pk=user.pk)
+        user = get_user_model().objects.select_for_update().get(pk=user.pk)
+        from .assist_pilot_views import _pilot
+        from .workday_pause import is_paused
+        if not user.is_active or not _pilot(user):
+            return {"code": "invalid_scope", "detail": "Worker authorization is no longer valid."}
+        if is_paused(user):
+            return {"code": "execution_paused", "detail": "Workday execution is paused."}
         goal = next((g for g in _snapshot(user)["goals"] if g["id"] == goal_id), None)
         if not goal:
             return {"code": "not_found", "detail": "Goal not found."}
