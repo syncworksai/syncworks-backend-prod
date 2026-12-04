@@ -535,6 +535,42 @@ class JarvisChiefExecutionView(APIView):
         from django.utils.dateparse import parse_datetime
         import requests
         command = request.data.get("command")
+        if command=="christy_create_folder_tree":
+            from .assist_multi_mailbox_views import settings, snapshot, create_native_folder
+            root=request.data.get("name")
+            children=request.data.get("children")
+            def valid_name(value):
+                return isinstance(value,str) and 1<=len(value.strip())<=100 and not any(ord(ch)<32 for ch in value)
+            if not valid_name(root) or not isinstance(children,list) or not 1<=len(children)<=3 or not all(valid_name(x) for x in children):
+                return Response({"detail":"Specify one root and one to three named subfolders."},status=400)
+            children=[x.strip() for x in children]
+            if len({x.casefold() for x in children})!=len(children):
+                return Response({"detail":"Subfolder names must be distinct."},status=400)
+            cfg=settings()
+            accounts=[a for a in snapshot(request.user) if a.get("email","").lower()==str(request.user.email).lower()]
+            if not cfg or len(accounts)!=1:
+                return Response({"detail":"A single matching primary Outlook mailbox is required."},status=409)
+            account=accounts[0]["account_id"]
+            receipts=[]
+            parent=None
+            for index,name in enumerate([root.strip()]+children):
+                result=create_native_folder(request.user,cfg,account,name,parent)
+                data=result.data
+                if result.status_code not in (200,201) or data.get("status") not in ("CREATED","EXISTS"):
+                    return Response({"status":"PARTIAL" if receipts else "BLOCKED","folders":receipts,
+                        "failed_name":name,"detail":data.get("detail","Folder creation not confirmed."),
+                        "mailbox_changes":sum(x["status"]=="CREATED" for x in receipts),
+                        "note":"Stopped at first unconfirmed operation. Refresh Outlook before retrying. No emails moved."})
+                folder=data.get("folder") or {}
+                if not folder.get("id"):
+                    return Response({"status":"PARTIAL" if receipts else "BLOCKED","folders":receipts,
+                        "failed_name":name,"detail":"Missing folder receipt. Refresh Outlook before retrying."})
+                receipts.append({"name":folder["name"],"status":data["status"],"parent":root.strip() if index else None})
+                if index==0:
+                    parent=folder["id"]
+            return Response({"status":"DONE","folders":receipts,
+                "mailbox_changes":sum(x["status"]=="CREATED" for x in receipts),
+                "note":"Outlook confirmed all folders. No emails moved."})
         if command=="christy_create_folder":
             from .assist_multi_mailbox_views import settings, snapshot, create_native_folder
             # This explicit command targets only the founder's matching mailbox.
