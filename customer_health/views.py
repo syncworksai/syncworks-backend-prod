@@ -514,10 +514,46 @@ class CustomerHealthMeView(APIView):
                     return Response({"detail": "snapshot_json must be an object."}, status=status.HTTP_400_BAD_REQUEST)
                 incoming_snapshot = dict(incoming_snapshot)
                 incoming_snapshot.pop("_active_workout", None)
+                incoming_snapshot.pop("_deleted_workout_ids", None)
                 stored_snapshot = profile.snapshot_json if isinstance(profile.snapshot_json, dict) else {}
                 if "_active_workout" in stored_snapshot:
                     incoming_snapshot["_active_workout"] = stored_snapshot["_active_workout"]
+                if "_deleted_workout_ids" in stored_snapshot:
+                    incoming_snapshot["_deleted_workout_ids"] = stored_snapshot["_deleted_workout_ids"]
                 payload["snapshot_json"] = incoming_snapshot
+            if "history_json" in payload:
+                incoming_history = payload["history_json"]
+                if not isinstance(incoming_history, list):
+                    return Response({"detail": "history_json must be a list."}, status=status.HTTP_400_BAD_REQUEST)
+                # Dedicated session saves own confirmed records. Keep legacy
+                # unconfirmed records editable through the existing profile API.
+                def session_record(row):
+                    if not isinstance(row, dict):
+                        return {}
+                    nested = row.get("session")
+                    return nested if isinstance(nested, dict) else row
+
+                def identity(row):
+                    session = session_record(row)
+                    return str(session.get("id") or session.get("session_id") or session.get("client_session_id") or "").strip()
+
+                stored_history = profile.history_json if isinstance(profile.history_json, list) else []
+                confirmed = {identity(row): row for row in stored_history
+                             if identity(row) and session_record(row).get("server_saved_at")}
+                deleted_ids = set((profile.snapshot_json or {}).get("_deleted_workout_ids", []))
+                merged_history = [row for key, row in confirmed.items() if key not in deleted_ids]
+                for row in incoming_history:
+                    if identity(row) in confirmed or identity(row) in deleted_ids:
+                        continue
+                    # A profile autosave cannot issue a server save receipt.
+                    if isinstance(row, dict):
+                        row = dict(row)
+                        row.pop("server_saved_at", None)
+                        if isinstance(row.get("session"), dict):
+                            row["session"] = dict(row["session"])
+                            row["session"].pop("server_saved_at", None)
+                    merged_history.append(row)
+                payload["history_json"] = merged_history[:500]
             serializer = CustomerHealthProfileSerializer(profile, data=payload, partial=True)
             serializer.is_valid(raise_exception=True)
             profile = serializer.save()
