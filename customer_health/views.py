@@ -505,6 +505,19 @@ class CustomerHealthMeView(APIView):
                 incoming = {k: v for k, v in incoming.items() if not k.startswith("health_ai_")}
                 incoming.update({k: v for k, v in existing.items() if k.startswith("health_ai_")})
                 payload["profile_json"] = incoming
+            # The dedicated active-workout endpoint owns this reserved snapshot key.
+            # A generic profile autosave may have been queued before a workout
+            # started or finished; never let that stale copy clear or restore it.
+            if "snapshot_json" in payload:
+                incoming_snapshot = payload["snapshot_json"]
+                if not isinstance(incoming_snapshot, dict):
+                    return Response({"detail": "snapshot_json must be an object."}, status=status.HTTP_400_BAD_REQUEST)
+                incoming_snapshot = dict(incoming_snapshot)
+                incoming_snapshot.pop("_active_workout", None)
+                stored_snapshot = profile.snapshot_json if isinstance(profile.snapshot_json, dict) else {}
+                if "_active_workout" in stored_snapshot:
+                    incoming_snapshot["_active_workout"] = stored_snapshot["_active_workout"]
+                payload["snapshot_json"] = incoming_snapshot
             serializer = CustomerHealthProfileSerializer(profile, data=payload, partial=True)
             serializer.is_valid(raise_exception=True)
             profile = serializer.save()
