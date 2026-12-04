@@ -242,3 +242,29 @@ class DurableWorkdayTests(APITestCase):
             AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").count(), 3
         )
         self.assertEqual(run_batch(limit=1), [])
+
+    def test_expired_claim_cannot_execute_and_consumes_retry(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from user_accounts.models import AuditLog
+        goal_id = self.make_goal()
+        self.enroll(goal_id)
+        claimed = claim_one()
+        SyncAssistJob.objects.filter(pk=claimed[0]).update(lease_expires_at=timezone.now()-timedelta(seconds=1))
+        self.assertEqual(run_claimed(*claimed), "lost_lease")
+        self.assertIsNone(claim_one())
+        job = SyncAssistJob.objects.get(pk=claimed[0])
+        self.assertEqual(job.attempts, 1)
+        self.assertEqual(job.state, SyncAssistJob.State.RETRY)
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
+
+    def test_deactivated_owner_cannot_run_queued_work(self):
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from user_accounts.models import AuditLog
+        goal_id = self.make_goal()
+        self.enroll(goal_id)
+        claimed = claim_one()
+        get_user_model().objects.filter(pk=self.owner.pk).update(is_active=False)
+        self.assertEqual(run_claimed(*claimed), "FAILED")
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
