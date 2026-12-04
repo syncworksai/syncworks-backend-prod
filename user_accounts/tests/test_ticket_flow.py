@@ -63,3 +63,16 @@ class TestTicketFlow(APITestCase):
             }),
         }, format="json")
         self.assertEqual(response.status_code, 400)
+
+
+    def test_legacy_brace_recovery_cannot_bypass_contact_validation(self):
+        import json
+        response = self.client.post("/api/v1/service-requests/", {
+            "category": self.cat.id, "title": "Invalid recovered contact",
+            "description": "SyncWorks Intake: legacy prefix " + json.dumps({
+                "schema": "syncworks_universal_ticket_intake_v1",
+                "contact_preference": "email",
+                "customer_email": "invalid",
+            }) + " legacy suffix",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
