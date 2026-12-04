@@ -24,7 +24,7 @@ jobs:
       - name: Check Sydney migration drift
         run: python manage.py makemigrations personal_calendar --check --dry-run
       - name: Explicit Sydney scheduling acceptance
-        run: python manage.py test sync_ai.test_balanced_planner sync_ai.test_availability_template sync_ai.test_scheduling_preferences sync_ai.test_scheduling_preferences_api --verbosity 2
+        run: python manage.py test sync_ai.test_balanced_planner sync_ai.test_availability_template sync_ai.test_scheduling_preferences sync_ai.test_scheduling_preferences_api sync_ai.test_calendar_planning_preview --verbosity 2
       - run: python manage.py test sync_ai
 
   production_health_probe:
