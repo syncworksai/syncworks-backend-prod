@@ -107,3 +107,13 @@ class PersonalCalendarEventAudit(models.Model):
 
     def __str__(self):
         return f"{self.event_id}: {self.action}"
+
+
+class SydneySchedulingPreference(models.Model):
+    """Private account-scoped scheduling preferences, independent of finance JSON."""
+
+    owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                                 related_name="sydney_scheduling_preference")
+    preferences = models.JSONField(default=dict)
+    revision = models.PositiveBigIntegerField(default=1)
+    updated_at = models.DateTimeField(auto_now=True)
