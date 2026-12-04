@@ -10,6 +10,11 @@ ROOT = "/api/v1/sync-ai/freelance/pilot/"
 
 class FreelancePilotAPITests(TestCase):
     def setUp(self):
+        # Throttle keys use user IDs, which test database rollbacks may reuse.
+        # Isolate test cases without relaxing production request limits.
+        from django.core.cache import cache
+        cache.clear()
+        self.addCleanup(cache.clear)
         User = get_user_model()
         self.founder = User.objects.create_user(username="freelance-founder", email="jacoblord7@outlook.com", password="x")
         self.other = User.objects.create_user(username="freelance-other", email="other@example.com", password="x")
