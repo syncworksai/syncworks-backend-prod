@@ -151,6 +151,17 @@ class HealthActiveWorkoutView(APIView):
 
         profile = _profile_for_user(request.user, lock=True)
         snapshot = dict(profile.snapshot_json or {})
+        if any(isinstance(item, dict) and _session_identity(item) == session_id
+               for item in (profile.history_json or [])):
+            return Response({"detail": "This workout is already recorded in history.",
+                             "code": "workout_already_saved"}, status=status.HTTP_409_CONFLICT)
+        existing = snapshot.get(ACTIVE_WORKOUT_KEY)
+        if isinstance(existing, dict) and isinstance(existing.get("session"), dict):
+            existing_id = _session_identity(existing["session"])
+            if existing_id and existing_id != session_id:
+                return Response({"detail": "Resume or finish the existing workout before starting another.",
+                                 "code": "active_workout_conflict",
+                                 "active_workout": existing}, status=status.HTTP_409_CONFLICT)
         snapshot[ACTIVE_WORKOUT_KEY] = state
         profile.snapshot_json = snapshot
         profile.save(update_fields=["snapshot_json", "updated_at"])
@@ -168,6 +179,10 @@ class HealthActiveWorkoutView(APIView):
     def delete(self, request):
         profile = _profile_for_user(request.user, lock=True)
         snapshot = dict(profile.snapshot_json or {})
+        expected_id = str(request.query_params.get("session_id") or "").strip()
+        active = snapshot.get(ACTIVE_WORKOUT_KEY)
+        if expected_id and isinstance(active, dict) and isinstance(active.get("session"), dict) and _session_identity(active["session"]) != expected_id:
+            return Response({"detail": "A different workout is active.", "code": "active_workout_conflict"}, status=status.HTTP_409_CONFLICT)
         existed = ACTIVE_WORKOUT_KEY in snapshot
         snapshot.pop(ACTIVE_WORKOUT_KEY, None)
         profile.snapshot_json = snapshot
