@@ -28,3 +28,51 @@ class TestTicketFlow(APITestCase):
         r2 = self.client.get("/api/v1/tickets/")
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.data["count"], 1)
+
+
+    def test_email_only_intake_validates_and_persists(self):
+        import json
+        from user_accounts.models import ServiceRequest
+        intake = {"schema": "syncworks_universal_ticket_intake_v1",
+                  "contact_preference": "email", "customer_email": "customer@example.com",
+                  "best_phone": ""}
+        def submit():
+            return self.client.post("/api/v1/service-requests/", {
+                "category": self.cat.id, "title": "Email contact test",
+                "description": "Synthetic request\\nSyncWorks Intake: " + json.dumps(intake),
+            }, format="json")
+        intake["customer_email"] = "not-an-email"
+        self.assertEqual(submit().status_code, 400)
+        intake["customer_email"] = "customer@example.com"
+        intake["best_phone"] = "5550100"
+        self.assertEqual(submit().status_code, 400)
+        intake["best_phone"] = ""
+        self.assertEqual(submit().status_code, 201)
+        row = ServiceRequest.objects.get(customer=self.customer)
+        self.assertEqual(row.intake_payload["contact_preference"], "email")
+        self.assertEqual(row.intake_payload["customer_email"], "customer@example.com")
+        self.assertEqual(row.intake_payload["best_phone"], "")
+
+    def test_unsupported_structured_contact_preference_rejected(self):
+        import json
+        response = self.client.post("/api/v1/service-requests/", {
+            "category": self.cat.id, "title": "Invalid contact preference",
+            "description": "SyncWorks Intake: " + json.dumps({
+                "schema": "syncworks_universal_ticket_intake_v1",
+                "contact_preference": "unsupported",
+            }),
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+
+
+    def test_legacy_brace_recovery_cannot_bypass_contact_validation(self):
+        import json
+        response = self.client.post("/api/v1/service-requests/", {
+            "category": self.cat.id, "title": "Invalid recovered contact",
+            "description": "SyncWorks Intake: legacy prefix " + json.dumps({
+                "schema": "syncworks_universal_ticket_intake_v1",
+                "contact_preference": "email",
+                "customer_email": "invalid",
+            }) + " legacy suffix",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
