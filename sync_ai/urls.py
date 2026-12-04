@@ -6,7 +6,7 @@ from .freelance_draft_queue import FreelanceDraftRequestsView, FreelanceDraftReq
 from .freelance_synthetic_preview import FreelanceSyntheticPreviewView
 from .assist_property_portfolio import PropertyLinkAllView, PropertyPortfolioBriefView
 from .freelance_inline_test_views import FreelanceSyntheticInlineTestView
-from .freelance_pilot_views import FreelancePilotAccessView, FreelanceProjectsView, FreelanceProjectDetailView, FreelanceCSVProcessView, FreelanceJarvisPlanView
+from .freelance_pilot_views import FreelanceHistoricalOpportunitiesView, FreelancePilotAccessView, FreelanceProjectsView, FreelanceProjectDetailView, FreelanceCSVProcessView, FreelanceJarvisPlanView
 from .freelance_synthetic_views import FreelanceSyntheticJobsView, FreelanceSyntheticJobView, FreelanceSyntheticDownloadView
 from .freelance_business_ledger import FreelanceBusinessLedgerView, FreelanceBusinessRecordView
 from .forge_memory_views import ForgeProfileView, ForgeHistoryView
@@ -82,6 +82,7 @@ urlpatterns = [
     path("freelance/pilot/synthetic-jobs/", FreelanceSyntheticJobsView.as_view(), name="freelance-synthetic-jobs"),
     path("freelance/pilot/synthetic-jobs/<uuid:job_id>/", FreelanceSyntheticJobView.as_view(), name="freelance-synthetic-job"),
     path("freelance/pilot/synthetic-jobs/<uuid:job_id>/download/", FreelanceSyntheticDownloadView.as_view(), name="freelance-synthetic-download"),
+    path('freelance/pilot/historical-opportunities/', FreelanceHistoricalOpportunitiesView.as_view(), name='freelance-historical-opportunities'),
     path('freelance/pilot/access/', FreelancePilotAccessView.as_view(), name='freelance-pilot-access'),
     path('freelance/pilot/projects/', FreelanceProjectsView.as_view(), name='freelance-pilot-projects'),
     path('freelance/pilot/projects/<uuid:project_id>/', FreelanceProjectDetailView.as_view(), name='freelance-pilot-project-detail'),

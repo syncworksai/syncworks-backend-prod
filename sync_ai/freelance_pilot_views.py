@@ -164,6 +164,44 @@ class FreelancePilotAccessView(APIView):
         })
 
 
+class FreelanceHistoricalOpportunitiesView(APIView):
+    """Read-only migration bridge for historical pilot records, not live Upwork."""
+    permission_classes = [IsAuthenticated, FounderFreelancePermission]
+    throttle_classes = [FreelanceThrottle]
+
+    def get(self, request):
+        headers = {"Cache-Control": "private, no-store"}
+        raw = os.environ.get("FREELANCE_PILOT_HISTORICAL_OPPORTUNITIES", "")
+        if not raw or len(raw) > 65536:
+            return Response({"detail": "Historical records unavailable."}, status=503, headers=headers)
+        try:
+            records = json.loads(raw)
+            allowed = {"id", "title", "platform", "url", "type", "budget", "status",
+                       "proposalId", "upworkJobId", "connectsSpent", "submittedAt",
+                       "source", "hourlyBid", "hourlyMin", "hourlyMax", "notes"}
+            if not isinstance(records, list) or not 1 <= len(records) <= 100:
+                raise ValueError()
+            ids = set()
+            for record in records:
+                if not isinstance(record, dict) or set(record) - allowed:
+                    raise ValueError()
+                key = record.get("id")
+                if not isinstance(key, str) or not key or key in ids:
+                    raise ValueError()
+                ids.add(key)
+                if not isinstance(record.get("title"), str) or record.get("status") not in ALLOWED_STATUSES:
+                    raise ValueError()
+                for value in record.values():
+                    if type(value) not in (str, int, float) or (type(value) is float and not math.isfinite(value)):
+                        raise ValueError()
+                if record.get("url") and not str(record["url"]).startswith("https://"):
+                    raise ValueError()
+        except (ValueError, TypeError):
+            return Response({"detail": "Historical records unavailable."}, status=503, headers=headers)
+        return Response({"account_id": request.user.pk, "opportunities": records,
+                         "historical_only": True}, headers=headers)
+
+
 class FreelanceProjectsView(APIView):
     permission_classes = [IsAuthenticated, FounderFreelancePermission]
     throttle_classes = [FreelanceThrottle]
