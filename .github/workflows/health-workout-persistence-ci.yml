@@ -4,8 +4,15 @@ on:
   push:
     branches:
       - health-workout-history-persistence
+      - "syncfit/**"
   pull_request:
     paths:
+      - "customer_health/voice_views.py"
+      - "customer_health/test_voice.py"
+      - "customer_health/views.py"
+      - "customer_health/tests.py"
+      - "customer_health/serializers.py"
+      - "customer_health/models.py"
       - "customer_health/workout_views.py"
       - "customer_health/workout_progression.py"
       - "customer_health/test_workout_persistence.py"
@@ -33,4 +40,4 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python manage.py check
       - run: python manage.py makemigrations customer_health --check --dry-run
-      - run: python manage.py test customer_health.test_workout_persistence customer_health.test_workout_progression -v 2
+      - run: python manage.py test customer_health.tests customer_health.test_voice customer_health.test_workout_persistence customer_health.test_workout_progression -v 2

@@ -220,3 +220,41 @@ class CustomerHealthProfileTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 401)
+
+    def test_profile_patch_cannot_grant_or_remove_ai_entitlements(self):
+        profile = CustomerHealthProfile.objects.create(
+            user=self.user, profile_json={"health_ai_subscription_active": False,
+                                         "health_ai_complimentary_access": True}
+        )
+        response = self.client.patch("/api/v1/customer-health/me/", {
+            "profile_json": {"primary_goal": "Strength",
+                             "health_ai_subscription_active": True,
+                             "health_ai_promo_redeemed": True}
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        profile.refresh_from_db()
+        self.assertFalse(profile.profile_json["health_ai_subscription_active"])
+        self.assertTrue(profile.profile_json["health_ai_complimentary_access"])
+        self.assertNotIn("health_ai_promo_redeemed", profile.profile_json)
+        self.assertEqual(profile.profile_json["primary_goal"], "Strength")
+
+    def test_profile_patch_rejects_non_object_without_erasing_entitlements(self):
+        profile = CustomerHealthProfile.objects.create(
+            user=self.user, profile_json={"health_ai_subscription_active": True}
+        )
+        response = self.client.patch("/api/v1/customer-health/me/", {
+            "profile_json": []
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        profile.refresh_from_db()
+        self.assertTrue(profile.profile_json["health_ai_subscription_active"])
+
+
+    def test_nutrition_ai_requires_entitlement_before_provider_call(self):
+        from unittest.mock import patch
+        with patch("customer_health.views.requests.post") as provider:
+            response = self.client.post("/api/v1/customer-health/nutrition/analyze/",
+                                        {"description": "Chicken and rice"}, format="json")
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.data["code"], "health_ai_upgrade_required")
+        provider.assert_not_called()

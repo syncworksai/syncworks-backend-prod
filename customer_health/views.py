@@ -490,16 +490,21 @@ class CustomerHealthMeView(APIView):
         return Response(serializer.data)
 
     def patch(self, request):
-        profile = self.get_object(request)
-
-        serializer = CustomerHealthProfileSerializer(
-            profile,
-            data=request.data,
-            partial=True,
-        )
-
-        serializer.is_valid(raise_exception=True)
         with transaction.atomic():
+            profile = self.get_object(request)
+            profile = CustomerHealthProfile.objects.select_for_update().get(pk=profile.pk)
+            payload = request.data.copy()
+            if "profile_json" in payload:
+                incoming = payload["profile_json"]
+                if not isinstance(incoming, dict):
+                    return Response({"detail": "profile_json must be an object."}, status=status.HTTP_400_BAD_REQUEST)
+                existing = dict(profile.profile_json or {})
+                # Entitlements belong to trusted server-side billing/promo flows.
+                incoming = {k: v for k, v in incoming.items() if not k.startswith("health_ai_")}
+                incoming.update({k: v for k, v in existing.items() if k.startswith("health_ai_")})
+                payload["profile_json"] = incoming
+            serializer = CustomerHealthProfileSerializer(profile, data=payload, partial=True)
+            serializer.is_valid(raise_exception=True)
             profile = serializer.save()
             sync_health_plan_to_calendar(profile)
             verified_meals = sync_nutrition_plan_to_calendar(profile)
@@ -555,6 +560,14 @@ class NutritionAnalyzeView(APIView):
                     )
                 },
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        profile, _ = CustomerHealthProfile.objects.get_or_create(user=request.user)
+        if not _health_ai_access(profile)["has_ai_access"]:
+            return Response(
+                {"detail": "Nutrition AI requires Fitness + Nutrition AI. Manual logging remains free.",
+                 "code": "health_ai_upgrade_required", "upgrade_required": True},
+                status=status.HTTP_402_PAYMENT_REQUIRED,
             )
 
         api_key = _openai_api_key()
