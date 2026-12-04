@@ -514,9 +514,12 @@ class CustomerHealthMeView(APIView):
                     return Response({"detail": "snapshot_json must be an object."}, status=status.HTTP_400_BAD_REQUEST)
                 incoming_snapshot = dict(incoming_snapshot)
                 incoming_snapshot.pop("_active_workout", None)
+                incoming_snapshot.pop("_deleted_workout_ids", None)
                 stored_snapshot = profile.snapshot_json if isinstance(profile.snapshot_json, dict) else {}
                 if "_active_workout" in stored_snapshot:
                     incoming_snapshot["_active_workout"] = stored_snapshot["_active_workout"]
+                if "_deleted_workout_ids" in stored_snapshot:
+                    incoming_snapshot["_deleted_workout_ids"] = stored_snapshot["_deleted_workout_ids"]
                 payload["snapshot_json"] = incoming_snapshot
             if "history_json" in payload:
                 incoming_history = payload["history_json"]
@@ -537,9 +540,10 @@ class CustomerHealthMeView(APIView):
                 stored_history = profile.history_json if isinstance(profile.history_json, list) else []
                 confirmed = {identity(row): row for row in stored_history
                              if identity(row) and session_record(row).get("server_saved_at")}
-                merged_history = list(confirmed.values())
+                deleted_ids = set((profile.snapshot_json or {}).get("_deleted_workout_ids", []))
+                merged_history = [row for key, row in confirmed.items() if key not in deleted_ids]
                 for row in incoming_history:
-                    if identity(row) in confirmed:
+                    if identity(row) in confirmed or identity(row) in deleted_ids:
                         continue
                     # A profile autosave cannot issue a server save receipt.
                     if isinstance(row, dict):
