@@ -81,3 +81,30 @@ def settle_usage(*, user, request_id, actual_micros):
     reservation.settled_micros = actual_micros
     reservation.save(update_fields=["settled_micros"])
     return reservation
+
+
+def usage_status(user):
+    """Read the current ledger without granting access or inventing a renewal."""
+    now = timezone.now()
+    period = HealthUsagePeriod.objects.filter(
+        user=user, period_start__lte=now, period_end__gt=now
+    ).first()
+    if period is None:
+        return {
+            "status": "period_unverified", "enforcement_active": False,
+            "included_micros": INCLUDED_MICROS,
+            "ai_micros": None, "speech_micros": None,
+            "remaining_micros": None, "usage_percent": None,
+            "warning_threshold": None, "period_end": None,
+        }
+    used = period.ai_micros + period.speech_micros
+    percent = min(100, (used * 100) // INCLUDED_MICROS)
+    return {
+        "status": "ledger_available", "enforcement_active": False,
+        "included_micros": INCLUDED_MICROS,
+        "ai_micros": period.ai_micros, "speech_micros": period.speech_micros,
+        "remaining_micros": max(0, INCLUDED_MICROS - used),
+        "usage_percent": percent,
+        "warning_threshold": 100 if percent >= 100 else 90 if percent >= 90 else 80 if percent >= 80 else None,
+        "period_end": period.period_end.isoformat(),
+    }
