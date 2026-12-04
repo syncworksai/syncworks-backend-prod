@@ -220,3 +220,31 @@ class CustomerHealthProfileTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 401)
+
+    def test_profile_patch_cannot_grant_or_remove_ai_entitlements(self):
+        profile = CustomerHealthProfile.objects.create(
+            user=self.user, profile_json={"health_ai_subscription_active": False,
+                                         "health_ai_complimentary_access": True}
+        )
+        response = self.client.patch("/api/v1/customer-health/me/", {
+            "profile_json": {"primary_goal": "Strength",
+                             "health_ai_subscription_active": True,
+                             "health_ai_promo_redeemed": True}
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        profile.refresh_from_db()
+        self.assertFalse(profile.profile_json["health_ai_subscription_active"])
+        self.assertTrue(profile.profile_json["health_ai_complimentary_access"])
+        self.assertNotIn("health_ai_promo_redeemed", profile.profile_json)
+        self.assertEqual(profile.profile_json["primary_goal"], "Strength")
+
+    def test_profile_patch_rejects_non_object_without_erasing_entitlements(self):
+        profile = CustomerHealthProfile.objects.create(
+            user=self.user, profile_json={"health_ai_subscription_active": True}
+        )
+        response = self.client.patch("/api/v1/customer-health/me/", {
+            "profile_json": []
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        profile.refresh_from_db()
+        self.assertTrue(profile.profile_json["health_ai_subscription_active"])
