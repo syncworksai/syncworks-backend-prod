@@ -1,0 +1,63 @@
+# SyncInbox module — pilot and public release checklist
+
+Product decision: SyncInbox is a purchasable module inside SyncWorks, not a separate application. Christy is its dedicated inbox specialist. Sydney coordinates with other authorized modules. Founder pilot remains free. Commercial customer mail must be isolated from founder mail.
+
+## Approved commercial policy
+| Tier | Monthly price | Included emails/month | AI cap | Maximum direct costs |
+|---|---:|---:|---:|---:|
+| Basic | $49.99 | 1500 | $2 | $9.99 |
+| Professional | $149.99 | 6000 | $5 | $29.99 |
+| Executive | $299.99 | 15000 | $10 | $59.99 |
+
+Target contribution margin >=80% after AI, hosting, processor/marketplace fees, human labor and other direct delivery costs. These are managed-service prices; the existing additional-mailbox fee is separate, with bundling/checkout treatment to be explicitly resolved before public billing. Do not activate charges until approved release. Founder pilot's shared AI budget remains applicable. Client-specific cost limits cannot bypass the global provider guardrails.
+
+## P0 — founder acceptance, no client data
+- [x] Read-only Outlook classification and persistent batch continuation observed in founder tests (97 unique emails).
+- [x] Shared routing and mailbox-specific preview rules committed.
+- [x] Commercial cost-policy calculation committed.
+- [ ] Verify current production versions and regression-test batch routing, cursor handling and duplicate protection.
+- [ ] Verify Ohio OAuth initiation/callback, granted Mail.ReadWrite, refresh and existing mailbox identity; preserve original connection and audit history.
+- [ ] Verify five conservative promotional archives against Outlook before/after evidence; no permanent delete, sends or mark-read.
+- [ ] Discover existing folders read-only, including nested folders and pagination; use provider folder IDs rather than ambiguous names.
+- [ ] Persist message-level proposed actions, source folder, destination, rule version and reason; separate classification from execution.
+- [ ] Protect attachments, legal/security/financial/action-required mail, unknown senders and uncertain/conflicting matches; no automatic attachment execution.
+- [ ] Confirm safe retry/reconciliation after uncertain move response; maintain undo mapping and avoid duplicate moves.
+- [ ] Scan and move independently to avoid offset pagination skipping mail as Inbox changes.
+- [ ] Test daily incremental discovery, durable cursor, retry/backoff and per-mailbox job lock.
+
+## P1 — isolated managed client pilot (conditional on contract and client consent)
+- [ ] Create a separate client workspace/user with dedicated mailbox grants and a scoped operator role; no shared credentials or founder pilot bypass.
+- [ ] Enable module entitlement by workspace; pilot grant without automatic billing.
+- [ ] Verify tenant isolation for mailbox tokens, messages, rules, audit receipts, reports, queues and costs; negative cross-tenant tests required.
+- [ ] Obtain client-approved scope, retention rules, folders, protected senders, archival policy and escalation contact; disclose automation and data processing.
+- [ ] Inventory existing folders and inbox volume, establish baseline and approve initial rule preview.
+- [ ] Support exact sender/subject filing rules, priority queue and correction workflow.
+- [ ] Pilot with 5 archives, then 25 and 50 message batches only after verified results.
+- [ ] Enable background worker with explicit per-mailbox opt-in, stop switch, bounded retries and per-run limits.
+- [ ] Sustain 200 incoming emails/day (test 300/day headroom); verify no unprocessed backlog growth over representative test window.
+- [ ] Daily report: received, unique processed, filed, archived, held, failures, pending decisions and actual costs. Do not claim completion without receipts.
+- [ ] Human review for exceptions; measure review minutes, actual costs and contribution margin. Bill only actual billable work under hourly contract; agree fixed-price automation scope separately.
+- [ ] No automated sending, permanent deletion or unapproved external sharing.
+
+## P2 — purchasable module inside SyncWorks
+- [ ] Add SyncInbox module card in Apps/module catalog, entitlement-aware navigation and anchored responsive dashboard; Christy docked throughout module.
+- [ ] Show priority inbox, organization receipts, rule editor, mailbox permissions, processing state, usage and reports; truthful empty/error states.
+- [ ] Add plan selection, trial policy and Stripe subscription integration; no duplicate mailbox charges; founder exemption.
+- [ ] Meter unique incoming emails per billing period; define historical cleanup allowance and overage/upgrade policy before checkout.
+- [ ] Enforce server-side monthly AI reservations and 80/90% alerts; pause optional AI when cap reached, continue safe deterministic work.
+- [ ] God Mode per-customer actual revenue, fees, labor, hosting allocation, AI spend and margin; flag below 80%, no invented cost values.
+- [ ] Self-service disconnect/revoke, export, retention/deletion controls, audit logs, privacy notices and incident response.
+- [ ] Verify OAuth publisher/consent configuration and production readiness; review scopes and least privilege.
+- [ ] Sandbox QA, production smoke test, billing and isolation regression tests; no release until sign-off.
+
+## P3 — integration and expansion
+- [ ] Finance: extract statements, due dates and payment confirmations separately; reconcile before filing.
+- [ ] Property Management: import real historical/new rental leads, deduplicate prospect threads, exclude promotions; link property correspondence.
+- [ ] Sydney: aggregate verified departmental outcomes and only genuine decisions; natural language summaries.
+- [ ] Gmail integration after Outlook stability.
+- [ ] Expand volume tiers based on measured unit economics, not assumptions.
+
+## Release gates
+Founder test: real five-message archive and verified receipt.
+Client pilot: isolated authorized mailbox, approved rules, reliable daily processing and measured margin.
+Public release: entitlement, billing, security, isolation, monitoring and customer controls verified. No deadline or client acceptance assumed. Update checklist only with linked evidence.
