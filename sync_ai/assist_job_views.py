@@ -28,16 +28,17 @@ class SyncAssistJobView(APIView):
             metadata__run_source="independent_worker",
         ).order_by("-id")[:2])
         observed = len(ticks) >= 2
+        paused = is_paused(request.user)
         return Response({
             "jobs": [serialize_job(job) for job in jobs],
             "worker_deployed": observed,
             "worker_status": "recent_runs_observed" if observed else "not_verified",
             "last_worker_run": ticks[0].created_at.isoformat() if ticks else None,
-            "scheduling_enabled": observed,
+            "scheduling_enabled": observed and not paused,
             "external_actions_enabled": False,
-            "workday_execution_paused": is_paused(request.user),
+            "workday_execution_paused": paused,
             "pilot_budget": budget_snapshot(request.user),
-            "notice": "Worker status is derived from recorded runs, not the deployment configuration. Two independent runs in 30 minutes are required for a recent activity indicator.",
+            "notice": "Worker status is derived from recorded runs, not the deployment configuration. Two independent runs in 30 minutes are required for a recent activity indicator. Scheduling is disabled while execution is paused.",
         })
 
     def post(self, request):
