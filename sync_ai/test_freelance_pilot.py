@@ -116,3 +116,31 @@ class FreelancePilotAPITests(TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertIn("Review columns", r.data["plan"])
             self.assertEqual(provider.call_args.kwargs["message"], "Plan cleanup of synthetic CSV")
+
+
+    def test_historical_opportunities_require_immutable_founder_and_no_cache(self):
+        import json
+        synthetic = [{"id": "synthetic-record", "title": "Synthetic opportunity",
+                      "status": "Saved", "budget": 20, "url": "https://example.com/job"}]
+        endpoint = ROOT + "historical-opportunities/"
+        with patch.dict("os.environ", {"FREELANCE_PILOT_HISTORICAL_OPPORTUNITIES": json.dumps(synthetic)}):
+            self.assertEqual(self.client.get(endpoint).status_code, 401)
+            self.auth(self.other)
+            self.assertEqual(self.client.get(endpoint).status_code, 403)
+            self.auth(self.founder)
+            result = self.client.get(endpoint)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.data["opportunities"], synthetic)
+            self.assertEqual(result.data["account_id"], self.founder.pk)
+            self.assertIn("no-store", result["Cache-Control"])
+            with override_settings(FREELANCE_PILOT_USER_ID=""):
+                with patch.dict("os.environ", {"FREELANCE_PILOT_USER_ID": ""}):
+                    self.assertEqual(self.client.get(endpoint).status_code, 403)
+
+    def test_historical_opportunities_invalid_configuration_fails_closed(self):
+        self.auth(self.founder)
+        for value in ("", "not JSON", '[{"id":"test","unexpected":"secret"}]'):
+            with patch.dict("os.environ", {"FREELANCE_PILOT_HISTORICAL_OPPORTUNITIES": value}):
+                response = self.client.get(ROOT + "historical-opportunities/")
+                self.assertEqual(response.status_code, 503)
+                self.assertNotIn("opportunities", response.data)
