@@ -562,6 +562,14 @@ class NutritionAnalyzeView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        profile, _ = CustomerHealthProfile.objects.get_or_create(user=request.user)
+        if not _health_ai_access(profile)["has_ai_access"]:
+            return Response(
+                {"detail": "Nutrition AI requires Fitness + Nutrition AI. Manual logging remains free.",
+                 "code": "health_ai_upgrade_required", "upgrade_required": True},
+                status=status.HTTP_402_PAYMENT_REQUIRED,
+            )
+
         api_key = _openai_api_key()
 
         if not api_key:
