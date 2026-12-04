@@ -16,6 +16,7 @@ VOICE_ROLES = {
     "female_assistant": "ELEVENLABS_GEMMA_VOICE_ID",
     "health": "ELEVENLABS_HEALTH_VOICE_ID",
     "founder_chief": "ELEVENLABS_FOUNDER_CHIEF_VOICE_ID",
+    "founder_inbox": "ELEVENLABS_FOUNDER_INBOX_VOICE_ID",
     "founder_property": "ELEVENLABS_FOUNDER_PROPERTY_VOICE_ID",
     "founder_qa": "ELEVENLABS_FOUNDER_QA_VOICE_ID",
     "founder_finance": "ELEVENLABS_FOUNDER_FINANCE_VOICE_ID",
@@ -47,6 +48,8 @@ def configured_voice_id(role: str = "sync") -> str:
     configured = (os.getenv(VOICE_ROLES[role]) or "").strip()
     if configured:
         return configured
+    if role == "founder_inbox":
+        return "HHJcozd8AgLT2VmACyDV"
     if role == "founder_chief":
         return "Dh68koMHNSYl8A1jH9Je"
     if role == "founder_property":
