@@ -14,6 +14,7 @@ from django.utils import timezone
 
 from user_accounts.models import SyncAssistJob
 from .assist_workday_views import _snapshot
+from .assist_pilot_views import _pilot
 
 RUNNING_LEASE_SECONDS = 90
 MAX_BATCH = 20
@@ -94,6 +95,7 @@ def claim_one():
             state=SyncAssistJob.State.RUNNING, lease_expires_at__lte=now
         ).order_by("created_at")).first()
         if stale:
+            stale.attempts += 1
             stale.state = SyncAssistJob.State.FAILED if stale.attempts >= stale.max_attempts else SyncAssistJob.State.RETRY
             stale.next_run_at = now + timedelta(seconds=30)
             stale.lease_token = None
@@ -117,11 +119,14 @@ def claim_one():
 def run_claimed(job_id, token):
     """Run one deterministic assignment, then reconcile only our own lease."""
     job = SyncAssistJob.objects.select_related("owner").get(pk=job_id)
-    if job.state != SyncAssistJob.State.RUNNING or job.lease_token != token:
+    if (job.state != SyncAssistJob.State.RUNNING or job.lease_token != token
+            or job.lease_expires_at is None or job.lease_expires_at <= timezone.now()):
         return "lost_lease"
     # Refuse public network requests in the unattended worker, regardless of flags.
     goal = next((g for g in _snapshot(job.owner)["goals"] if g["id"] == str(job.goal_id)), None)
-    if goal is None or goal.get("source_mode") != "INTERNAL_ONLY":
+    if not job.owner.is_active or not _pilot(job.owner):
+        result = {"code": "invalid_scope", "detail": "Worker authorization is no longer valid."}
+    elif goal is None or goal.get("source_mode") != "INTERNAL_ONLY":
         result = {"code": "invalid_scope", "detail": "Unattended execution only permits internal records."}
     else:
         try:
