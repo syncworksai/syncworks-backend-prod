@@ -296,3 +296,25 @@ class DurableWorkdayTests(APITestCase):
         self.assertIsNone(job.last_receipt_id)
         self.assertEqual(run_claimed(*claimed), "WAITING")
         self.assertEqual(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").count(), 1)
+
+    def test_pause_blocks_claimed_and_manual_execution_and_preserves_job(self):
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from sync_ai.assist_workday_execution import execute_one
+        from user_accounts.models import AuditLog
+        goal_id = self.make_goal()
+        self.enroll(goal_id)
+        claimed = claim_one()
+        self.assertEqual(self.client.post(BASE+"pause/", {"paused": True}, format="json").status_code, 200)
+        self.assertEqual(run_claimed(*claimed), "WAITING")
+        self.assertEqual(execute_one(self.owner, goal_id)["code"], "execution_paused")
+        self.assertEqual(self.enroll(goal_id).status_code, 400)
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
+        self.assertEqual(self.client.post(BASE+"pause/", {"paused": False}, format="json").status_code, 200)
+        self.assertIsNone(claim_one())
+        self.assertEqual(self.enroll(goal_id).status_code, 200)
+        self.assertEqual(run_claimed(*claim_one()), "WAITING")
+
+    def test_pause_requires_owner_and_explicit_boolean(self):
+        self.assertEqual(self.client.post(BASE+"pause/", {"paused":"false"}, format="json").status_code, 400)
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.post(BASE+"pause/", {"paused":True}, format="json").status_code, 403)
