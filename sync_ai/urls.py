@@ -32,7 +32,7 @@ from .assist_growth_operations_views import SyncAssistGrowthCampaignView, SyncAs
 from .assist_daily_views import SyncAssistDailyView, SyncAssistDailyItemView
 from .assist_chief_views import JarvisCasesView, JarvisCaseDecisionView, JarvisChiefBriefingView, JarvisChiefArchiveView, JarvisChiefDailyReviewView, JarvisChiefScheduleView, JarvisChiefExecutionView, JarvisChiefAgentView, JarvisChiefOrchestratorView
 from .assist_outlook_views import OutlookStatus, OutlookConnect, OutlookCallback, OutlookInbox, OutlookDraft, OutlookSend, OutlookDisconnect
-from .assist_multi_mailbox_views import MultiMailboxView, MultiMailboxConnect, MultiMailboxCallback, MultiMailboxInbox
+from .assist_multi_mailbox_views import MultiMailboxView, MultiMailboxConnect, MultiMailboxCallback, MultiMailboxInbox, MultiMailboxFolders
 from .assist_property_mail_analysis import SarahPropertyMailAnalysisView
 from .assist_property_history import PropertySearchProfilesView, PropertyHistoricalSearchView, PropertyCorrespondenceReportView
 from .assist_mail_router import AssistMailRoutingView
@@ -99,6 +99,7 @@ urlpatterns = [
     path("assist/pilot/mailboxes/connect/", MultiMailboxConnect.as_view(), name="assist-multi-mailboxes-connect"),
     path("assist/pilot/mailboxes/callback/", MultiMailboxCallback.as_view(), name="assist-multi-mailboxes-callback"),
     path("assist/pilot/mailboxes/<str:account_id>/inbox/", MultiMailboxInbox.as_view(), name="assist-multi-mailboxes-inbox"),
+    path("assist/pilot/mailboxes/<str:account_id>/folders/", MultiMailboxFolders.as_view(), name="assist-multi-mailboxes-folders"),
     path("assist/pilot/manual-tests/", SyncAssistManualRoleTestView.as_view(), name="assist-manual-role-tests"),
     path('assist/pilot/assignments/<str:assignment_id>/weekly-plan/', VictoriaWeeklyPlanView.as_view(), name='assist-victoria-weekly-plan'),
     path('assist/pilot/assignments/', SyncAssistAssignmentsView.as_view(), name='assist-assignments'),
