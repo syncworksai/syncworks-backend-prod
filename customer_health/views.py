@@ -17,7 +17,8 @@ from rest_framework.views import APIView
 from user_accounts.models.customer_settings import CustomerSettings
 
 from .models import CustomerHealthFeedback, CustomerHealthProfile
-from .usage_budget import usage_status
+from .usage_budget import usage_status, UsageDenied
+from .provider_budget import preflight
 from .calendar_sync import sync_health_plan_to_calendar, sync_nutrition_plan_to_calendar
 from personal_calendar.models import PersonalCalendarEvent
 from .serializers import (
@@ -643,6 +644,16 @@ class NutritionAnalyzeView(APIView):
         }
 
         try:
+            preflight(request.user, "ai", payload=request_payload)
+        except UsageDenied as exc:
+            return Response({"detail": str(exc), "code": "health_usage_unavailable", "manual_logging_free": True},
+                            status=status.HTTP_403_FORBIDDEN)
+        except Exception:
+            logger.exception("Health provider budget preflight failed")
+            return Response({"detail": "Usage verification unavailable. Manual logging remains free.",
+                             "code": "health_usage_unavailable"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        try:
             openai_response = requests.post(
                 OPENAI_RESPONSES_URL,
                 headers={
@@ -1060,6 +1071,16 @@ class HealthCoachChatView(APIView):
             ],
             "max_output_tokens": 1300 if planning else 500,
         }
+
+        try:
+            preflight(request.user, "ai", payload=request_payload)
+        except UsageDenied as exc:
+            return Response({"detail": str(exc), "code": "health_usage_unavailable", "manual_logging_free": True},
+                            status=status.HTTP_403_FORBIDDEN)
+        except Exception:
+            logger.exception("Health provider budget preflight failed")
+            return Response({"detail": "Usage verification unavailable. Manual logging remains free.",
+                             "code": "health_usage_unavailable"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         try:
             upstream = requests.post(
