@@ -320,3 +320,31 @@ class HealthUsageBudgetTests(TestCase):
         self.assertEqual(usage_status(self.user)["warning_threshold"], 100)
         other = get_user_model().objects.create_user(username="budget-other", email="budget-other@example.com")
         self.assertIsNone(usage_status(other)["remaining_micros"])
+
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True)
+    def test_provider_preflight_requires_verified_period(self):
+        from .provider_budget import preflight
+        from .usage_budget import UsageDenied
+        with self.assertRaises(UsageDenied):
+            preflight(self.user, "speech", model="test", text="hello")
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+                       HEALTH_SPEECH_MICROS_PER_UTF8_BYTE={"test": 100})
+    def test_provider_preflight_reserves_speech_and_rejects_unknown_price(self):
+        from .provider_budget import preflight
+        from .usage_budget import UsageDenied
+        profile, _ = CustomerHealthProfile.objects.get_or_create(user=self.user)
+        profile.profile_json = {"health_ai_period_verified": True,
+            "health_ai_period_start": self.period["period_start"].isoformat(),
+            "health_ai_period_end": self.period["period_end"].isoformat()}
+        profile.save(update_fields=["profile_json"])
+        reservation = preflight(self.user, "speech", model="test", text="hello")
+        self.assertEqual(reservation.reserved_micros, 500)
+        with self.assertRaises(UsageDenied):
+            preflight(self.user, "speech", model="unknown", text="hello")
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=False)
+    def test_provider_preflight_migration_disabled(self):
+        from .provider_budget import preflight
+        self.assertIsNone(preflight(self.user, "speech", model="test", text="hello"))
