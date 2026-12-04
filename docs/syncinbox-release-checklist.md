@@ -62,7 +62,9 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 
 ## Universal email employee — expanded product scope
 - [ ] Provider-neutral action registry with capability checks: discover/create folders and subfolders, apply categories, flags, move/archive, draft, reminders, and separately authorized sending.
-- [ ] Outlook root/child folder creation via Mail.ReadWrite; idempotent lookup, parent validation, duplicate avoidance and verified receipts. Never delete folders by default.
+- [x] Outlook root/child folder creation: founder reported successful conversational creation of SyncInbox Test and Sales, Invoices, Payments subfolders on Dec 4, 2026. Backend performs ownership, scope, parent and duplicate checks.
+- [ ] Independently verify folders in Outlook and repeat the identical command to verify duplicate prevention; test partial failure and uncertain receipt recovery.
+- [ ] Investigate audio remaining at Preparing audio after successful folder command; execution receipts must remain visible regardless of speech status.
 - [ ] Outlook master categories via incremental MailboxSettings.ReadWrite consent; preserve existing categories, apply colors and labels without overwriting user categories.
 - [ ] Custom SyncInbox tabs and saved views based on user-defined categories, priorities and business workflows; do not promise arbitrary native Outlook tabs.
 - [ ] Personal, sales, finance, support, executive and custom workflows; no founder-specific names, addresses or vendors in commercial classification.
