@@ -195,21 +195,27 @@ def validate_filing_rules(rules):
         sender=str(rule.get("sender") or "").strip().lower()
         subject=str(rule.get("subject_contains") or "").strip().lower()
         folder=str(rule.get("folder") or "").strip()
+        folder_id=str(rule.get("folder_id") or "").strip()
+        if len(folder_id)>1024:
+            raise ValueError("Invalid destination identifier.")
         if not sender or "@" not in sender or len(sender)>254 or not subject or len(subject)>120 or not folder or len(folder)>150:
             raise ValueError("Each rule needs an exact sender address, subject phrase and destination folder.")
-        result.append({"sender":sender,"subject_contains":subject,"folder":folder})
+        result.append({"sender":sender,"subject_contains":subject,"folder":folder,"folder_id":folder_id})
     return result
 
 def apply_filing_policy(message, row, rules):
     # Rules remain advisory. High-priority and ambiguous messages stay visible.
     if row["filing_action"]!="SUGGEST_FOLDER" or message.get("hasAttachments") is not False or message.get("importance")!="normal":
         return row
+    if re.search(r"^(re|fw|fwd):|\b(legal|tax|security|fraud|contract|invoice|statement|payment|receipt|renewal|account|order|application|inspection|tenant|inquiry|deadline|urgent)\b",row["subject"],re.I):
+        return {**row,"filing_action":"KEEP_IN_INBOX","reason":"Protected correspondence requires review"}
     sender=row["from"].lower()
     subject=row["subject"].lower()
     matches=[rule for rule in rules if sender==rule["sender"] and rule["subject_contains"] in subject]
-    folders={rule["folder"] for rule in matches}
+    folders={(rule["folder"],rule.get("folder_id","")) for rule in matches}
     if len(folders)==1:
-        return {**row,"proposed_folder":next(iter(folders)),"reason":"Matched owner-configured filing rule (preview only)"}
+        folder,folder_id=next(iter(folders))
+        return {**row,"proposed_folder":folder,"proposed_folder_id":folder_id,"reason":"Matched owner-configured filing rule (preview only)"}
     if len(folders)>1:
         return {**row,"filing_action":"KEEP_IN_INBOX","reason":"Conflicting owner filing rules"}
     return row
