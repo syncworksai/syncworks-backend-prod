@@ -181,3 +181,27 @@ class HealthWorkoutPersistenceTests(TestCase):
     def test_generic_snapshot_rejects_non_object(self):
         response = self.client.patch("/api/v1/customer-health/me/", {"snapshot_json": []}, format="json")
         self.assertEqual(response.status_code, 400)
+
+
+    def test_generic_history_cannot_overwrite_or_omit_confirmed_session(self):
+        history_url = "/api/v1/customer-health/workout-sessions/"
+        profile_url = "/api/v1/customer-health/me/"
+        session = {"id": "confirmed-session", "status": "completed", "completed_sets": 3}
+        saved = self.client.post(history_url, {"session": session}, format="json")
+        self.assertEqual(saved.status_code, 200)
+        for stale in ([], [{"id": "confirmed-session", "completed_sets": 0}],
+                      [{"id": "wrapper", "session": {"id": "confirmed-session", "completed_sets": 0}}]):
+            self.assertEqual(self.client.patch(profile_url, {"history_json": stale}, format="json").status_code, 200)
+            rows = self.client.get(history_url).data["results"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["completed_sets"], 3)
+            self.assertTrue(rows[0]["server_saved_at"])
+
+    def test_generic_history_cannot_mint_receipt(self):
+        profile_url = "/api/v1/customer-health/me/"
+        row = {"id": "legacy", "session": {"id": "legacy", "server_saved_at": "fake"}, "server_saved_at": "fake"}
+        result = self.client.patch(profile_url, {"history_json": [row]}, format="json")
+        self.assertEqual(result.status_code, 200)
+        stored = CustomerHealthProfile.objects.get(user=self.user).history_json[0]
+        self.assertNotIn("server_saved_at", stored)
+        self.assertNotIn("server_saved_at", stored["session"])
