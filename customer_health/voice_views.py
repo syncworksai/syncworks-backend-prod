@@ -191,28 +191,26 @@ class HealthVoiceSpeakView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # A short voice preview remains available so a user can hear the
-        # premium trainer before subscribing. All real workout coaching is a
-        # Fitness + Nutrition AI entitlement and is enforced server-side.
-        if event_type != "voice_preview":
-            access = _trainer_access(request.user)
-            if not access.get("has_ai_access"):
-                return Response(
-                    {
-                        "detail": (
-                            "SYNC Personal Trainer voice is part of "
-                            "Fitness + Nutrition AI. Gym Log remains free."
-                        ),
-                        "code": "health_trainer_subscription_required",
-                        "plan_name": access.get(
-                            "plan_name",
-                            "Fitness + Nutrition AI",
-                        ),
-                        "monthly_price": access.get("monthly_price", "9.99"),
-                        "manual_logging_free": True,
-                    },
-                    status=status.HTTP_402_PAYMENT_REQUIRED,
-                )
+        # Client-selected event labels cannot bypass paid speech entitlement.
+        # Free previews must use a separately hosted, pre-generated audio asset.
+        access = _trainer_access(request.user)
+        if not access.get("has_ai_access"):
+            return Response(
+                {
+                    "detail": (
+                        "SYNC Personal Trainer voice is part of "
+                        "Fitness + Nutrition AI. Gym Log remains free."
+                    ),
+                    "code": "health_trainer_subscription_required",
+                    "plan_name": access.get(
+                        "plan_name",
+                        "Fitness + Nutrition AI",
+                    ),
+                    "monthly_price": access.get("monthly_price", "9.99"),
+                    "manual_logging_free": True,
+                },
+                status=status.HTTP_402_PAYMENT_REQUIRED,
+            )
 
         max_characters = int(
             getattr(
