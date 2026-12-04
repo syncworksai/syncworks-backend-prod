@@ -535,6 +535,18 @@ class JarvisChiefExecutionView(APIView):
         from django.utils.dateparse import parse_datetime
         import requests
         command = request.data.get("command")
+        if command=="christy_create_folder":
+            from .assist_multi_mailbox_views import settings, snapshot, create_native_folder
+            # This explicit command targets only the founder's matching mailbox.
+            # No model-generated actions or implicit instructions from email.
+            name=request.data.get("name")
+            if not isinstance(name,str) or not name.strip() or len(name.strip())>100 or any(ord(ch)<32 for ch in name):
+                return Response({"detail":"Provide a folder name of 1–100 printable characters."},status=400)
+            accounts=[a for a in snapshot(request.user) if a.get("email","").lower()==str(request.user.email).lower()]
+            cfg=settings()
+            if not cfg or len(accounts)!=1:
+                return Response({"detail":"A single matching primary Outlook mailbox is required."},status=409)
+            return create_native_folder(request.user,cfg,accounts[0]["account_id"],name.strip(),None)
         if command=="christy_archive_five":
             from .assist_followup_worker import christy_archive_five
             return Response(christy_archive_five(request.user))
