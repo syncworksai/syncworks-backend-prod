@@ -205,3 +205,18 @@ class HealthWorkoutPersistenceTests(TestCase):
         stored = CustomerHealthProfile.objects.get(user=self.user).history_json[0]
         self.assertNotIn("server_saved_at", stored)
         self.assertNotIn("server_saved_at", stored["session"])
+
+
+    def test_deleted_workout_cannot_be_resurrected_by_stale_writes(self):
+        history_url = "/api/v1/customer-health/workout-sessions/"
+        profile_url = "/api/v1/customer-health/me/"
+        active_url = history_url + "active/"
+        session = {"id": "remove-me", "status": "completed", "completed_sets": 3}
+        self.assertEqual(self.client.post(history_url, {"session": session}, format="json").status_code, 200)
+        self.assertEqual(self.client.delete(history_url + "?session_id=remove-me").data["deleted"], True)
+        self.assertEqual(self.client.patch(profile_url, {"history_json": [session], "snapshot_json": {}}, format="json").status_code, 200)
+        self.assertEqual(self.client.get(history_url).data["results"], [])
+        self.assertEqual(self.client.post(history_url, {"session": session}, format="json").status_code, 409)
+        self.assertEqual(self.client.put(active_url, {"session": session}, format="json").status_code, 409)
+        self.assertEqual(self.client.delete(history_url + "?session_id=remove-me").status_code, 200)
+        self.assertEqual(self.client.delete(history_url + "?session_id=unknown").status_code, 404)
