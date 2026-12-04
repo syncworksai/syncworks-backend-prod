@@ -40,3 +40,27 @@ def proposed_marketplace_quote(service_subtotal, platform_fee_bps=100):
         customer_total_before_tax=amount + fee,
         connected_business_gross=amount, platform_gross_fee=fee,
     )
+
+
+# Approved v2 policy preview. Keep the legacy proposal callable for historical
+# comparisons; do not route checkout or cash invoices to this until rollout.
+APPROVED_FEE_POLICY_VERSION = "2026-12-03-v2"
+
+
+def approved_platform_fee_cents(amount_cents, *, transaction_kind):
+    """Provider-independent preview for positive, eligible USD principal.
+
+    Eligibility, rent installment grouping, payer selection, tax, refunds and
+    processor settlement are separate concerns. Zero principal is not charged.
+    Unknown types and invalid currency representations fail closed.
+    """
+    if type(amount_cents) is not int or amount_cents < 0:
+        raise ValueError("Non-negative integer USD cents required.")
+    if transaction_kind not in ("rent", "standard", "social_group"):
+        raise ValueError("Unsupported transaction kind.")
+    if amount_cents == 0:
+        return 0
+    if transaction_kind == "rent":
+        return 100
+    # Integer half-up rounding of one percent, then per-transaction bounds.
+    return min(2000, max(50, (amount_cents + 50) // 100))
