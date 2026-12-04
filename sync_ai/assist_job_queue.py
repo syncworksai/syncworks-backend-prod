@@ -65,6 +65,10 @@ def enqueue_goal(owner, goal_id):
         if not created:
             if job.state == SyncAssistJob.State.RUNNING:
                 return job, "already_running"
+            # Repeated enrollment requests must not accelerate a scheduled retry
+            # or erase its diagnostic evidence. Only a waiting job is resumed.
+            if job.state in {SyncAssistJob.State.QUEUED, SyncAssistJob.State.RETRY}:
+                return job, "already_enrolled"
             if job.state in {SyncAssistJob.State.CANCELLED, SyncAssistJob.State.FAILED}:
                 return job, "explicit_restart_required"
             job.state = SyncAssistJob.State.QUEUED
