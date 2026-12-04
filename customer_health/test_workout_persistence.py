@@ -162,3 +162,22 @@ class HealthWorkoutPersistenceTests(TestCase):
         self.assertIsNone(client.get(active_url).data["active_workout"])
         self.assertEqual(client.put(active_url, {"session": session}, format="json").status_code, 200)
         self.assertIsNone(self.client.get(active_url).data["active_workout"])
+
+
+    def test_generic_snapshot_cannot_clear_or_resurrect_active_session(self):
+        active_url = "/api/v1/customer-health/workout-sessions/active/"
+        history_url = "/api/v1/customer-health/workout-sessions/"
+        profile_url = "/api/v1/customer-health/me/"
+        session = {"id": "protected-active", "status": "active"}
+        self.assertEqual(self.client.put(active_url, {"session": session}, format="json").status_code, 200)
+        stale = {"snapshot_json": {"readiness": "Ready"}}
+        self.assertEqual(self.client.patch(profile_url, stale, format="json").status_code, 200)
+        self.assertEqual(self.client.get(active_url).data["active_workout"]["session"]["id"], session["id"])
+        self.assertEqual(self.client.post(history_url, {"session": {**session, "status": "completed"}}, format="json").status_code, 200)
+        stale["snapshot_json"]["_active_workout"] = {"session": session}
+        self.assertEqual(self.client.patch(profile_url, stale, format="json").status_code, 200)
+        self.assertIsNone(self.client.get(active_url).data["active_workout"])
+
+    def test_generic_snapshot_rejects_non_object(self):
+        response = self.client.patch("/api/v1/customer-health/me/", {"snapshot_json": []}, format="json")
+        self.assertEqual(response.status_code, 400)
