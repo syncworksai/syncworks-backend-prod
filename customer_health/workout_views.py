@@ -13,6 +13,7 @@ from .models import CustomerHealthProfile
 
 ACTIVE_WORKOUT_KEY = "_active_workout"
 MAX_WORKOUT_HISTORY = 500
+DELETED_WORKOUT_KEY = "_deleted_workout_ids"
 
 
 def _profile_for_user(user, *, lock: bool = False) -> CustomerHealthProfile:
@@ -29,6 +30,8 @@ def _clean_session(value):
 
 
 def _session_identity(session: dict) -> str:
+    if isinstance(session.get("session"), dict):
+        session = session["session"]
     return str(
         session.get("id")
         or session.get("session_id")
@@ -75,6 +78,8 @@ class HealthWorkoutSessionsView(APIView):
 
         profile = _profile_for_user(request.user, lock=True)
         history = list(profile.history_json or [])
+        if session_id in (profile.snapshot_json or {}).get(DELETED_WORKOUT_KEY, []):
+            return Response({"detail": "This workout was deleted.", "code": "workout_deleted"}, status=status.HTTP_409_CONFLICT)
 
         next_history = [
             item
@@ -107,6 +112,27 @@ class HealthWorkoutSessionsView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+    @transaction.atomic
+    def delete(self, request):
+        session_id = str(request.query_params.get("session_id") or "").strip()
+        if not session_id:
+            return Response({"detail": "Workout session id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        profile = _profile_for_user(request.user, lock=True)
+        snapshot = dict(profile.snapshot_json or {})
+        deleted = list(snapshot.get(DELETED_WORKOUT_KEY) or [])
+        history = list(profile.history_json or [])
+        exists = any(isinstance(row, dict) and _session_identity(row) == session_id for row in history)
+        if not exists and session_id not in deleted:
+            return Response({"detail": "Workout record not found."}, status=status.HTTP_404_NOT_FOUND)
+        if session_id not in deleted:
+            deleted.append(session_id)
+        snapshot[DELETED_WORKOUT_KEY] = deleted
+        profile.history_json = [row for row in history if not (isinstance(row, dict) and _session_identity(row) == session_id)]
+        profile.snapshot_json = snapshot
+        profile.save(update_fields=["history_json", "snapshot_json", "updated_at"])
+        return Response({"deleted": True, "session_id": session_id}, status=status.HTTP_200_OK)
 
 
 class HealthActiveWorkoutView(APIView):
@@ -151,6 +177,8 @@ class HealthActiveWorkoutView(APIView):
 
         profile = _profile_for_user(request.user, lock=True)
         snapshot = dict(profile.snapshot_json or {})
+        if session_id in snapshot.get(DELETED_WORKOUT_KEY, []):
+            return Response({"detail": "This workout was deleted.", "code": "workout_deleted"}, status=status.HTTP_409_CONFLICT)
         if any(isinstance(item, dict) and _session_identity(item) == session_id
                for item in (profile.history_json or [])):
             return Response({"detail": "This workout is already recorded in history.",
