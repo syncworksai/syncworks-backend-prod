@@ -149,3 +149,17 @@ class FreelancePilotAPITests(TestCase):
                 response = self.client.get(ROOT + "historical-opportunities/")
                 self.assertEqual(response.status_code, 503)
                 self.assertNotIn("opportunities", response.data)
+
+
+    def test_inactive_founder_cannot_access_private_records_or_tools(self):
+        self.founder.is_active = False
+        self.founder.save(update_fields=["is_active"])
+        self.auth(self.founder)
+        for path in ("access/", "projects/", "historical-opportunities/"):
+            self.assertEqual(self.client.get(ROOT + path).status_code, 403)
+        with patch("sync_ai.freelance_pilot_views.create_sync_response") as provider:
+            result = self.client.post(ROOT + "jarvis-plan/", {
+                "task": "Synthetic test", "consent": True,
+            }, format="json")
+            self.assertEqual(result.status_code, 403)
+            provider.assert_not_called()
