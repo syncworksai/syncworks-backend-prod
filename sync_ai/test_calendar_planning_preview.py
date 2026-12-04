@@ -14,7 +14,8 @@ class CalendarPlanningPreviewTests(TestCase):
     def row(self, key, **kwargs):
         fields = dict(pk=key, title=str(key), metadata={}, recurrence_rule="",
                       start_at=self.now, end_at=self.now+timedelta(hours=1),
-                      arrival_buffer_minutes=0, all_day=False)
+                      arrival_buffer_minutes=0, all_day=False, source="MANUAL",
+                      created_by_sync=False, external_event_id="", external_calendar_id="")
         fields.update(kwargs)
         return SimpleNamespace(**fields)
 
@@ -28,7 +29,7 @@ class CalendarPlanningPreviewTests(TestCase):
         return self.row(key, metadata=meta)
 
     def test_respects_commitment_and_reports_legacy_tasks(self):
-        legacy = self.row(3, metadata={"entity_type":"TASK","task_status":"OPEN","task_unscheduled":True})
+        legacy = self.row(3, metadata={"entity_type":"TASK","task_status":"OPEN","task_unscheduled":True,"fixed":False})
         r = build_preview(self.p, [self.row(1), self.task(2), legacy], self.now)
         self.assertEqual(r["status"], "preview")
         self.assertEqual(r["proposed"][0]["start"], self.now+timedelta(hours=1))
@@ -43,3 +44,15 @@ class CalendarPlanningPreviewTests(TestCase):
     def test_nonweekly_not_claimed(self):
         self.p["horizon"] = "monthly"
         self.assertEqual(build_preview(self.p, [], self.now)["status"], "unsupported_horizon")
+
+    def test_imported_or_fixed_task_metadata_cannot_unblock_commitment(self):
+        for changes in ({"source":"OUTLOOK"}, {"created_by_sync":True},
+                        {"external_event_id":"external"}, {"external_calendar_id":"linked"},
+                        {"metadata":{"entity_type":"TASK","task_status":"DONE",
+                                     "task_unscheduled":True,"fixed":True}}):
+            with self.subTest(changes=changes):
+                commitment = self.task(1, task_status="DONE")
+                for key, value in changes.items():
+                    setattr(commitment, key, value)
+                r = build_preview(self.p, [commitment,self.task(2)], self.now)
+                self.assertEqual(r["proposed"][0]["start"],self.now+timedelta(hours=1))
