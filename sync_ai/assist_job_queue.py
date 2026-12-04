@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from django.contrib.auth import get_user_model
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from user_accounts.models import SyncAssistJob
@@ -103,7 +104,8 @@ def claim_one():
     now = timezone.now()
     with transaction.atomic():
         stale = _lock_candidates(SyncAssistJob.objects.filter(
-            state=SyncAssistJob.State.RUNNING, lease_expires_at__lte=now
+            Q(lease_expires_at__lte=now) | Q(lease_expires_at__isnull=True) | Q(lease_token__isnull=True),
+            state=SyncAssistJob.State.RUNNING,
         ).order_by("created_at")).first()
         if stale:
             stale.attempts += 1
