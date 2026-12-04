@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import timedelta
 from uuid import UUID, uuid4
 
+from django.contrib.auth import get_user_model
 from django.db import connection, transaction
 from django.utils import timezone
 
@@ -117,27 +118,38 @@ def claim_one():
 
 
 def run_claimed(job_id, token):
-    """Run one deterministic assignment, then reconcile only our own lease."""
-    job = SyncAssistJob.objects.select_related("owner").get(pk=job_id)
-    if (job.state != SyncAssistJob.State.RUNNING or job.lease_token != token
-            or job.lease_expires_at is None or job.lease_expires_at <= timezone.now()):
-        return "lost_lease"
-    # Refuse public network requests in the unattended worker, regardless of flags.
-    goal = next((g for g in _snapshot(job.owner)["goals"] if g["id"] == str(job.goal_id)), None)
-    if not job.owner.is_active or not _pilot(job.owner):
-        result = {"code": "invalid_scope", "detail": "Worker authorization is no longer valid."}
-    elif goal is None or goal.get("source_mode") != "INTERNAL_ONLY":
-        result = {"code": "invalid_scope", "detail": "Unattended execution only permits internal records."}
-    else:
-        try:
-            from .assist_workday_execution import execute_one
-            result = execute_one(job.owner, str(job.goal_id))
-        except Exception:
-            result = {"code": "error", "detail": "Worker failed. See private server logs."}
+    """Commit an internal receipt and its queue transition in one transaction.
+
+    Lock owner before job, matching the workday approval path. Cancellation
+    that wins the job lock prevents execution; cancellation after commit cannot
+    undo an already recorded receipt. Never use this transaction for network
+    side effects or paid tools.
+    """
     with transaction.atomic():
-        fresh = SyncAssistJob.objects.select_for_update().get(pk=job_id)
-        if fresh.state != SyncAssistJob.State.RUNNING or fresh.lease_token != token:
-            return "cancelled_or_lost_lease"
+        owner_id = SyncAssistJob.objects.filter(pk=job_id).values_list("owner_id", flat=True).first()
+        if owner_id is None:
+            return "lost_lease"
+        owner = get_user_model().objects.select_for_update().filter(pk=owner_id).first()
+        if owner is None:
+            return "lost_lease"
+        fresh = SyncAssistJob.objects.select_for_update().filter(pk=job_id, owner_id=owner_id).first()
+        if (fresh is None or fresh.state != SyncAssistJob.State.RUNNING
+                or fresh.lease_token != token or fresh.lease_expires_at is None
+                or fresh.lease_expires_at <= timezone.now()):
+            return "lost_lease"
+        if not owner.is_active or not _pilot(owner):
+            result = {"code": "invalid_scope", "detail": "Worker authorization is no longer valid."}
+        else:
+            goal = next((g for g in _snapshot(owner)["goals"] if g["id"] == str(fresh.goal_id)), None)
+            if goal is None or goal.get("source_mode") != "INTERNAL_ONLY":
+                result = {"code": "invalid_scope", "detail": "Unattended execution only permits internal records."}
+            else:
+                try:
+                    from .assist_workday_execution import execute_one
+                    with transaction.atomic():
+                        result = execute_one(owner, str(fresh.goal_id))
+                except Exception:
+                    result = {"code": "error", "detail": "Worker failed. See private server logs."}
         fresh.lease_expires_at = None
         fresh.lease_token = None
         code = result.get("code")
