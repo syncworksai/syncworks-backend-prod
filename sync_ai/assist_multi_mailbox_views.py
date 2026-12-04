@@ -348,3 +348,54 @@ class MultiMailboxInbox(APIView):
             for m in data.get("value",[])]
         return Response({"account_id":identifier,"messages":messages,
             "read_only":True,"automatic_scanning_enabled":False})
+
+
+class MultiMailboxFolders(APIView):
+    """Bounded read-only folder discovery, scoped to a connected owner mailbox."""
+    permission_classes=[IsAuthenticated]
+
+    def get(self, request, account_id):
+        from urllib.parse import quote, urlsplit
+        denied=owner_only(request)
+        if denied is not None:
+            return denied
+        identifier=normalize_id(account_id)
+        if not identifier or not account_event(request.user,identifier):
+            return Response({"detail":"Mailbox not found."},status=404)
+        cfg=settings()
+        if not cfg:
+            return Response({"detail":"Outlook authorization not configured."},status=503)
+        queue=[("/me/mailFolders",None)]
+        folders=[]
+        seen=set()
+        calls=0
+        try:
+            while queue and calls<8 and len(folders)<300:
+                route,parent=queue.pop(0)
+                data=graph(request.user,cfg,identifier,route,params=None if "?" in route else {
+                    "$top":50,"$select":"id,displayName,parentFolderId,childFolderCount,totalItemCount,unreadItemCount"})
+                calls+=1
+                for row in data.get("value",[]):
+                    fid=row.get("id")
+                    if not isinstance(fid,str) or not fid or fid in seen:
+                        continue
+                    seen.add(fid)
+                    folders.append({"id":fid,"name":row.get("displayName") or "(Unnamed)",
+                        "parent_id":parent,"child_count":row.get("childFolderCount",0),
+                        "total":row.get("totalItemCount"),"unread":row.get("unreadItemCount")})
+                    if row.get("childFolderCount",0)>0:
+                        queue.append(("/me/mailFolders/"+quote(fid,safe="")+"/childFolders",fid))
+                link=data.get("@odata.nextLink")
+                if link:
+                    parsed=urlsplit(link)
+                    expected=route.split("?",1)[0]
+                    if parsed.scheme!="https" or parsed.netloc!="graph.microsoft.com" or not parsed.query or parsed.fragment:
+                        raise ValueError("Invalid folder continuation.")
+                    # Keep the next request on the same fixed owner resource.
+                    queue.insert(0,(expected+"?"+parsed.query,parent))
+        except (ValueError,requests.RequestException):
+            return Response({"detail":"Folder discovery could not complete.","folders":folders,
+                "complete":False,"mailbox_changes":0},status=502)
+        return Response({"folders":folders,"complete":not queue,
+            "requests":calls,"mailbox_changes":0,"read_only":True,
+            "note":"Bounded inventory; incomplete results must not be used to infer missing folders."})
