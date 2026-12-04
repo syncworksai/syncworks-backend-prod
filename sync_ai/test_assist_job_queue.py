@@ -305,7 +305,8 @@ class DurableWorkdayTests(APITestCase):
         self.enroll(goal_id)
         claimed = claim_one()
         self.assertEqual(self.client.post(BASE+"pause/", {"paused": True}, format="json").status_code, 200)
-        self.assertEqual(run_claimed(*claimed), "WAITING")
+        self.assertEqual(run_claimed(*claimed), "lost_lease")
+        self.assertEqual(SyncAssistJob.objects.get(pk=claimed[0]).state, SyncAssistJob.State.WAITING)
         self.assertEqual(execute_one(self.owner, goal_id)["code"], "execution_paused")
         self.assertEqual(self.enroll(goal_id).status_code, 400)
         self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
@@ -388,3 +389,26 @@ class DurableWorkdayTests(APITestCase):
         self.assertEqual(job.state, SyncAssistJob.State.FAILED)
         self.assertEqual(job.attempts, job.max_attempts)
         self.assertIsNone(job.lease_expires_at)
+
+
+    def test_pause_suspends_unclaimed_jobs_until_explicit_enrollment(self):
+        from sync_ai.assist_job_queue import claim_one
+        from django.utils import timezone
+        from datetime import timedelta
+        queued_id = self.make_goal()
+        retry_id = self.make_goal()
+        self.assertEqual(self.enroll(queued_id).status_code, 201)
+        self.assertEqual(self.enroll(retry_id).status_code, 201)
+        SyncAssistJob.objects.filter(owner=self.owner, goal_id=retry_id).update(
+            state=SyncAssistJob.State.RETRY, attempts=1,
+            next_run_at=timezone.now()+timedelta(minutes=10))
+        self.assertEqual(self.client.post(BASE+"pause/", {"paused": True}, format="json").status_code, 200)
+        jobs = SyncAssistJob.objects.filter(owner=self.owner)
+        self.assertEqual(jobs.filter(state=SyncAssistJob.State.WAITING).count(), 2)
+        self.assertEqual(jobs.get(goal_id=retry_id).attempts, 1)
+        self.assertIsNone(claim_one())
+        self.assertEqual(self.client.post(BASE+"pause/", {"paused": False}, format="json").status_code, 200)
+        self.assertIsNone(claim_one())
+        self.assertEqual(self.enroll(queued_id).status_code, 200)
+        self.assertIsNotNone(claim_one())
+        self.assertEqual(jobs.get(goal_id=retry_id).state, SyncAssistJob.State.WAITING)
