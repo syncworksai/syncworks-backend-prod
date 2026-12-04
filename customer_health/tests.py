@@ -303,3 +303,20 @@ class HealthUsageBudgetTests(TestCase):
         with self.assertRaises(UsageDenied):
             self.reserve("ai", 1, period_start=self.period["period_start"]-timedelta(days=1),
                          period_end=self.period["period_end"])
+
+
+    def test_usage_status_unknown_and_thresholds(self):
+        from .usage_budget import usage_status
+        self.assertIsNone(usage_status(self.user)["remaining_micros"])
+        self.reserve("ai", 1_400_000)
+        self.reserve("speech", 200_000)
+        result = usage_status(self.user)
+        self.assertEqual(result["warning_threshold"], 80)
+        self.assertEqual(result["remaining_micros"], 400_000)
+        self.assertFalse(result["enforcement_active"])
+        self.reserve("speech", 200_000)
+        self.assertEqual(usage_status(self.user)["warning_threshold"], 90)
+        self.reserve("ai", 200_000)
+        self.assertEqual(usage_status(self.user)["warning_threshold"], 100)
+        other = get_user_model().objects.create_user(username="budget-other", email="budget-other@example.com")
+        self.assertIsNone(usage_status(other)["remaining_micros"])
