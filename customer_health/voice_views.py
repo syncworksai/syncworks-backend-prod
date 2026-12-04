@@ -16,6 +16,8 @@ from rest_framework.views import APIView
 
 from .models import CustomerHealthProfile
 from .views import _health_ai_access
+from .usage_budget import UsageDenied
+from .provider_budget import preflight
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +288,16 @@ class HealthVoiceSpeakView(APIView):
             "mp3_44100_128",
         )
         url = ELEVENLABS_TTS_URL.format(voice_id=voice["id"])
+
+        try:
+            preflight(request.user, "speech", model=_model_id(), text=text)
+        except UsageDenied as exc:
+            return Response({"detail": str(exc), "code": "health_usage_unavailable", "manual_logging_free": True},
+                            status=status.HTTP_403_FORBIDDEN)
+        except Exception:
+            logger.exception("Health provider budget preflight failed")
+            return Response({"detail": "Usage verification unavailable. Manual logging remains free.",
+                             "code": "health_usage_unavailable"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         try:
             upstream = requests.post(
