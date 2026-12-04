@@ -133,3 +133,32 @@ class HealthWorkoutPersistenceTests(TestCase):
             anon.get("/api/v1/customer-health/workout-sessions/active/").status_code,
             401,
         )
+
+
+    def test_two_sessions_same_day_preserved_and_completed_not_resumed(self):
+        active_url = "/api/v1/customer-health/workout-sessions/active/"
+        history_url = "/api/v1/customer-health/workout-sessions/"
+        morning = {"id": "morning", "status": "active", "ymd": "2026-12-07"}
+        evening = {"id": "evening", "status": "active", "ymd": "2026-12-07"}
+        self.assertEqual(self.client.put(active_url, {"session": morning}, format="json").status_code, 200)
+        self.assertEqual(self.client.put(active_url, {"session": evening}, format="json").status_code, 409)
+        self.assertEqual(self.client.post(history_url, {"session": {**morning, "status": "completed"}}, format="json").status_code, 200)
+        self.assertEqual(self.client.put(active_url, {"session": evening}, format="json").status_code, 200)
+        self.assertEqual(self.client.put(active_url, {"session": morning}, format="json").status_code, 409)
+        self.assertEqual(self.client.delete(active_url + "?session_id=morning").status_code, 409)
+        self.assertEqual(self.client.get(active_url).data["active_workout"]["session"]["id"], "evening")
+        self.assertEqual(self.client.post(history_url, {"session": {**evening, "status": "completed"}}, format="json").status_code, 200)
+        self.assertEqual({row["id"] for row in self.client.get(history_url).data["results"]}, {"morning", "evening"})
+
+    def test_active_and_completed_sessions_isolated_per_user(self):
+        active_url = "/api/v1/customer-health/workout-sessions/active/"
+        history_url = "/api/v1/customer-health/workout-sessions/"
+        session = {"id": "shared-client-id", "status": "active"}
+        self.client.post(history_url, {"session": {**session, "status": "completed"}}, format="json")
+        other = get_user_model().objects.create_user(username="other-workout-user", email="other-workout@example.com")
+        client = APIClient()
+        client.force_authenticate(user=other)
+        self.assertEqual(client.get(history_url).data["count"], 0)
+        self.assertIsNone(client.get(active_url).data["active_workout"])
+        self.assertEqual(client.put(active_url, {"session": session}, format="json").status_code, 200)
+        self.assertIsNone(self.client.get(active_url).data["active_workout"])
