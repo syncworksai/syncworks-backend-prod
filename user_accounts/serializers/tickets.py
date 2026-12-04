@@ -161,7 +161,15 @@ class ServiceRequestCreateSerializer(serializers.Serializer):
             try:
                 intake = json.loads(raw)
             except (ValueError, TypeError):
+                # Match create_request_and_ticket's legacy brace recovery so
+                # a recoverable structured block cannot bypass validation.
                 intake = None
+                first, last = raw.find("{"), raw.rfind("}")
+                if first >= 0 and last > first:
+                    try:
+                        intake = json.loads(raw[first:last + 1])
+                    except (ValueError, TypeError):
+                        pass
             if isinstance(intake, dict) and intake.get("schema") == "syncworks_universal_ticket_intake_v1":
                 preference = intake.get("contact_preference")
                 if preference not in ("call", "text", "either", "email"):
