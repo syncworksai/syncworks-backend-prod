@@ -1,6 +1,6 @@
 # SyncInbox module — pilot and public release checklist
 
-Product decision: SyncInbox is a purchasable module inside SyncWorks, not a separate application. Christy is its dedicated inbox specialist. Sydney coordinates with other authorized modules. Founder pilot remains free. Commercial customer mail must be isolated from founder mail.
+Product decision: SyncInbox is a purchasable module inside SyncWorks, not a separate application. Christy is its dedicated inbox specialist. Product delivery is autonomous software, not a staffed inbox service. Customer instructions establish standing authorization; no routine human operator review or per-message approvals. Sydney coordinates with other authorized modules. Founder pilot remains free. Commercial customer mail must be isolated from founder mail.
 
 ## Approved commercial policy
 | Tier | Monthly price | Included emails/month | AI cap | Maximum direct costs |
@@ -16,8 +16,9 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 - [x] Shared routing and mailbox-specific preview rules committed.
 - [x] Commercial cost-policy calculation committed.
 - [ ] Verify current production versions and regression-test batch routing, cursor handling and duplicate protection.
-- [ ] Verify Ohio OAuth initiation/callback, granted Mail.ReadWrite, refresh and existing mailbox identity; preserve original connection and audit history.
-- [ ] Verify five conservative promotional archives against Outlook before/after evidence; no permanent delete, sends or mark-read.
+- [x] Founder screenshot confirms successful Ohio OAuth callback and subsequent reported archive execution.
+- [ ] Regression-test token refresh, granted scopes, identity and preservation of mailbox labels.
+- [ ] Founder acceptance: Sydney reported 4 of 5 requested archives on Dec 4, 2026; independently reconcile Outlook Archive and determine why fifth was not confirmed.
 - [ ] Discover existing folders read-only, including nested folders and pagination; use provider folder IDs rather than ambiguous names.
 - [ ] Persist message-level proposed actions, source folder, destination, rule version and reason; separate classification from execution.
 - [ ] Protect attachments, legal/security/financial/action-required mail, unknown senders and uncertain/conflicting matches; no automatic attachment execution.
@@ -29,6 +30,8 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 - [ ] Create a separate client workspace/user with dedicated mailbox grants and a scoped operator role; no shared credentials or founder pilot bypass.
 - [ ] Enable module entitlement by workspace; pilot grant without automatic billing.
 - [ ] Verify tenant isolation for mailbox tokens, messages, rules, audit receipts, reports, queues and costs; negative cross-tenant tests required.
+- [ ] One-click Connect Microsoft Outlook using delegated OAuth sign-in; customer grants mailbox permissions without sharing passwords.
+- [ ] Natural-language onboarding: translate customer instructions into bounded standing rules, show scope and enable automation after customer authorization. Unsupported or ambiguous requests fail closed; no repeated approval for routine authorized moves.
 - [ ] Obtain client-approved scope, retention rules, folders, protected senders, archival policy and escalation contact; disclose automation and data processing.
 - [ ] Inventory existing folders and inbox volume, establish baseline and approve initial rule preview.
 - [ ] Support exact sender/subject filing rules, priority queue and correction workflow.
@@ -36,7 +39,7 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 - [ ] Enable background worker with explicit per-mailbox opt-in, stop switch, bounded retries and per-run limits.
 - [ ] Sustain 200 incoming emails/day (test 300/day headroom); verify no unprocessed backlog growth over representative test window.
 - [ ] Daily report: received, unique processed, filed, archived, held, failures, pending decisions and actual costs. Do not claim completion without receipts.
-- [ ] Human review for exceptions; measure review minutes, actual costs and contribution margin. Bill only actual billable work under hourly contract; agree fixed-price automation scope separately.
+- [ ] No routine human oversight. Hold uncertain or out-of-scope actions, notify customer only for material exceptions, and measure actual costs and contribution margin. Bill only actual billable work under hourly contract; agree fixed-price automation scope separately.
 - [ ] No automated sending, permanent deletion or unapproved external sharing.
 
 ## P2 — purchasable module inside SyncWorks
@@ -58,6 +61,6 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 - [ ] Expand volume tiers based on measured unit economics, not assumptions.
 
 ## Release gates
-Founder test: real five-message archive and verified receipt.
+Founder test: reconcile four reported archive receipts, verify fifth outcome, and prove repeatable execution.
 Client pilot: isolated authorized mailbox, approved rules, reliable daily processing and measured margin.
 Public release: entitlement, billing, security, isolation, monitoring and customer controls verified. No deadline or client acceptance assumed. Update checklist only with linked evidence.
