@@ -178,6 +178,43 @@ def route(message, preferences=None):
     }
 
 
+FILING_POLICY_ACTION = "sync_assist.christy.filing_policy.v1"
+
+def filing_policy(user, account_id):
+    event = AuditLog.objects.filter(actor=user, action=FILING_POLICY_ACTION,
+        metadata__account_id=str(account_id)).order_by("-id").first()
+    return (event.metadata or {}).get("rules", []) if event else []
+
+def validate_filing_rules(rules):
+    if not isinstance(rules, list) or len(rules)>50:
+        raise ValueError("Provide up to 50 rules.")
+    result=[]
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("Invalid rule.")
+        sender=str(rule.get("sender") or "").strip().lower()
+        subject=str(rule.get("subject_contains") or "").strip().lower()
+        folder=str(rule.get("folder") or "").strip()
+        if not sender or "@" not in sender or len(sender)>254 or not subject or len(subject)>120 or not folder or len(folder)>150:
+            raise ValueError("Each rule needs an exact sender address, subject phrase and destination folder.")
+        result.append({"sender":sender,"subject_contains":subject,"folder":folder})
+    return result
+
+def apply_filing_policy(message, row, rules):
+    # Rules remain advisory. High-priority and ambiguous messages stay visible.
+    if row["filing_action"]!="SUGGEST_FOLDER" or message.get("hasAttachments") is not False or message.get("importance")!="normal":
+        return row
+    sender=row["from"].lower()
+    subject=row["subject"].lower()
+    matches=[rule for rule in rules if sender==rule["sender"] and rule["subject_contains"] in subject]
+    folders={rule["folder"] for rule in matches}
+    if len(folders)==1:
+        return {**row,"proposed_folder":next(iter(folders)),"reason":"Matched owner-configured filing rule (preview only)"}
+    if len(folders)>1:
+        return {**row,"filing_action":"KEEP_IN_INBOX","reason":"Conflicting owner filing rules"}
+    return row
+
+
 class AssistMailRoutingView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -195,19 +232,20 @@ class AssistMailRoutingView(APIView):
             result = graph(request.user, cfg, str(account_id),
                            "/me/mailFolders/inbox/messages", params={
                                "$top": 75, "$orderby": "receivedDateTime desc",
-                               "$select": "id,subject,from,receivedDateTime,bodyPreview",
+                               "$select": "id,subject,from,receivedDateTime,bodyPreview,hasAttachments,importance",
                            })
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=502)
         except Exception:
             return Response({"detail": "Could not read the inbox for routing."}, status=502)
         preferences = job_prefs(request.user)
-        rows = [route(msg, preferences) for msg in (result.get("value") or [])[:75]]
+        rules = filing_policy(request.user, account_id)
+        rows = [apply_filing_policy(msg, route(msg, preferences), rules) for msg in (result.get("value") or [])[:75]]
         counts = dict(Counter(x["category"] for x in rows))
         important = [x for x in rows if x["priority"] == "HIGH" or x["category"] == "REVIEW"]
         return Response({
             "mailbox": {"label": account["label"], "email": account["email"]},
-            "total": len(rows), "counts": counts, "job_preferences": preferences,
+            "total": len(rows), "counts": counts, "job_preferences": preferences, "filing_rules": rules,
             "needs_attention": len(important),
             "messages": rows,
             "brief": {
@@ -228,6 +266,15 @@ class AssistMailRoutingView(APIView):
         if not any(a["account_id"] == str(account_id) for a in snapshot(request.user)):
             return Response({"detail": "Mailbox not connected."}, status=404)
         data = request.data if isinstance(request.data, dict) else {}
+        if "filing_rules" in data:
+            try:
+                rules=validate_filing_rules(data["filing_rules"])
+            except ValueError as exc:
+                return Response({"detail":str(exc)},status=400)
+            AuditLog.objects.create(actor=request.user,action=FILING_POLICY_ACTION,
+                metadata={"account_id":str(account_id),"rules":rules})
+            return Response({"filing_rules":rules,"filing_enabled":False,
+                "notice":"Mailbox-specific rules saved for preview only."})
         values = job_prefs(request.user)
         for key in ("job_search_active", "remote_only", "part_time_only"):
             if key in data:
