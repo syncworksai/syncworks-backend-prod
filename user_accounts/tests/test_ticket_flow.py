@@ -100,3 +100,49 @@ class TestTicketFlow(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(ServiceRequest.objects.filter(customer=self.customer).exists())
         self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
+
+
+    def _routing_business(self):
+        from user_accounts.models import Business
+        owner = User.objects.create_user(
+            username="routing-owner@example.com",
+            email="routing-owner@example.com",
+            password="SyntheticPassword123!",
+        )
+        return Business.objects.create(name="Synthetic routing provider", owner=owner)
+
+    def test_direct_routing_receipt_matches_persisted_assignment(self):
+        from user_accounts.models import ServiceRequest, Ticket
+        business = self._routing_business()
+        response = self.client.post("/api/v1/service-requests/", {
+            "category": self.cat.id, "title": "Synthetic direct request",
+            "target_business": business.id,
+        }, format="json")
+        self.assertEqual(response.status_code, 201)
+        row = ServiceRequest.objects.get(customer=self.customer)
+        ticket = Ticket.objects.get(customer=self.customer)
+        self.assertEqual(row.target_business_id, business.id)
+        self.assertEqual(ticket.assigned_business_id, business.id)
+        self.assertFalse(ticket.is_marketplace)
+        self.assertEqual(response.data["ticket_id"], ticket.id)
+
+    def test_assignment_failure_rolls_back_request_and_ticket(self):
+        from unittest.mock import patch
+        from user_accounts.models import ServiceRequest, Ticket, TicketMessage
+        business = self._routing_business()
+        original_save = Ticket.save
+
+        def fail_assignment(instance, *args, **kwargs):
+            if instance.pk and instance.assigned_business_id:
+                raise RuntimeError("Synthetic assignment failure")
+            return original_save(instance, *args, **kwargs)
+
+        with patch.object(Ticket, "save", fail_assignment):
+            with self.assertRaisesMessage(RuntimeError, "Synthetic assignment failure"):
+                self.client.post("/api/v1/service-requests/", {
+                    "category": self.cat.id, "title": "Synthetic rollback request",
+                    "target_business": business.id,
+                }, format="json")
+        self.assertFalse(ServiceRequest.objects.filter(customer=self.customer).exists())
+        self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
+        self.assertFalse(TicketMessage.objects.filter(sender=self.customer).exists())
