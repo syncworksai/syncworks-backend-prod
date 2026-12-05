@@ -1,3 +1,4 @@
+from django.test import TransactionTestCase
 from rest_framework.test import APITestCase
 from rest_framework.authtoken.models import Token
 from user_accounts.models import User, ServiceCategory
@@ -194,3 +195,56 @@ class TestTicketFlow(APITestCase):
         ServiceRequest.objects.filter(customer=self.customer).delete()
         self.assertEqual(submit().status_code, 409)
         self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
+
+
+class TestConcurrentServiceRequestSubmission(TransactionTestCase):
+    """Exercise real independent PostgreSQL transactions rather than SQLite locks."""
+
+    def test_two_simultaneous_requests_share_one_ticket(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from uuid import uuid4
+        from django.db import connection, connections
+        from rest_framework.test import APIClient
+        from user_accounts.models import ServiceRequest, Ticket
+        from user_accounts.models.service_requests import ServiceRequestSubmission
+
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row locking is required")
+
+        customer = User.objects.create_user(
+            username="parallel-customer@example.com",
+            email="parallel-customer@example.com",
+            password="SyntheticPassword123!",
+            role=Roles.CUSTOMER,
+        )
+        token = Token.objects.create(user=customer)
+        category = ServiceCategory.objects.create(key="parallel-plumbing", name="Parallel plumbing")
+        key = str(uuid4())
+        barrier = Barrier(2)
+
+        def submit():
+            try:
+                client = APIClient()
+                client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+                barrier.wait(timeout=10)
+                response = client.post(
+                    "/api/v1/service-requests/",
+                    {"category": category.id, "title": "Synthetic parallel submission"},
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY=key,
+                )
+                return response.status_code, response.data.get("ticket_id")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit) for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+
+        self.assertEqual(sorted(status for status, _ in results), [200, 201])
+        self.assertIsNotNone(results[0][1])
+        self.assertEqual(results[0][1], results[1][1])
+        self.assertEqual(ServiceRequest.objects.filter(customer=customer).count(), 1)
+        self.assertEqual(Ticket.objects.filter(customer=customer).count(), 1)
+        self.assertEqual(ServiceRequestSubmission.objects.filter(customer=customer).count(), 1)
