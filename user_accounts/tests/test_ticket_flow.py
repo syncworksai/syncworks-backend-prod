@@ -76,3 +76,27 @@ class TestTicketFlow(APITestCase):
             }) + " legacy suffix",
         }, format="json")
         self.assertEqual(response.status_code, 400)
+
+
+    def test_missing_direct_provider_does_not_create_ticket(self):
+        from user_accounts.models import Business, ServiceRequest, Ticket
+        missing_id = (Business.objects.order_by("-id").values_list("id", flat=True).first() or 0) + 1
+        for field in ("target_business", "business_id"):
+            response = self.client.post("/api/v1/service-requests/", {
+                "category": self.cat.id, "title": "Synthetic direct routing",
+                field: missing_id,
+            }, format="json")
+            self.assertEqual(response.status_code, 400)
+        self.assertFalse(ServiceRequest.objects.filter(customer=self.customer).exists())
+        self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
+
+    def test_unavailable_category_does_not_create_ticket(self):
+        from user_accounts.models import ServiceRequest, Ticket
+        self.cat.is_active = False
+        self.cat.save(update_fields=["is_active"])
+        response = self.client.post("/api/v1/service-requests/", {
+            "category": self.cat.id, "title": "Synthetic inactive service",
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(ServiceRequest.objects.filter(customer=self.customer).exists())
+        self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
