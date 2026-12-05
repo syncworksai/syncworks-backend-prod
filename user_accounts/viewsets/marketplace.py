@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from rest_framework import viewsets
+from django.db import transaction
+from rest_framework import serializers, viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -55,12 +56,15 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return self.request.user.service_requests.all().order_by("-created_at")
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         ser = ServiceRequestCreateSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
 
         category_id = ser.validated_data["category"]
-        category = ServiceCategory.objects.get(id=category_id)
+        category = ServiceCategory.objects.filter(id=category_id, is_active=True).first()
+        if category is None:
+            raise serializers.ValidationError({"category": "Selected service is unavailable."})
 
         # Normalize location fields: accept either service_* or address/zip_code
         raw_zip = (
@@ -102,7 +106,9 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
 
         target_business = None
         if target_business_id:
-            target_business = Business.objects.filter(id=target_business_id, is_active=True).first()
+            target_business = Business.objects.select_for_update().filter(id=target_business_id, is_active=True).first()
+            if target_business is None:
+                raise serializers.ValidationError({"target_business": "Selected business is unavailable."})
 
         # Create base SR + Ticket
         sr = create_request_and_ticket(
@@ -122,18 +128,15 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
             sr.target_business = target_business
             sr.save(update_fields=["target_business"])
 
-            try:
-                t = sr.ticket
-                t.assigned_business = target_business
-                t.is_marketplace = False
+            t = sr.ticket
+            t.assigned_business = target_business
+            t.is_marketplace = False
 
-                if hasattr(t, "assigned_at") and getattr(t, "assigned_at", None) is None:
-                    from django.utils import timezone
+            if hasattr(t, "assigned_at") and getattr(t, "assigned_at", None) is None:
+                from django.utils import timezone
 
-                    t.assigned_at = timezone.now()
+                t.assigned_at = timezone.now()
 
-                t.save()
-            except Exception:
-                pass
+            t.save()
 
         return Response(ServiceRequestSerializer(sr).data, status=201)
