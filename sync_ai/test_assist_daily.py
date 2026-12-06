@@ -25,3 +25,62 @@ class DailyAssistantTests(TestCase):
         self.assertEqual(done.data["summary"]["done"], 1)
         missing = self.client.post(URL+"item/", {"id": "manual:missing", "status": "DONE"}, format="json")
         self.assertEqual(missing.status_code, 404)
+
+
+class RecurringWorkoutTaskTests(TestCase):
+    def test_daily_identity_duplicate_archive_and_owner_scope(self):
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from personal_calendar.models import PersonalCalendarEvent, PersonalCalendarEventAudit
+        from sync_ai.assist_chief_views import reconcile_sydney_daily_tasks
+        U = get_user_model()
+        user = U.objects.create_user(username="recurring-owner", email="recurring-owner@example.com")
+        other = U.objects.create_user(username="recurring-other", email="recurring-other@example.com")
+        today = datetime(2026, 12, 6, 15, tzinfo=timezone.utc)
+        def generated(owner, day, status="OPEN"):
+            return PersonalCalendarEvent.objects.create(
+                owner=owner, title="Set today's workout plan", start_at=today,
+                source="SYNC", created_by_sync=True, metadata={
+                    "entity_type":"TASK", "task_status":status, "origin":"SYDNEY",
+                    "sydney_action_key":"health:plan:"+day, "action_url":"/customer/health",
+                    "due_date":day, "task_unscheduled":True,
+                })
+        stale = generated(user, "2026-12-04")
+        current = generated(user, "2026-12-06")
+        history = generated(user, "2026-12-03", "DONE")
+        foreign = generated(other, "2026-12-05")
+        manual = PersonalCalendarEvent.objects.create(owner=user, title=current.title, start_at=today,
+            metadata={"entity_type":"TASK","task_status":"OPEN"})
+        with patch("sync_ai.assistant_daily_state._finance_state", return_value={}), \
+             patch("sync_ai.assistant_daily_state._health_state", return_value={}), \
+             patch("sync_ai.assist_chief_views.timezone.now", return_value=today):
+            first = reconcile_sydney_daily_tasks(user)
+            second = reconcile_sydney_daily_tasks(user)
+            self.assertEqual(first["created"], 0)
+            self.assertEqual(second["created"], 0)
+            current.refresh_from_db()
+            stale.refresh_from_db()
+            history.refresh_from_db()
+            foreign.refresh_from_db()
+            manual.refresh_from_db()
+            self.assertEqual(current.metadata["sydney_action_key"], "health:plan:recurring")
+            self.assertEqual(stale.metadata["task_status"], "ARCHIVED")
+            self.assertEqual(stale.metadata["superseded_by_task_id"], current.pk)
+            self.assertEqual(history.metadata["task_status"], "DONE")
+            self.assertEqual(foreign.metadata["task_status"], "OPEN")
+            self.assertEqual(manual.metadata["task_status"], "OPEN")
+            self.assertTrue(PersonalCalendarEventAudit.objects.filter(event=stale).exists())
+            reconcile_sydney_daily_tasks(user, [current.pk])
+            reconcile_sydney_daily_tasks(user)
+            current.refresh_from_db()
+            self.assertEqual(current.metadata["task_status"], "DONE")
+        tomorrow = datetime(2026, 12, 7, 15, tzinfo=timezone.utc)
+        with patch("sync_ai.assistant_daily_state._finance_state", return_value={}), \
+             patch("sync_ai.assistant_daily_state._health_state", return_value={}), \
+             patch("sync_ai.assist_chief_views.timezone.now", return_value=tomorrow):
+            self.assertEqual(reconcile_sydney_daily_tasks(user)["created"], 0)
+            current.refresh_from_db()
+            self.assertEqual(current.metadata["task_status"], "OPEN")
+            self.assertEqual(current.metadata["due_date"], "2026-12-07")
+            self.assertTrue(PersonalCalendarEventAudit.objects.filter(event=current, changes__previous_status="DONE").exists())
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=user).count(), 4)
