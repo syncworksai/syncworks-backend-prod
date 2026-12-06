@@ -154,3 +154,23 @@ class PersonalCalendarApiTests(APITestCase):
         )
         self.assertEqual(duplicate.status_code, 400)
         self.assertEqual(TicketMessage.objects.filter(ticket=ticket).count(), 1)
+
+    def test_calendar_page_size_is_bounded_and_owner_scoped(self):
+        user, token = self.make_user("calendar-page@example.com")
+        other, _ = self.make_user("calendar-other@example.com")
+        now = timezone.now()
+        PersonalCalendarEvent.objects.bulk_create([
+            PersonalCalendarEvent(owner=user, title=f"Event {i}", start_at=now + timedelta(minutes=i))
+            for i in range(205)
+        ])
+        PersonalCalendarEvent.objects.create(owner=other, title="Private other", start_at=now)
+        self.authenticate(token)
+        url = "/api/v1/personal-calendar/events/"
+        response = self.client.get(url, {"page_size": 1000, "status": "ACTIVE"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 205)
+        self.assertEqual(len(response.data["results"]), 200)
+        self.assertNotIn("Private other", [r["title"] for r in response.data["results"]])
+        second = self.client.get(url, {"page_size": 1000, "status": "ACTIVE", "page": 2})
+        self.assertEqual(len(second.data["results"]), 5)
+        self.assertIsNone(second.data["next"])

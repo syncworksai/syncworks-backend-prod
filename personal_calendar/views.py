@@ -4,6 +4,8 @@ from django.utils.dateparse import parse_datetime
 from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.settings import api_settings
 from rest_framework.response import Response
 
 from user_accounts.models.tickets import Ticket, TicketMessage
@@ -14,7 +16,15 @@ from .travel_assist import TravelAssistError, build_travel_plan
 from .travel_monitor import disable_trip_monitoring, enable_trip_monitoring, refresh_monitored_trip
 
 
+class CalendarEventPagination(PageNumberPagination):
+    # Preserve the existing default; allow bounded larger pages for the shared feed.
+    page_size = api_settings.PAGE_SIZE or 20
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+
 class PersonalCalendarEventViewSet(viewsets.ModelViewSet):
+    pagination_class = CalendarEventPagination
     serializer_class = PersonalCalendarEventSerializer
     permission_classes = [IsAuthenticated]
 
