@@ -314,6 +314,18 @@ class JarvisChiefBriefingView(APIView):
             schedule.append({"id":event.pk,"title":event.title,"start_at":start.isoformat(),"end_at":end.isoformat() if end else None,
                              "status":status,"minutes_until":int((start-local).total_seconds()/60)})
         return Response({
+            # This endpoint already enforces the authenticated founder pilot.
+            # Do not represent a static plan as live GitHub progress.
+            "founder_development": {
+                "title": "SyncWorks build review",
+                "objective": "100% implemented and ready for integrated testing",
+                "target_date": "2026-12-13",
+                "progress_status": "NOT_CONNECTED",
+                "checklist_url": "https://github.com/syncworksai/syncworks-frontend-prod/blob/main/UI_CHECKLIST.md",
+                "morning": ["Review build priorities", "Resolve owner decisions and access blockers", "Identify newly deployed features ready for testing"],
+                "evening": ["Review test evidence and exact failures", "Recount accepted checkpoints", "Review tomorrow's priorities"],
+                "notice": "Daily review plan only. Live engineering progress has not been connected to Sydney.",
+            },
             "workforce_execution": workforce,
             "project_progress": projects,
             "schedule_outlook": schedule,
