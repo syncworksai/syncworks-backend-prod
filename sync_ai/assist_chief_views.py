@@ -375,7 +375,7 @@ def reconcile_sydney_daily_tasks(user, confirmed=None):
             return (row.source == "SYNC" and row.created_by_sync and
                     meta.get("origin") == "SYDNEY" and
                     meta.get("action_url") == "/customer/health" and
-                    re.fullmatch(r"health:plan:(?:recurring|\\d{4}-\\d{2}-\\d{2})", str(meta.get("sydney_action_key", ""))) is not None)
+                    re.fullmatch(r"health:plan:(?:recurring|\d{4}-\d{2}-\d{2})", str(meta.get("sydney_action_key", ""))) is not None)
         recurring = [t for t in tasks if is_workout_obligation(t)]
         active_recurring = [t for t in recurring if (t.metadata or {}).get("task_status", "OPEN") != "ARCHIVED"]
         # Prefer an existing stable row, then today's row, then an open row.
