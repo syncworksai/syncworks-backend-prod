@@ -360,7 +360,7 @@ def reconcile_sydney_daily_tasks(user, confirmed=None):
         title = "Review " + str(bill["name"]) + (" payment of $" + format(amount, ",.2f") if amount is not None else " payment") + " due " + bill["due_date"]
         proposals.append(("bill:"+bill["type"]+":"+str(bill["id"])+":"+bill["due_date"], title, "/customer/finance", bill["due_date"]))
     if not (health.get("today") or {}).get("planned_workout"):
-        proposals.append(("health:plan:"+today.isoformat(), "Set today's workout plan", "/customer/health", today.isoformat()))
+        proposals.append(("health:plan:recurring", "Set today's workout plan", "/customer/health", today.isoformat()))
     if not isinstance(confirmed, list) or len(confirmed)>100 or any(not isinstance(i,int) or isinstance(i,bool) for i in confirmed):
         raise ValueError("Invalid task IDs.")
     with transaction.atomic():
@@ -368,11 +368,32 @@ def reconcile_sydney_daily_tasks(user, confirmed=None):
         qs = PersonalCalendarEvent.objects.filter(owner=user,status="ACTIVE",metadata__entity_type="TASK")
         tasks = list(qs.select_for_update())
         keys = {str((t.metadata or {}).get("sydney_action_key")) for t in tasks}
+        # Reuse only Sydney-generated workout obligations; never merge manual tasks by title.
+        recurring = [t for t in tasks if t.source == "SYNC" and t.created_by_sync and
+                     (t.metadata or {}).get("origin") == "SYDNEY" and
+                     str((t.metadata or {}).get("sydney_action_key", "")).startswith("health:plan:")]
+        active_recurring = [t for t in recurring if (t.metadata or {}).get("task_status", "OPEN") != "ARCHIVED"]
+        canonical = next((t for t in active_recurring if (t.metadata or {}).get("sydney_action_key") == "health:plan:recurring"), None)
+        if canonical is None and active_recurring:
+            canonical = min(active_recurring, key=lambda t: t.pk)
+        if canonical is not None:
+            meta = canonical.metadata or {}
+            old_due = meta.get("due_date")
+            # A completed occurrence remains done until the next local day.
+            next_meta = {**meta, "sydney_action_key": "health:plan:recurring", "recurrence": "DAILY"}
+            if old_due != today.isoformat() and not (health.get("today") or {}).get("planned_workout"):
+                next_meta.update({"due_date": today.isoformat(), "task_status": "OPEN",
+                                  "completed_at": None, "completion_source": None})
+            if next_meta != meta:
+                canonical.metadata = next_meta
+                canonical.save(update_fields=["metadata", "updated_at"])
+                PersonalCalendarEventAudit.objects.create(event=canonical, actor=user, action="UPDATED", changes={"origin":"SYDNEY_RECURRING_WORKOUT"})
+            keys.add("health:plan:recurring")
         created = 0
         for key,title,url,due in proposals:
             if key in keys:
                 continue
-            row = PersonalCalendarEvent.objects.create(owner=user,title=title[:180],start_at=now,end_at=now+timedelta(minutes=30),source="SYNC",created_by_sync=True,metadata={"entity_type":"TASK","task_status":"OPEN","task_unscheduled":True,"origin":"SYDNEY","sydney_action_key":key,"action_url":url,"due_date":due})
+            row = PersonalCalendarEvent.objects.create(owner=user,title=title[:180],start_at=now,end_at=now+timedelta(minutes=30),source="SYNC",created_by_sync=True,metadata={"entity_type":"TASK","task_status":"OPEN","task_unscheduled":True,"origin":"SYDNEY","sydney_action_key":key,"action_url":url,"due_date":due,**({"recurrence":"DAILY"} if key=="health:plan:recurring" else {})})
             PersonalCalendarEventAudit.objects.create(event=row,actor=user,action="CREATED",changes={"origin":"SYDNEY_DAILY_REVIEW"})
             tasks.append(row)
             keys.add(key)
@@ -383,7 +404,7 @@ def reconcile_sydney_daily_tasks(user, confirmed=None):
                 continue
             key = str(meta.get("sydney_action_key",""))
             owner_confirmed = row.pk in confirmed
-            workout_planned = key=="health:plan:"+today.isoformat() and bool((health.get("today") or {}).get("planned_workout"))
+            workout_planned = (key=="health:plan:"+today.isoformat() or key=="health:plan:recurring") and bool((health.get("today") or {}).get("planned_workout"))
             if not (owner_confirmed or workout_planned):
                 continue
             evidence = "owner_confirmation" if owner_confirmed else "recorded_workout_plan"
