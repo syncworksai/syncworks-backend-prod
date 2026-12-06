@@ -9,6 +9,9 @@ on:
       - 'pm_payments/migrations/**'
       - 'pm_workspace/**'
       - 'user_accounts/migrations/**'
+      - 'user_accounts/tests/test_ticket_flow.py'
+      - 'user_accounts/viewsets/marketplace.py'
+      - 'user_accounts/models/service_requests.py'
   workflow_dispatch:
 jobs:
   migration-drift:
@@ -71,4 +74,4 @@ jobs:
       - name: Check model consistency against migration history
         run: python manage.py makemigrations --check --dry-run
       - name: Validate PM application endpoints against PostgreSQL
-        run: python manage.py test pm_workspace.tests.test_pm_application_pilot --noinput -v 2
+        run: python manage.py test pm_workspace.tests.test_pm_application_pilot user_accounts.tests.test_ticket_flow.TestConcurrentServiceRequestSubmission --noinput -v 2

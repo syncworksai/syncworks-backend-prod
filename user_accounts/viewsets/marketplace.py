@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import json
+from uuid import UUID
+
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from rest_framework import serializers, viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from user_accounts.models import Business, ServiceCategory
+from user_accounts.models.service_requests import ServiceRequestSubmission
 from user_accounts.serializers import (
     ServiceCategorySerializer,
     ServiceRequestCreateSerializer,
@@ -58,6 +64,37 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
+        receipt = None
+        raw_key = request.headers.get("Idempotency-Key")
+        if raw_key is not None:
+            try:
+                key = UUID(raw_key)
+                if key.version != 4:
+                    raise ValueError("Expected UUIDv4")
+            except (ValueError, AttributeError, TypeError):
+                raise serializers.ValidationError({"idempotency_key": "Use a UUIDv4 submission key."})
+            if request.content_type.split(";")[0].strip().lower() != "application/json" or not isinstance(request.data, dict):
+                raise serializers.ValidationError({"idempotency_key": "Keyed submissions require a JSON object."})
+            try:
+                canonical = json.dumps(request.data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError):
+                raise serializers.ValidationError({"idempotency_key": "Invalid JSON submission."})
+            fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            # Serialize keyed submissions for this account; the database
+            # uniqueness constraint is an additional invariant.
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            receipt = ServiceRequestSubmission.objects.filter(customer=request.user, key=key).first()
+            if receipt is not None:
+                if receipt.fingerprint != fingerprint:
+                    return Response({"detail": "Submission key already used for different content."}, status=409)
+                sr = receipt.request
+                if sr is None or sr.customer_id != request.user.pk or not hasattr(sr, "ticket"):
+                    return Response({"detail": "Original submission is no longer available. Review your requests before submitting again."}, status=409)
+                return Response(ServiceRequestSerializer(sr).data, status=200)
+            receipt = ServiceRequestSubmission.objects.create(
+                customer=request.user, key=key, fingerprint=fingerprint,
+            )
+
         ser = ServiceRequestCreateSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
 
@@ -138,5 +175,9 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
                 t.assigned_at = timezone.now()
 
             t.save()
+
+        if receipt is not None:
+            receipt.request = sr
+            receipt.save(update_fields=["request"])
 
         return Response(ServiceRequestSerializer(sr).data, status=201)

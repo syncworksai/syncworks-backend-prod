@@ -89,3 +89,17 @@ class ServiceRequestPhoto(models.Model):
 
     def __str__(self) -> str:
         return f"ServiceRequestPhoto #{self.id} (request={self.request_id})"
+
+class ServiceRequestSubmission(models.Model):
+    """Durable, customer-scoped receipt for an explicitly keyed submission."""
+
+    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    key = models.UUIDField()
+    fingerprint = models.CharField(max_length=64)
+    request = models.ForeignKey(ServiceRequest, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["customer", "key"], name="ua_sr_submission_customer_key"),
+        ]

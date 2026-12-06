@@ -1,3 +1,4 @@
+from django.test import TransactionTestCase
 from rest_framework.test import APITestCase
 from rest_framework.authtoken.models import Token
 from user_accounts.models import User, ServiceCategory
@@ -146,3 +147,104 @@ class TestTicketFlow(APITestCase):
         self.assertFalse(ServiceRequest.objects.filter(customer=self.customer).exists())
         self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
         self.assertFalse(TicketMessage.objects.filter(sender=self.customer).exists())
+
+
+    def test_keyed_request_replays_original_ticket_and_rejects_changed_content(self):
+        from uuid import uuid4
+        from user_accounts.models import ServiceRequest, Ticket
+        key = str(uuid4())
+        payload = {"category": self.cat.id, "title": "Synthetic retry"}
+        def submit(data, token=key):
+            return self.client.post("/api/v1/service-requests/", data, format="json", HTTP_IDEMPOTENCY_KEY=token)
+        first = submit(payload)
+        self.assertEqual(first.status_code, 201)
+        replay = submit(payload)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.data["ticket_id"], first.data["ticket_id"])
+        self.assertEqual(submit({**payload, "title": "Changed"}).status_code, 409)
+        self.assertEqual(ServiceRequest.objects.filter(customer=self.customer).count(), 1)
+        self.assertEqual(Ticket.objects.filter(customer=self.customer).count(), 1)
+        self.assertEqual(submit(payload, str(uuid4())).status_code, 201)
+
+    def test_keyed_request_is_customer_scoped_and_invalid_key_rejected(self):
+        from uuid import uuid4
+        from user_accounts.models import Ticket
+        key = str(uuid4())
+        payload = {"category": self.cat.id, "title": "Synthetic scoped retry"}
+        def submit(token):
+            return self.client.post("/api/v1/service-requests/", payload, format="json", HTTP_IDEMPOTENCY_KEY=token)
+        self.assertEqual(submit("bad-key").status_code, 400)
+        first = submit(key)
+        self.assertEqual(first.status_code, 201)
+        second_user = User.objects.create_user(username="retry-other@example.com", email="retry-other@example.com", password="SyntheticPassword123!", role=Roles.CUSTOMER)
+        token = Token.objects.create(user=second_user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        second = submit(key)
+        self.assertEqual(second.status_code, 201)
+        self.assertNotEqual(first.data["ticket_id"], second.data["ticket_id"])
+        self.assertEqual(Ticket.objects.filter(customer=second_user).count(), 1)
+
+    def test_deleted_request_does_not_recreate_on_keyed_retry(self):
+        from uuid import uuid4
+        from user_accounts.models import ServiceRequest, Ticket
+        key = str(uuid4())
+        payload = {"category": self.cat.id, "title": "Synthetic deleted request"}
+        def submit():
+            return self.client.post("/api/v1/service-requests/", payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(submit().status_code, 201)
+        ServiceRequest.objects.filter(customer=self.customer).delete()
+        self.assertEqual(submit().status_code, 409)
+        self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
+
+
+class TestConcurrentServiceRequestSubmission(TransactionTestCase):
+    """Exercise real independent PostgreSQL transactions rather than SQLite locks."""
+
+    def test_two_simultaneous_requests_share_one_ticket(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from uuid import uuid4
+        from django.db import connection, connections
+        from rest_framework.test import APIClient
+        from user_accounts.models import ServiceRequest, Ticket
+        from user_accounts.models.service_requests import ServiceRequestSubmission
+
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row locking is required")
+
+        customer = User.objects.create_user(
+            username="parallel-customer@example.com",
+            email="parallel-customer@example.com",
+            password="SyntheticPassword123!",
+            role=Roles.CUSTOMER,
+        )
+        token = Token.objects.create(user=customer)
+        category = ServiceCategory.objects.create(key="parallel-plumbing", name="Parallel plumbing")
+        key = str(uuid4())
+        barrier = Barrier(2)
+
+        def submit():
+            try:
+                client = APIClient()
+                client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+                barrier.wait(timeout=10)
+                response = client.post(
+                    "/api/v1/service-requests/",
+                    {"category": category.id, "title": "Synthetic parallel submission"},
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY=key,
+                )
+                return response.status_code, response.data.get("ticket_id")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit) for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+
+        self.assertEqual(sorted(status for status, _ in results), [200, 201])
+        self.assertIsNotNone(results[0][1])
+        self.assertEqual(results[0][1], results[1][1])
+        self.assertEqual(ServiceRequest.objects.filter(customer=customer).count(), 1)
+        self.assertEqual(Ticket.objects.filter(customer=customer).count(), 1)
+        self.assertEqual(ServiceRequestSubmission.objects.filter(customer=customer).count(), 1)
