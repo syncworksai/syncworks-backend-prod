@@ -1,3 +1,4 @@
+from .freelance_piper_approved_memory import PiperApprovedTaskMemoryView
 from .freelance_operations_intelligence import FreelanceOperationsIntelligenceView
 from .freelance_sydney_action_triage import FreelanceSydneyActionTriageView
 from .freelance_piper_handoffs import PiperSydneyHandoffsView, PiperSydneyHandoffDecisionView
@@ -74,6 +75,7 @@ urlpatterns = [
     path("freelance/pilot/piper-handoffs/<uuid:handoff_id>/", PiperSydneyHandoffDecisionView.as_view(), name="freelance-piper-handoff-decision"),
     path("freelance/pilot/piper-tasks/", PiperTaskWorkroomView.as_view(), name="freelance-piper-tasks"),
     path("freelance/pilot/piper-tasks/<uuid:task_id>/", PiperTaskDecisionView.as_view(), name="freelance-piper-task-decision"),
+    path("freelance/pilot/piper-tasks/<uuid:task_id>/approved-brief/", PiperApprovedTaskMemoryView.as_view(), name="freelance-piper-approved-brief"),
     path("freelance/pilot/piper-task-ask/", PiperTaskAskView.as_view(), name="freelance-piper-task-ask"),
     path('freelance/pilot/synthetic-jobs/<uuid:job_id>/preview/', FreelanceSyntheticPreviewView.as_view(), name='freelance-synthetic-preview'),
     path('freelance/pilot/synthetic-jobs/<uuid:job_id>/run-test/', FreelanceSyntheticInlineTestView.as_view(), name='freelance-synthetic-inline-test'),
