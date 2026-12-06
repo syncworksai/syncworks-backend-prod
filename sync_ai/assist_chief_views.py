@@ -368,27 +368,53 @@ def reconcile_sydney_daily_tasks(user, confirmed=None):
         qs = PersonalCalendarEvent.objects.filter(owner=user,status="ACTIVE",metadata__entity_type="TASK")
         tasks = list(qs.select_for_update())
         keys = {str((t.metadata or {}).get("sydney_action_key")) for t in tasks}
-        # Reuse only Sydney-generated workout obligations; never merge manual tasks by title.
-        recurring = [t for t in tasks if t.source == "SYNC" and t.created_by_sync and
-                     (t.metadata or {}).get("origin") == "SYDNEY" and
-                     str((t.metadata or {}).get("sydney_action_key", "")).startswith("health:plan:")]
+        # Match only this exact generated obligation, never manual tasks by title.
+        import re
+        def is_workout_obligation(row):
+            meta = row.metadata or {}
+            return (row.source == "SYNC" and row.created_by_sync and
+                    meta.get("origin") == "SYDNEY" and
+                    meta.get("action_url") == "/customer/health" and
+                    re.fullmatch(r"health:plan:(?:recurring|\\d{4}-\\d{2}-\\d{2})", str(meta.get("sydney_action_key", ""))) is not None)
+        recurring = [t for t in tasks if is_workout_obligation(t)]
         active_recurring = [t for t in recurring if (t.metadata or {}).get("task_status", "OPEN") != "ARCHIVED"]
-        canonical = next((t for t in active_recurring if (t.metadata or {}).get("sydney_action_key") == "health:plan:recurring"), None)
-        if canonical is None and active_recurring:
-            canonical = min(active_recurring, key=lambda t: t.pk)
+        # Prefer an existing stable row, then today's row, then an open row.
+        canonical = min(active_recurring, key=lambda t: (
+            (t.metadata or {}).get("sydney_action_key") != "health:plan:recurring",
+            (t.metadata or {}).get("due_date") != today.isoformat(),
+            (t.metadata or {}).get("task_status", "OPEN") != "OPEN", t.pk
+        ), default=None)
         if canonical is not None:
             meta = canonical.metadata or {}
             old_due = meta.get("due_date")
-            # A completed occurrence remains done until the next local day.
             next_meta = {**meta, "sydney_action_key": "health:plan:recurring", "recurrence": "DAILY"}
-            if old_due != today.isoformat() and not (health.get("today") or {}).get("planned_workout"):
+            if old_due != today.isoformat():
+                if meta.get("task_status") == "DONE":
+                    PersonalCalendarEventAudit.objects.create(event=canonical, actor=user, action="UPDATED", changes={
+                        "origin":"SYDNEY_RECURRING_WORKOUT", "previous_due_date":old_due,
+                        "previous_status":"DONE", "previous_completed_at":meta.get("completed_at") or meta.get("task_completed_at"),
+                        "previous_completion_source":meta.get("completion_source"),
+                    })
                 next_meta.update({"due_date": today.isoformat(), "task_status": "OPEN",
-                                  "completed_at": None, "completion_source": None})
+                                  "completed_at": None, "task_completed_at": None, "completion_source": None})
             if next_meta != meta:
                 canonical.metadata = next_meta
                 canonical.save(update_fields=["metadata", "updated_at"])
                 PersonalCalendarEventAudit.objects.create(event=canonical, actor=user, action="UPDATED", changes={"origin":"SYDNEY_RECURRING_WORKOUT"})
             keys.add("health:plan:recurring")
+            # Retain original records and audit history; supersede only duplicate open generated rows.
+            for duplicate in active_recurring:
+                if duplicate.pk == canonical.pk or (duplicate.metadata or {}).get("task_status", "OPEN") != "OPEN":
+                    continue
+                duplicate.metadata = {**(duplicate.metadata or {}), "task_status":"ARCHIVED",
+                                      "superseded_by_task_id":canonical.pk, "task_archived_at":now.isoformat()}
+                duplicate.save(update_fields=["metadata", "updated_at"])
+                PersonalCalendarEventAudit.objects.create(event=duplicate, actor=user, action="UPDATED", changes={
+                    "origin":"SYDNEY_RECURRING_WORKOUT", "task_status":"ARCHIVED", "superseded_by_task_id":canonical.pk})
+        else:
+            # A deliberately archived canonical task must not be silently reactivated.
+            if any((t.metadata or {}).get("sydney_action_key") == "health:plan:recurring" for t in recurring):
+                keys.add("health:plan:recurring")
         created = 0
         for key,title,url,due in proposals:
             if key in keys:
@@ -404,7 +430,7 @@ def reconcile_sydney_daily_tasks(user, confirmed=None):
                 continue
             key = str(meta.get("sydney_action_key",""))
             owner_confirmed = row.pk in confirmed
-            workout_planned = (key=="health:plan:"+today.isoformat() or key=="health:plan:recurring") and bool((health.get("today") or {}).get("planned_workout"))
+            workout_planned = is_workout_obligation(row) and key=="health:plan:recurring" and bool((health.get("today") or {}).get("planned_workout"))
             if not (owner_confirmed or workout_planned):
                 continue
             evidence = "owner_confirmation" if owner_confirmed else "recorded_workout_plan"
