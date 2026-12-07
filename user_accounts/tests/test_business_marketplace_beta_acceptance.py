@@ -48,3 +48,63 @@ class BusinessMarketplaceAcceptanceTests(TestCase):
         self.assertIn(ticket.id, visible)
         invisible = set(marketplace_tickets_for_business(self.florida).values_list("id", flat=True))
         self.assertNotIn(ticket.id, invisible)
+
+
+class BusinessOnboardingFoundationTests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.owner = User.objects.create_user(username="onboarding-owner", email="owner-onboarding@example.test", password="TestOnlyPassword123!")
+        self.other = User.objects.create_user(username="onboarding-other", email="other-onboarding@example.test", password="TestOnlyPassword123!")
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.url = "/api/v1/bootstrap/my-business/"
+
+    def test_starter_dashboard_identity_and_retry(self):
+        from user_accounts.models import BusinessMember
+        created = self.client.post(self.url, {"name": "Synthetic HVAC"}, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        pk = created.data["business_id"]
+        business = Business.objects.get(pk=pk)
+        self.assertEqual(business.owner_id, self.owner.pk)
+        self.assertFalse(business.accepts_marketplace_tickets)
+        member = BusinessMember.objects.get(business=business, user=self.owner)
+        self.assertTrue(member.can_manage_settings)
+        self.assertTrue(member.can_manage_schedule)
+        self.assertTrue(member.can_manage_invoices)
+        self.assertTrue(member.is_active)
+        retry = self.client.post(self.url, {"name": "Do not recreate"}, format="json")
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.data["business_id"], pk)
+        self.assertEqual(Business.objects.filter(owner=self.owner).count(), 1)
+        business.refresh_from_db()
+        self.assertEqual(business.name, "Synthetic HVAC")
+        self.assertEqual(BusinessMember.objects.filter(business=business).count(), 1)
+        self.client.force_authenticate(self.other)
+        foreign = self.client.get(f"/api/v1/businesses/{pk}/")
+        self.assertIn(foreign.status_code, [403, 404])
+        second = self.client.post(self.url, {"name": "Synthetic Plumbing"}, format="json")
+        self.assertEqual(second.status_code, 201)
+        self.assertNotEqual(second.data["business_id"], pk)
+
+    def test_invalid_name_does_not_create_business(self):
+        for value in (None, "", "   ", 123, "x"*181):
+            response = self.client.post(self.url, {"name": value}, format="json")
+            self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(Business.objects.filter(owner=self.owner).exists())
+
+    def test_membership_failure_rolls_back_starter(self):
+        from unittest.mock import patch
+        from user_accounts.models import BusinessMember
+        with patch.object(BusinessMember, "save", side_effect=RuntimeError("synthetic failure")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(self.url, {"name": "Rollback test"}, format="json")
+        self.assertFalse(Business.objects.filter(owner=self.owner).exists())
+
+    def test_existing_business_and_profile_are_preserved(self):
+        business = Business.objects.create(owner=self.owner, name="Existing Business", accepts_marketplace_tickets=True, base_zip="36117")
+        response = self.client.post(self.url, {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["business_id"], business.pk)
+        business.refresh_from_db()
+        self.assertTrue(business.accepts_marketplace_tickets)
+        self.assertEqual(business.base_zip, "36117")
