@@ -35,12 +35,13 @@ def mint_sandbox_sydney_credential() -> RealtimeCredential:
     key = os.getenv("ELEVENLABS_API_KEY", "").strip()
     agent = os.getenv("SYNCVOICE_SANDBOX_SYDNEY_AGENT_ID", "").strip()
     branch = os.getenv("SYNCVOICE_SANDBOX_SYDNEY_BRANCH_ID", "").strip()
-    if not key or not agent.startswith("agent_") or not branch:
+    version = os.getenv("SYNCVOICE_SANDBOX_SYDNEY_VERSION_ID", "").strip()
+    if not key or not agent.startswith("agent_") or not branch or not version.startswith("agtvrsn_"):
         raise RealtimeVoiceUnavailable("Realtime sandbox is not configured.")
     try:
         response = requests.get(
             TOKEN_URL,
-            params={"agent_id": agent, "branch_id": branch, "environment": "staging"},
+            params={"agent_id": agent, "branch_id": branch, "version_id": version, "environment": "staging"},
             headers={"xi-api-key": key, "Accept": "application/json"},
             timeout=(3, 10),
             allow_redirects=False,
