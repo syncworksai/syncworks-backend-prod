@@ -6,6 +6,8 @@ retain all claims on ambiguity. Never persist a bearer token or transcript.
 No retry, re-admission, or refund until provider expiry/replay and billing
 semantics have been verified in an isolated deployment.
 """
+import os
+
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from user_accounts.models import AuditLog
@@ -81,6 +83,8 @@ def _bind(owner, claim_id, credential):
 
 def issue_reserved_credential(owner, *, consent, request_id):
     """Internal integration seam, still forbidden as a production endpoint."""
+    if os.getenv("SYNCVOICE_SANDBOX_BROKER_ENABLED") != "true":
+        raise SessionAdmissionDenied("Voice broker is disabled.")
     # Durable commits must precede provider IO and credential delivery.
     if transaction.get_connection().in_atomic_block:
         raise SessionAdmissionDenied("Voice issuance requires an outermost service call.")
