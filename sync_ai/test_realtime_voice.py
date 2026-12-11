@@ -16,12 +16,14 @@ class RealtimeTransportTests(TestCase):
         "ELEVENLABS_API_KEY": "synthetic-secret",
         "SYNCVOICE_SANDBOX_SYDNEY_AGENT_ID": "agent_test",
         "SYNCVOICE_SANDBOX_SYDNEY_BRANCH_ID": "branch_test",
+        "SYNCVOICE_SANDBOX_SYDNEY_VERSION_ID": "agtvrsn_test",
     }
 
     @patch("sync_ai.realtime_voice.requests.get")
     def test_default_off_and_missing_config_never_call_provider(self, get):
         for env in ({}, {"SYNCVOICE_SANDBOX_ENABLED": "true"},
-                    {**self.env, "SYNCVOICE_SANDBOX_SYDNEY_BRANCH_ID": ""}):
+                    {**self.env, "SYNCVOICE_SANDBOX_SYDNEY_BRANCH_ID": ""},
+                    {**self.env, "SYNCVOICE_SANDBOX_SYDNEY_VERSION_ID": ""}):
             with patch.dict("os.environ", env, clear=True):
                 with self.assertRaises(RealtimeVoiceUnavailable):
                     mint_sandbox_sydney_credential()
@@ -41,7 +43,7 @@ class RealtimeTransportTests(TestCase):
         self.assertNotIn(result.token, repr(result))
         get.assert_called_once_with(
             TOKEN_URL,
-            params={"agent_id": "agent_test", "branch_id": "branch_test", "environment": "staging"},
+            params={"agent_id": "agent_test", "branch_id": "branch_test", "version_id": "agtvrsn_test", "environment": "staging"},
             headers={"xi-api-key": "synthetic-secret", "Accept": "application/json"},
             timeout=(3, 10), allow_redirects=False,
         )
