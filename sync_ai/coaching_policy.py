@@ -85,7 +85,10 @@ def next_step(stage, *, intent="practice", assessment=None, assisted=None):
             or type(assessment.score) is not int or not 0 <= assessment.score <= 100
             or type(assisted) is not bool):
         raise ValueError("Validated assessment and assistance status required.")
-    if assessment.score < PASS_SCORE:
+    recall = next((mark for name, mark, note in assessment.evidence if name == "independent_recall"), None)
+    if type(recall) is not int or not 0 <= recall <= 4:
+        raise ValueError("Independent recall evidence required.")
+    if assessment.score < PASS_SCORE or (stage == Stage.INDEPENDENT and recall < 3):
         target = Stage.GUIDED if stage == Stage.GUIDED else Stage.PARTIAL_HINT
         return {"stage": target.value, "action": "specific_feedback_and_retry"}
     if stage == Stage.GUIDED:
