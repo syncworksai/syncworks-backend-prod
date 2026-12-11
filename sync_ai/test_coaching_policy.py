@@ -65,3 +65,11 @@ class CoachingPolicyTests(TestCase):
         first["strategic_thinking"]["evidence"] = "Review operations before making changes."
         second["strategic_thinking"]["evidence"] = "Understand current processes before acting."
         self.assertEqual(assess_content(first).score, assess_content(second).score)
+
+    def test_high_aggregate_cannot_hide_poor_independent_recall(self):
+        marks = criteria()
+        marks["independent_recall"]["mark"] = 0
+        result = assess_content(marks)
+        self.assertEqual(result.score, 90)
+        self.assertEqual(next_step("independent", assessment=result, assisted=False)["stage"],
+                         "partial_hint")
