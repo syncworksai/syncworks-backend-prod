@@ -12,7 +12,7 @@ INTENT="syncinbox.move.intent"
 RECEIPT="syncinbox.move.receipt"
 FAILED="syncinbox.move.unconfirmed"
 
-def run_filing(user, account):
+def run_filing(user, account, *, preview=False):
     from .assist_pilot_views import _pilot
     if not _pilot(user):
         return {"status":"BLOCKED","reason":"Private pilot only.","moved":0}
@@ -22,7 +22,7 @@ def run_filing(user, account):
     receipts=[]
     # Serialize manual filing runs for this owner. Each move commits its intent
     # before the provider call, then records the result separately.
-    for step in range(5):
+    for step in range(1 if preview else 5):
         with transaction.atomic():
             get_user_model().objects.select_for_update().get(pk=user.pk)
             record=account_event(user,account)
@@ -66,8 +66,11 @@ def run_filing(user, account):
                     candidate=(msg,dest,row)
                     break
                 if not candidate:
-                    return {"status":"DONE","moved":len(receipts),"items":receipts,"note":"No further eligible matches in latest 75 messages."}
+                    return {"status":"PREVIEW" if preview else "DONE","moved":len(receipts),"items":receipts,"eligible":0,"note":"No further eligible matches in latest 75 messages."}
                 msg,dest,row=candidate
+                if preview:
+                    return {"status":"PREVIEW","moved":0,"eligible":1,
+                            "note":"At least one eligible saved-rule match; no mailbox changes."}
                 intent=AuditLog.objects.create(actor=user,action=INTENT,metadata={
                     "account_id":account,"internet_id":msg["internetMessageId"],"original_id":msg["id"],
                     "source_folder":inbox["id"],"destination":dest,"subject":row["subject"]})
