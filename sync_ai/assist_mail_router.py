@@ -273,9 +273,15 @@ class AssistMailRoutingView(APIView):
             "mode": "READ_ONLY_ROUTING_REVIEW",
             "archive_enabled": False, "move_enabled": False,
             "auto_filing_enabled": False,
+            "background_preview": self._preview_status(request.user, account_id),
             "scan_scope": "75 latest inbox messages; not a full-mailbox search",
             "warning": "Classification is provisional. No Outlook folders or messages were changed.",
         })
+
+    @staticmethod
+    def _preview_status(user, account_id):
+        from .syncinbox_worker import preview_status
+        return preview_status(user, account_id)
 
     def patch(self, request, account_id):
         if not _pilot(request.user):
@@ -283,6 +289,15 @@ class AssistMailRoutingView(APIView):
         if not any(a["account_id"] == str(account_id) for a in snapshot(request.user)):
             return Response({"detail": "Mailbox not connected."}, status=404)
         data = request.data if isinstance(request.data, dict) else {}
+        if "background_preview_enabled" in data:
+            if set(data.keys()) != {"background_preview_enabled"}:
+                return Response({"detail":"Submit background preview preference separately."},status=400)
+            from .syncinbox_worker import set_preview_enabled
+            try:
+                state=set_preview_enabled(request.user,str(account_id),data["background_preview_enabled"])
+            except ValueError as exc:
+                return Response({"detail":str(exc)},status=400)
+            return Response({"background_preview":state,"automatic_moves":False})
         if "filing_rules" in data:
             try:
                 rules=validate_filing_rules(data["filing_rules"])
