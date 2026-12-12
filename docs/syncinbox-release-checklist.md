@@ -78,6 +78,17 @@ Target contribution margin >=80% after AI, hosting, processor/marketplace fees, 
 - [ ] Test several synthetic customer profiles and conflicting preferences; ensure customer-specific rules override ordinary defaults but not security boundaries.
 - [ ] Cost controls: rule-first learning, bounded AI calls, per-customer usage, no routine human operator review; surface material exceptions only.
 
+## Implementation evidence — founder automation package
+- [x] Founder reported repeat folder command recognized existing folders; independent Outlook reconciliation remains outstanding.
+- [x] Christy speaker attribution and dedicated voice role committed (frontend 1e55c9a, backend 584b847); verify deployed audio and speaker.
+- [x] Business intent classification and routing preview committed (cf2de3e, fd12722); accuracy acceptance pending.
+- [x] Manual saved-rule filing engine, endpoint and editor committed (1b203bb, 7c709c0, frontend 0f4dba6); live move and recovery acceptance pending.
+- [x] Read-only scheduled preview engine, mailbox opt-in and scheduler integration committed (1199de5, 61148b8, 0c72b9e, 0312ae1, 6d5e03e).
+- [x] Preview controls and last-run reporting interface committed (frontend 1900b7d).
+- [ ] Verify deployed frontend/backend/cron revisions, explicitly enable scheduled preview deployment flag, opt in one founder mailbox and observe an actual scheduled preview receipt.
+- [ ] Test pause, no-rule behavior, disconnect, overlap and error handling; no automatic movement until acceptance.
+- [ ] Implement rule-version approval, full reconciliation, safe recovery and bounded automatic filing after manual acceptance.
+
 ## Release gates
 Founder test: reconcile four reported archive receipts, verify fifth outcome, and prove repeatable execution.
 Client pilot: isolated authorized mailbox, approved rules, reliable daily processing and measured margin.
