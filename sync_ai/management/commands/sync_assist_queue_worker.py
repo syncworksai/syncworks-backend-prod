@@ -39,6 +39,13 @@ class Command(BaseCommand):
         if owner and options["scheduled"]:
             from sync_ai.assist_followup_worker import run_due_executive_correspondence_review
             run_due_executive_correspondence_review(owner)
+            # Read-only SyncInbox preview requires a separate deployment switch
+            # and explicit mailbox opt-in; never executes a provider move.
+            if os.environ.get("SYNCINBOX_SCHEDULED_PREVIEW_ENABLED") == "true":
+                from sync_ai.syncinbox_worker import run_due_previews
+                previews = run_due_previews(owner)
+                self.stdout.write(f"SyncInbox preview reports: {len(previews)}")
+
             AuditLog.objects.create(
                 actor=owner, action="sync_assist.queue.worker_tick",
                 metadata={"run_source": "independent_worker", "processed": len(results),
