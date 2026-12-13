@@ -38,24 +38,31 @@ class Command(BaseCommand):
             with transaction.atomic():
                 tenant=PMTenant.objects.select_for_update().filter(pk=tenant_id,workspace__is_active=True).first()
                 if tenant is None:continue
-                lease=tenant.leases.exclude(status="ENDED").order_by("-start_date","-id").first()
+                lease=tenant.leases.filter(status="ACTIVE",start_date__lte=today).order_by("-start_date","-id").first()
                 if not lease:
                     skipped+=1
                     continue
                 packet,config=get_setup(tenant)
                 if not packet or not config.get("active"):
                     continue
+                if packet.lease_id != lease.id:
+                    skipped+=1
+                    self.stdout.write("PM billing skipped: active lease differs from approved billing setup.")
+                    continue
                 # Do not bill the month if the lease terminates without rollover.
                 if lease.end_date and today>lease.end_date and not lease.converts_to_month_to_month:
+                    skipped+=1
+                    continue
+                from pm_workspace.lease_billing_engine import preview_rows
+                current=[x for x in preview_rows(tenant,lease,config,today) if x["month"]==target_month]
+                if not current or any(x["blocked"] for x in current):
                     skipped+=1
                     continue
                 if not options["dry_run"]:
                     _,new=apply_rent(tenant,lease,config,today,only_month=target_month)
                     posted+=len(new)
                 else:
-                    from pm_workspace.lease_billing_engine import preview_rows
-                    preview=[x for x in preview_rows(tenant,lease,config,today)
-                        if x["month"]==target_month and not x["blocked"]]
+                    preview=current
                     posted+=sum(bool(Decimal(x[k])) for x in preview for k in ("adjust_tenant","adjust_housing"))
                 if not config.get("auto_late_fees") or not config.get("late_fee_verified"):
                     continue

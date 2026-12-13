@@ -16,7 +16,11 @@ freelance_ops_run=false
 if [[ "${FREELANCE_OPS_INTERNAL_WORKER_ENABLED:-false}" == "true" ]]; then
   freelance_ops_run=true
 fi
-if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" && "$sync_assist_run" != "true" && "$freelance_test_run" != "true" && "$freelance_ops_run" != "true" ]]; then
+pm_billing_run=false
+if [[ "${PM_RECURRING_BILLING_ENABLED:-false}" == "true" ]]; then
+  pm_billing_run=true
+fi
+if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" && "$sync_assist_run" != "true" && "$freelance_test_run" != "true" && "$freelance_ops_run" != "true" && "$pm_billing_run" != "true" ]]; then
   echo "All scheduled workers disabled (no jobs executed)."
   exit 0
 fi
@@ -84,6 +88,15 @@ fi
 # No Upwork auth or proposal submission is possible in this command.
 if [[ "$freelance_ops_run" == "true" ]]; then
   python manage.py freelance_ops_internal_worker --once --max-jobs 3
+fi
+
+ # Independently gated recurring rent. Existing lease activation and assistance verification still apply.
+if [[ "$pm_billing_run" == "true" ]]; then
+  if [[ "${PM_RECURRING_BILLING_DRY_RUN:-true}" == "true" ]]; then
+    python manage.py sync_pm_lease_billing --dry-run
+  else
+    python manage.py sync_pm_lease_billing
+  fi
 fi
 
 # Run the separate SYNC Assist worker only if its own gates are enabled.
