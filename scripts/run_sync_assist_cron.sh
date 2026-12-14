@@ -20,7 +20,23 @@ pm_billing_run=false
 if [[ "${PM_RECURRING_BILLING_ENABLED:-false}" == "true" ]]; then
   pm_billing_run=true
 fi
-if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" && "$sync_assist_run" != "true" && "$freelance_test_run" != "true" && "$freelance_ops_run" != "true" && "$pm_billing_run" != "true" ]]; then
+targeted_run=false
+if [[ "${SYDNEY_TARGETED_INTERNAL_WORKER_ENABLED:-false}" == "true" ]]; then
+  targeted_run=true
+fi
+# Preflight retains absolute precedence. Outside preflight, the targeted
+# pilot must be exclusive; it must never dispatch an unrelated worker.
+if [[ "$targeted_run" == "true" && "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" ]]; then
+  if [[ -z "${SYDNEY_TARGETED_INTERNAL_JOB_ID:-}" ]]; then
+    echo "ERROR: Targeted Sydney pilot requires an explicit job ID." >&2
+    exit 2
+  fi
+  if [[ "${SYNC_ASSIST_DURABLE_WORKER_ENABLED:-false}" == "true" || "${SYNC_ASSIST_DURABLE_SCHEDULED_ENABLED:-false}" == "true" || "${FREELANCE_SYNTHETIC_WORKER_ENABLED:-false}" == "true" || "$freelance_ops_run" == "true" || "$pm_billing_run" == "true" || "${SYNC_ASSIST_SARAH_SCAN_ENABLED:-false}" == "true" ]]; then
+    echo "ERROR: Targeted Sydney pilot requires all other worker gates off." >&2
+    exit 2
+  fi
+fi
+if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" != "true" && "$targeted_run" != "true" && "$sync_assist_run" != "true" && "$freelance_test_run" != "true" && "$freelance_ops_run" != "true" && "$pm_billing_run" != "true" ]]; then
   echo "All scheduled workers disabled (no jobs executed)."
   exit 0
 fi
@@ -67,8 +83,14 @@ print("SYNC Assist preflight passed: Django PostgreSQL and required job tables v
 PY
 
 if [[ "${SYNC_ASSIST_PREFLIGHT_ONLY:-false}" == "true" ]]; then
+  # Aggregate-only diagnostics verify the configured founder and queue state.
+  python manage.py sydney_worker_readiness
   echo "SYNC Assist preflight-only check completed (no jobs executed)."
   exit 0
+fi
+
+if [[ "$targeted_run" == "true" ]]; then
+  exec python manage.py sydney_targeted_internal_worker --scheduled --job-id "$SYDNEY_TARGETED_INTERNAL_JOB_ID"
 fi
 
 # Optional hourly Sarah mailbox scan; requires explicit opt-in and OAuth credentials

@@ -50,3 +50,32 @@ jobs:
             echo "Disabled workers must not invoke Python" >&2
             exit 1
           fi
+
+          # Isolated Sydney mode must invoke precisely the targeted command.
+          export SYDNEY_TARGETED_INTERNAL_WORKER_ENABLED=true
+          export SYDNEY_TARGETED_INTERNAL_JOB_ID=10b5a588-7e4b-4db8-96bb-854261f34a38
+          : >"$WORKER_CALLS"
+          bash scripts/run_sync_assist_cron.sh
+          grep -Fx 'PYTHON -' "$WORKER_CALLS"
+          grep -Fx 'PYTHON manage.py sydney_targeted_internal_worker --scheduled --job-id 10b5a588-7e4b-4db8-96bb-854261f34a38' "$WORKER_CALLS"
+          test "$(wc -l <"$WORKER_CALLS")" -eq 2
+          # Preflight wins even when targeted execution is configured.
+          : >"$WORKER_CALLS"
+          SYNC_ASSIST_PREFLIGHT_ONLY=true bash scripts/run_sync_assist_cron.sh
+          grep -Fx 'PYTHON manage.py sydney_worker_readiness' "$WORKER_CALLS"
+          test "$(wc -l <"$WORKER_CALLS")" -eq 2
+          # Missing target and conflicting worker gates must fail before Python.
+          for gate in SYNC_ASSIST_DURABLE_WORKER_ENABLED SYNC_ASSIST_DURABLE_SCHEDULED_ENABLED FREELANCE_SYNTHETIC_WORKER_ENABLED FREELANCE_OPS_INTERNAL_WORKER_ENABLED PM_RECURRING_BILLING_ENABLED SYNC_ASSIST_SARAH_SCAN_ENABLED; do
+            : >"$WORKER_CALLS"
+            if env "$gate=true" bash scripts/run_sync_assist_cron.sh; then
+              echo "Conflicting gate unexpectedly allowed: $gate" >&2
+              exit 1
+            fi
+            test ! -s "$WORKER_CALLS"
+          done
+          : >"$WORKER_CALLS"
+          if SYDNEY_TARGETED_INTERNAL_JOB_ID= bash scripts/run_sync_assist_cron.sh; then
+            echo "Missing target unexpectedly allowed" >&2
+            exit 1
+          fi
+          test ! -s "$WORKER_CALLS"
