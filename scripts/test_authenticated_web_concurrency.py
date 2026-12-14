@@ -77,15 +77,17 @@ def main():
         auth = "/api/v1/auth/me/"
         calendar = "/api/v1/personal-calendar/events/"
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 60
+            last_status = None
             while True:
                 try:
-                    if get(auth)[0] in (401, 403):
+                    last_status = get(auth)[0]
+                    if last_status in (401, 403):
                         break
                 except OSError:
                     pass
                 if server.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("Isolated application failed readiness")
+                    raise RuntimeError(f"Isolated application failed readiness: HTTP={last_status}, exit={server.poll()}")
                 time.sleep(0.2)
 
             def verify_me(account):
@@ -112,6 +114,10 @@ def main():
                 assert get(calendar + str(other[1]) + "/", account[2])[0] == 404
             print(f"PASS: {len(durations)} concurrent authenticated reads; cross-account detail denied.")
             print(f"CI diagnostic only: median={sorted(durations)[len(durations)//2]:.3f}s max={max(durations):.3f}s")
+        except Exception:
+            log.seek(0)
+            print(log.read().decode("utf-8", errors="replace")[-16000:])
+            raise
         finally:
             server.terminate()
             try:
