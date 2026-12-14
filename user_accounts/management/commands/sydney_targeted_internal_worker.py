@@ -20,6 +20,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--job-id", required=True)
+        parser.add_argument("--scheduled", action="store_true")
 
     def handle(self, *args, **options):
         if os.getenv("SYDNEY_TARGETED_INTERNAL_WORKER_ENABLED") != "true":
@@ -49,6 +50,24 @@ class Command(BaseCommand):
                 raise CommandError("Founder workday is paused.")
             job = SyncAssistJob.objects.select_for_update().filter(pk=job_id, owner=owner).first()
             now = timezone.now()
+            # A scheduled tick after success must not execute a second time.
+            # Require the exact durable pilot marker and receipt, not just WAITING.
+            if (options.get("scheduled") and job is not None
+                    and job.state in (SyncAssistJob.State.WAITING, SyncAssistJob.State.SUCCEEDED)
+                    and job.last_receipt_id is not None
+                    and AuditLog.objects.filter(
+                        actor=owner, action="sync_assist.queue.targeted_pilot_receipt",
+                        metadata__job_id=str(job.pk),
+                        metadata__receipt_id=str(job.last_receipt_id),
+                    ).exists()
+                    and AuditLog.objects.filter(
+                        actor=owner, action="sync_assist.workday.worker_receipt",
+                        metadata__goal_id=str(job.goal_id),
+                        metadata__receipt_id=str(job.last_receipt_id),
+                        metadata__status="AWAITING_APPROVAL",
+                    ).exists()):
+                self.stdout.write("Targeted pilot already executed; no jobs executed this tick.")
+                return
             if (job is None or job.state != SyncAssistJob.State.QUEUED
                     or job.attempts != 0 or job.last_receipt_id is not None
                     or job.lease_token is not None or job.lease_expires_at is not None
