@@ -46,7 +46,8 @@ class WebConcurrencyTest(unittest.TestCase):
                 output = subprocess.check_output(
                     cmd + ["--print-config"], cwd=ROOT, env=opts, text=True, timeout=20
                 )
-                return dict(line.split(" = ", 1) for line in output.splitlines() if " = " in line)
+                return dict(tuple(part.strip() for part in line.split("=", 1))
+                            for line in output.splitlines() if "=" in line)
             self.assertEqual(config(False)["worker_class"], "gthread")
             self.assertEqual(config(False)["threads"], "2")
             self.assertEqual(config(True)["worker_class"], "sync")
