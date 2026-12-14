@@ -7,6 +7,9 @@ on:
       - "syncworksv7/settings.py"
       - ".github/workflows/web-concurrency-ci.yml"
       - "scripts/test_web_concurrency.py"
+      - "scripts/test_authenticated_web_concurrency.py"
+permissions:
+  contents: read
 jobs:
   isolated-runtime:
     runs-on: ubuntu-latest
@@ -18,3 +21,41 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python scripts/test_web_concurrency.py
+  authenticated-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: syncworks_ci_web
+          POSTGRES_USER: ci_web
+          POSTGRES_PASSWORD: synthetic-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci_web -d syncworks_ci_web"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SYNCWORKS_ISOLATED_WEB_TEST: "1"
+      DJANGO_SECRET_KEY: synthetic-ci-only-not-production
+      DJANGO_DEBUG: "1"
+      DJANGO_ALLOWED_HOSTS: "127.0.0.1,localhost"
+      DB_ENGINE: postgres
+      POSTGRES_DB: syncworks_ci_web
+      POSTGRES_USER: ci_web
+      POSTGRES_PASSWORD: synthetic-ci-only
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python manage.py migrate --noinput
+      - run: python scripts/test_authenticated_web_concurrency.py
