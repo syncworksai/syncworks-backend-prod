@@ -1361,7 +1361,12 @@ class TicketViewSet(viewsets.ModelViewSet):
         if marketplace_claim:
             AuditLog.objects.create(actor=u, action="marketplace.accepted.v1", metadata={"ticket_id": ticket.id, "business_id": business.id})
         ticket.refresh_from_db()
-        return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
+        payload = TicketSerializer(ticket, context=self.get_serializer_context()).data
+        # A serializer may catch a database error while leaving the atomic
+        # transaction rollback-only. Never acknowledge an uncommittable claim.
+        if transaction.get_rollback():
+            return Response({"detail": "Acceptance could not be saved. Please retry later."}, status=503)
+        return Response(payload)
 
     @action(detail=True, methods=["post"], url_path="schedule")
     def schedule(self, request, pk=None):
