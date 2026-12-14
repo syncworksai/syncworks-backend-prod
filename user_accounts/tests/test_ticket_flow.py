@@ -248,3 +248,61 @@ class TestConcurrentServiceRequestSubmission(TransactionTestCase):
         self.assertEqual(ServiceRequest.objects.filter(customer=customer).count(), 1)
         self.assertEqual(Ticket.objects.filter(customer=customer).count(), 1)
         self.assertEqual(ServiceRequestSubmission.objects.filter(customer=customer).count(), 1)
+
+
+class TestPilotMarketplaceClaim(TransactionTestCase):
+    """One customer request, two eligible providers, one winning claim."""
+
+    def test_competing_providers_claim_one_customer_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from django.db import connection, connections
+        from rest_framework.test import APIClient
+        from user_accounts.models import Business, Ticket
+
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row locking is required")
+        customer = User.objects.create_user(username="pilot-claim-customer", role=Roles.CUSTOMER)
+        category = ServiceCategory.objects.create(key="pilot-claim-service", name="Pilot claim service")
+        providers = []
+        for i in range(2):
+            owner = User.objects.create_user(username=f"pilot-claim-owner-{i}", role=Roles.SBO)
+            business = Business.objects.create(owner=owner, name=f"Pilot provider {i}", is_active=True,
+                accepts_marketplace_tickets=True, base_zip="36117", state="AL", service_radius_miles=25)
+            business.services_offered.add(category)
+            providers.append((owner, business))
+        client = APIClient()
+        client.force_authenticate(customer)
+        response = client.post("/api/v1/service-requests/", {
+            "category": category.id, "title": "Synthetic pilot claim",
+            "service_zip": "36117", "is_marketplace": True,
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        ticket_id = response.data["ticket_id"]
+        url = f"/api/v1/tickets/{ticket_id}/accept/"
+        self.assertEqual(client.post(url, {}, format="json").status_code, 403)
+        barrier = Barrier(2)
+
+        def claim(provider):
+            owner, business = provider
+            try:
+                api = APIClient()
+                api.force_authenticate(owner)
+                barrier.wait(timeout=10)
+                result = api.post(url, {}, format="json", HTTP_X_BUSINESS_ID=str(business.pk))
+                return result.status_code, business.pk
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(claim, provider) for provider in providers]
+            results = [future.result(timeout=30) for future in futures]
+        winners = [business_id for status, business_id in results if status == 200]
+        self.assertEqual(len(winners), 1, results)
+        self.assertTrue(all(status in (200, 403, 404, 409) for status, _ in results), results)
+        ticket = Ticket.objects.get(pk=ticket_id)
+        self.assertEqual(ticket.assigned_business_id, winners[0])
+        self.assertEqual(Ticket.objects.filter(customer=customer).count(), 1)
+        winner = next(pair for pair in providers if pair[1].pk == winners[0])
+        client.force_authenticate(winner[0])
+        self.assertEqual(client.post(url, {}, format="json", HTTP_X_BUSINESS_ID=str(winners[0])).status_code, 409)
