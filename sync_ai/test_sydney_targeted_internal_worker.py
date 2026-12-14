@@ -44,7 +44,7 @@ class TargetedWorkerTests(APITestCase):
         }, format="json").status_code, 201)
         return SyncAssistJob.objects.get(owner=self.owner, goal_id=goal_id)
 
-    def run_target(self, job, approved=None, enabled="true", founder_id=None, **flags):
+    def run_target(self, job, approved=None, enabled="true", founder_id=None, scheduled=False, **flags):
         env = {
             "SYDNEY_TARGETED_INTERNAL_WORKER_ENABLED": enabled,
             "SYDNEY_TARGETED_INTERNAL_JOB_ID": str(approved or job.pk),
@@ -56,7 +56,12 @@ class TargetedWorkerTests(APITestCase):
         with override_settings(FREELANCE_PILOT_USER_ID=str(founder_id or self.owner.pk)), patch.dict(
             "os.environ", env
         ):
-            call_command("sydney_targeted_internal_worker", "--job-id", str(job.pk), stdout=StringIO())
+            output = StringIO()
+            args = ["--job-id", str(job.pk)]
+            if scheduled:
+                args.append("--scheduled")
+            call_command("sydney_targeted_internal_worker", *args, stdout=output)
+            return output.getvalue()
 
     def test_exact_target_receipt_and_no_duplicate_or_other_job(self):
         older = self.make_job()
@@ -126,3 +131,17 @@ class TargetedWorkerTests(APITestCase):
         job.refresh_from_db()
         self.assertEqual(job.state, "QUEUED")
         self.assertIsNone(job.lease_token)
+
+    def test_repeated_scheduled_tick_is_a_receipt_backed_noop(self):
+        job = self.make_job()
+        self.run_target(job, scheduled=True)
+        message = self.run_target(job, scheduled=True)
+        self.assertIn("no jobs executed this tick", message)
+        self.assertEqual(AuditLog.objects.filter(actor=self.owner,
+            action="sync_assist.workday.worker_receipt").count(), 1)
+        self.assertEqual(AuditLog.objects.filter(actor=self.owner,
+            action="sync_assist.queue.targeted_pilot_receipt").count(), 1)
+        AuditLog.objects.filter(actor=self.owner,
+            action="sync_assist.queue.targeted_pilot_receipt").delete()
+        with self.assertRaises(CommandError):
+            self.run_target(job, scheduled=True)
