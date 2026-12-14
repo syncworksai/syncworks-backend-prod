@@ -23,7 +23,7 @@ if (os.environ.get("SYNCWORKS_ISOLATED_WEB_TEST") != "1"
         or os.environ.get("POSTGRES_DB") != "syncworks_ci_web"):
     raise SystemExit("Refusing to run outside isolated CI PostgreSQL")
 sys.path.insert(0, str(ROOT))
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "syncworksv7.settings")
+os.environ["DJANGO_SETTINGS_MODULE"] = "syncworksv7.settings_pm"
 import django
 django.setup()
 from django.conf import settings
