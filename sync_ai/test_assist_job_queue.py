@@ -14,8 +14,9 @@ BASE = "/api/v1/sync-ai/assist/pilot/workday/"
 class DurableWorkdayTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="queue-pilot", email="jacoblord7@outlook.com", password="test12345")
+        self.owner = User.objects.create_user(username="queue-pilot", email="jacoblord7@outlook.com", password="test12345", email_verified=True)
         self.other = User.objects.create_user(username="queue-outside", email="outside@example.com", password="test12345")
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.client.force_authenticate(self.owner)
 
     def make_goal(self, mode="INTERNAL_ONLY"):
