@@ -358,8 +358,26 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         from unittest.mock import patch
         from django.test import override_settings
         from user_accounts.models import InvoiceEvent, Notification
-        invoice.stripe_checkout_session_id = "cs_test_pilot"
-        invoice.save(update_fields=["stripe_checkout_session_id"])
+        from types import SimpleNamespace
+        from rest_framework.authtoken.models import Token
+        token, _ = Token.objects.get_or_create(user=customer)
+        payer = APIClient()
+        payer.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        checkout_url = f"/api/v1/billing/invoices/{invoice_id}/checkout/"
+        session = SimpleNamespace(id="cs_test_pilot", url="https://checkout.stripe.test/pilot",
+                                  status="open", amount_total=int(invoice.total * 100), currency="usd")
+        with override_settings(STRIPE_SECRET_KEY="sk_test_pilot"):
+            with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.create", return_value=session) as create:
+                with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.retrieve", return_value=session):
+                    first = payer.post(checkout_url, {}, format="json")
+                    second = payer.post(checkout_url, {}, format="json")
+                    self.assertEqual(first.status_code, 200, first.data)
+                    self.assertEqual(second.status_code, 200, second.data)
+                    self.assertEqual(first.data["session_id"], second.data["session_id"])
+                    self.assertEqual(create.call_count, 1)
+                    self.assertTrue(create.call_args.kwargs["idempotency_key"])
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.stripe_checkout_session_id, "cs_test_pilot")
         webhook = APIClient()
         event_object = {"id": "cs_test_pilot", "payment_intent": "pi_test_pilot",
                         "metadata": {"invoice_id": str(invoice_id)}, "currency": "usd",
