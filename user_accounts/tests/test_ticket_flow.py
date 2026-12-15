@@ -358,6 +358,7 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         from unittest.mock import patch
         from django.test import override_settings
         from user_accounts.models import InvoiceEvent, Notification
+        from decimal import Decimal
         from types import SimpleNamespace
         from rest_framework.authtoken.models import Token
         token, _ = Token.objects.get_or_create(user=customer)
@@ -401,6 +402,28 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
             self.assertEqual(response.status_code, 200, response.data)
             invoice.refresh_from_db()
             self.assertEqual(invoice.status, Invoice.Status.SENT)
+
+        # An intent may arrive before the checkout completion event.
+        invoice.stripe_payment_intent_id = ""
+        invoice.save(update_fields=["stripe_payment_intent_id"])
+        intent = {"id": "pi_test_pilot", "metadata": {"invoice_id": str(invoice_id)},
+                  "currency": "usd", "amount_received": 10000}
+        self.assertEqual(invoice.total, Decimal("100.00"))
+        session.payment_intent = "pi_test_other"
+        with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.retrieve", return_value=session):
+            response = deliver("payment_intent.succeeded", intent)
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.SENT)
+            session.payment_intent = "pi_test_pilot"
+            response = deliver("payment_intent.succeeded", dict(intent, amount_received=1))
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.SENT)
+            response = deliver("payment_intent.succeeded", intent)
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.PAID)
 
         for _ in range(2):
             response = deliver("checkout.session.completed", event_object)
