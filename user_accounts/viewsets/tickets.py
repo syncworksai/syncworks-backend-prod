@@ -949,6 +949,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="create_invoice")
+    @transaction.atomic
     def create_invoice(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -962,7 +963,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
 
         if not ticket.assigned_business_id:
             assign_ticket_to_business(ticket, active_biz)
@@ -1033,6 +1035,9 @@ class TicketViewSet(viewsets.ModelViewSet):
             due_date=due_date,
             payment_method=payment_method,
         )
+
+        if Invoice.objects.filter(ticket_id=ticket.id).exclude(status=Invoice.Status.VOID).exists():
+            return Response({"detail": "An invoice already exists for this ticket. Open the existing invoice."}, status=409)
 
         inv = Invoice.objects.create(**create_kwargs)
 
@@ -1361,7 +1366,12 @@ class TicketViewSet(viewsets.ModelViewSet):
         if marketplace_claim:
             AuditLog.objects.create(actor=u, action="marketplace.accepted.v1", metadata={"ticket_id": ticket.id, "business_id": business.id})
         ticket.refresh_from_db()
-        return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
+        payload = TicketSerializer(ticket, context=self.get_serializer_context()).data
+        # A serializer may catch a database error while leaving the atomic
+        # transaction rollback-only. Never acknowledge an uncommittable claim.
+        if transaction.get_rollback():
+            return Response({"detail": "Acceptance could not be saved. Please retry later."}, status=503)
+        return Response(payload)
 
     @action(detail=True, methods=["post"], url_path="schedule")
     def schedule(self, request, pk=None):

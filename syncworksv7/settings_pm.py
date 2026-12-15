@@ -51,3 +51,6 @@ ELEVENLABS_HEALTH_VOICE_NAME = (
 ).strip()
 
 FRONTEND_BASE_URL = FRONTEND_URL
+# Allow the explicit customer submission key on authenticated browser requests.
+if "idempotency-key" not in CORS_ALLOW_HEADERS:
+    CORS_ALLOW_HEADERS = [*CORS_ALLOW_HEADERS, "idempotency-key"]
