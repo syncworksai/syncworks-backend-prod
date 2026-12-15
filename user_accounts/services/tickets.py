@@ -1288,10 +1288,10 @@ def provider_send_invoice(ticket: Ticket, invoice: Invoice, actor_user):
     if not invoice.ticket_id:
         invoice.ticket = ticket
 
-    try:
+    if invoice.line_items.exists():
         invoice.recompute_totals_from_lines(save=True)
-    except Exception:
-        pass
+    if invoice.total <= 0:
+        raise ValueError("Invoice must have a positive total before sending.")
 
     invoice.status = Invoice.Status.SENT
     invoice.save()
