@@ -24,6 +24,7 @@ class TargetedWorkerTests(APITestCase):
         )
         self.owner.email_verified = True
         self.owner.save(update_fields=["email_verified"])
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.client.force_authenticate(self.owner)
         self.assertEqual(self.client.post(
             "/api/v1/sync-ai/assist/pilot/growth/prospects/",
@@ -168,4 +169,13 @@ class TargetedWorkerTests(APITestCase):
             self.assertEqual(self.client.get(BASE + "jobs/").data["targeted_pilot"]["status"],
                              "manual_receipt_verified")
         with override_settings(FREELANCE_PILOT_USER_ID="invalid"):
-            self.assertNotIn("targeted_pilot", self.client.get(BASE + "jobs/").data)
+            self.assertEqual(self.client.get(BASE + "jobs/").status_code, 403)
+
+    def test_assignment_endpoints_fail_closed_without_pinned_founder(self):
+        job = self.make_job()
+        with override_settings(FREELANCE_PILOT_USER_ID="invalid"):
+            self.assertEqual(self.client.get(BASE + "jobs/").status_code, 403)
+            self.assertEqual(self.client.post(BASE + "jobs/", {"goal_id": str(job.goal_id), "allow_background_internal": True}, format="json").status_code, 403)
+        job.refresh_from_db()
+        self.assertEqual(job.state, "QUEUED")
+        self.assertIsNone(job.last_receipt_id)
