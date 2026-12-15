@@ -306,3 +306,28 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         winner = next(pair for pair in providers if pair[1].pk == winners[0])
         client.force_authenticate(winner[0])
         self.assertEqual(client.post(url, {}, format="json", HTTP_X_BUSINESS_ID=str(winners[0])).status_code, 409)
+
+        # Fresh API clients model reopening the app, not cached UI state.
+        detail = f"/api/v1/tickets/{ticket_id}/"
+        for actor in (customer, winner[0]):
+            reopened = APIClient()
+            reopened.force_authenticate(actor)
+            result = reopened.get(detail)
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertEqual(result.data["status"], Ticket.Status.ACCEPTED)
+        loser = next(pair for pair in providers if pair[1].pk != winners[0])
+        outsider = APIClient()
+        outsider.force_authenticate(loser[0])
+        self.assertIn(outsider.get(detail).status_code, (403, 404))
+        for action in ("start", "complete"):
+            self.assertIn(outsider.post(detail + action + "/", {}, format="json").status_code, (403, 404))
+        for action, expected in (("start", Ticket.Status.IN_PROGRESS), ("complete", Ticket.Status.COMPLETED)):
+            result = client.post(detail + action + "/", {}, format="json", HTTP_X_BUSINESS_ID=str(winners[0]))
+            self.assertEqual(result.status_code, 200, result.data)
+            ticket.refresh_from_db()
+            self.assertEqual(ticket.status, expected)
+        reopened = APIClient()
+        reopened.force_authenticate(customer)
+        result = reopened.get(detail)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], Ticket.Status.COMPLETED)
