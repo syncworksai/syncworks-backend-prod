@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from user_accounts.models import SyncAssistJob, AuditLog
-from .assist_pilot_views import _pilot
+from .freelance_pilot_views import _founder_authorized
 from .assist_job_queue import cancel_goal_job, enqueue_goal, serialize_job
 from .assist_pilot_budget import snapshot as budget_snapshot
 from .workday_pause import is_paused, set_paused
@@ -17,7 +17,6 @@ from .workday_pause import is_paused, set_paused
 
 def _targeted_pilot_status(user):
     """Show only a matched, durable execution receipt; never infer activation."""
-    from .freelance_pilot_views import _founder_authorized
     if not _founder_authorized(user):
         return None
     marker = AuditLog.objects.filter(
@@ -63,7 +62,7 @@ class SyncAssistJobView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         jobs = SyncAssistJob.objects.filter(owner=request.user).order_by("-created_at")[:100]
         ticks = list(AuditLog.objects.filter(
@@ -88,7 +87,7 @@ class SyncAssistJobView(APIView):
         }, headers={"Cache-Control": "private, no-store"})
 
     def post(self, request):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         try:
             goal_id = UUID(str(request.data.get("goal_id", "")))
@@ -106,7 +105,7 @@ class SyncAssistJobCancelView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, goal_id):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         try:
             key = UUID(str(goal_id))
@@ -122,12 +121,12 @@ class SyncAssistWorkdayPauseView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not _pilot(request.user) or not request.user.is_active:
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         return Response({"paused": is_paused(request.user), "scope": "pilot_workday"}, headers={"Cache-Control": "private, no-store"})
 
     def post(self, request):
-        if not _pilot(request.user) or not request.user.is_active:
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         if not isinstance(request.data, dict) or set(request.data) != {"paused"} or type(request.data["paused"]) is not bool:
             return Response({"detail": "Explicit boolean paused required."}, status=400)
