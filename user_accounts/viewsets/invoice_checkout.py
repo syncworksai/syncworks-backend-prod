@@ -314,8 +314,17 @@ class InvoicePaymentWebhookAPIView(APIView):
                     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
                     if invoice.status != INVOICE_STATUS_SENT:
                         return Response({"ok": True, "ignored": "invoice_not_payable"})
-                    if not invoice.stripe_payment_intent_id or data_object.get("id") != invoice.stripe_payment_intent_id:
+                    intent_id = data_object.get("id") or ""
+                    if not intent_id or not invoice.stripe_checkout_session_id:
                         return Response({"ok": True, "ignored": "intent_mismatch"})
+                    if intent_id != invoice.stripe_payment_intent_id:
+                        # Stripe can deliver the intent before checkout.session.completed.
+                        # Bind only to the current provider-confirmed checkout session.
+                        session = stripe.checkout.Session.retrieve(invoice.stripe_checkout_session_id)
+                        if session.id != invoice.stripe_checkout_session_id or session.payment_intent != intent_id:
+                            return Response({"ok": True, "ignored": "intent_mismatch"})
+                        if session.currency != "usd" or session.amount_total != _money_to_cents(_invoice_balance(invoice)):
+                            return Response({"ok": True, "ignored": "amount_or_currency_mismatch"})
                     if data_object.get("currency") != "usd" or data_object.get("amount_received") != _money_to_cents(_invoice_balance(invoice)):
                         return Response({"ok": True, "ignored": "amount_or_currency_mismatch"})
                     _mark_invoice_and_ticket_paid(
