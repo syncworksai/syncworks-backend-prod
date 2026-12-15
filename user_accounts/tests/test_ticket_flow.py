@@ -331,3 +331,23 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         result = reopened.get(detail)
         self.assertEqual(result.status_code, 200, result.data)
         self.assertEqual(result.data["status"], Ticket.Status.COMPLETED)
+
+        # Continue the same synthetic job into invoicing, with no payment call.
+        from user_accounts.models import Invoice
+        invoice_payload = {"title": "Synthetic pilot invoice", "subtotal": "100.00",
+                           "tax": "0.00", "total": "100.00", "payment_method": "CARD"}
+        scope = {"HTTP_X_BUSINESS_ID": str(winners[0])}
+        created = client.post(detail + "create_invoice/", invoice_payload, format="json", **scope)
+        self.assertEqual(created.status_code, 201, created.data)
+        invoice_id = created.data["id"]
+        sent = client.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json", **scope)
+        self.assertEqual(sent.status_code, 200, sent.data)
+        invoice = Invoice.objects.get(pk=invoice_id)
+        self.assertEqual(invoice.status, Invoice.Status.SENT)
+        self.assertEqual(invoice.ticket_id, ticket_id)
+        self.assertEqual(Invoice.objects.filter(ticket_id=ticket_id).count(), 1)
+        result = reopened.get(detail)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], Ticket.Status.INVOICED)
+        self.assertEqual(result.data["latest_invoice"]["id"], invoice_id)
+        self.assertIn(outsider.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json").status_code, (403, 404))
