@@ -353,3 +353,48 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         self.assertEqual(result.data["status"], Ticket.Status.INVOICED)
         self.assertEqual(result.data["latest_invoice"]["id"], invoice_id)
         self.assertIn(outsider.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json").status_code, (403, 404))
+
+        # Simulate the signed-provider boundary without contacting Stripe.
+        from unittest.mock import patch
+        from django.test import override_settings
+        from user_accounts.models import InvoiceEvent, Notification
+        invoice.stripe_checkout_session_id = "cs_test_pilot"
+        invoice.save(update_fields=["stripe_checkout_session_id"])
+        webhook = APIClient()
+        event_object = {"id": "cs_test_pilot", "payment_intent": "pi_test_pilot",
+                        "metadata": {"invoice_id": str(invoice_id)}, "currency": "usd",
+                        "amount_total": int(invoice.total * 100), "payment_status": "paid"}
+
+        def deliver(event_type, obj):
+            with override_settings(STRIPE_SECRET_KEY="sk_test_pilot", STRIPE_INVOICE_WEBHOOK_SECRET="whsec_test_pilot"):
+                with patch("user_accounts.viewsets.invoice_checkout.stripe.Webhook.construct_event",
+                           return_value={"type": event_type, "data": {"object": obj}}):
+                    return webhook.post("/api/v1/billing/invoices/webhook/", data=b"{}",
+                                        content_type="application/json", HTTP_STRIPE_SIGNATURE="test")
+
+        for event_type, obj in (
+            ("payment_intent.payment_failed", event_object),
+            ("checkout.session.completed", dict(event_object, amount_total=1)),
+            ("checkout.session.completed", dict(event_object, currency="eur")),
+            ("checkout.session.completed", dict(event_object, id="cs_wrong")),
+            ("checkout.session.completed", dict(event_object, payment_status="unpaid")),
+        ):
+            response = deliver(event_type, obj)
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.SENT)
+
+        for _ in range(2):
+            response = deliver("checkout.session.completed", event_object)
+            self.assertEqual(response.status_code, 200, response.data)
+        invoice.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(invoice.status, Invoice.Status.PAID)
+        self.assertEqual(invoice.amount_paid, invoice.total)
+        self.assertEqual(ticket.status, Ticket.Status.PAID)
+        self.assertEqual(InvoiceEvent.objects.filter(invoice=invoice, event_type=InvoiceEvent.EventType.PAID).count(), 1)
+        self.assertEqual(Notification.objects.filter(recipient=customer, data__invoice_id=invoice_id,
+                                                     data__event="INVOICE_PAID").count(), 1)
+        result = reopened.get(detail)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], Ticket.Status.PAID)
