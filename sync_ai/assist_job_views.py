@@ -9,17 +9,60 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from user_accounts.models import SyncAssistJob, AuditLog
-from .assist_pilot_views import _pilot
+from .freelance_pilot_views import _founder_authorized
 from .assist_job_queue import cancel_goal_job, enqueue_goal, serialize_job
 from .assist_pilot_budget import snapshot as budget_snapshot
 from .workday_pause import is_paused, set_paused
+
+
+def _targeted_pilot_status(user):
+    """Show only a matched, durable execution receipt; never infer activation."""
+    if not _founder_authorized(user):
+        return None
+    marker = AuditLog.objects.filter(
+        actor=user, action="sync_assist.queue.targeted_pilot_receipt"
+    ).order_by("-id").first()
+    unverified = {"status": "not_verified"}
+    if marker is None:
+        return unverified
+    data = marker.metadata or {}
+    source = data.get("run_source")
+    if source not in {"scheduled_targeted_pilot", "manual_targeted_pilot"}:
+        return unverified
+    try:
+        job_id = UUID(str(data.get("job_id")))
+        receipt_id = UUID(str(data.get("receipt_id")))
+    except (TypeError, ValueError, AttributeError):
+        return unverified
+    job = SyncAssistJob.objects.filter(
+        pk=job_id, owner=user, last_receipt_id=receipt_id,
+    ).first()
+    if job is None:
+        return unverified
+    receipt = AuditLog.objects.filter(
+        actor=user, action="sync_assist.workday.worker_receipt",
+        metadata__receipt_id=str(receipt_id), metadata__goal_id=str(job.goal_id),
+        metadata__status="AWAITING_APPROVAL",
+    ).order_by("-id").first()
+    if receipt is None or any((receipt.metadata or {}).get(key) != 0 for key in (
+        "external_actions", "messages_sent", "model_calls", "provider_requests"
+    )):
+        return unverified
+    return {
+        "status": "scheduled_receipt_verified" if source == "scheduled_targeted_pilot" else "manual_receipt_verified",
+        "recorded_at": marker.created_at.isoformat(),
+        "goal_id": str(job.goal_id),
+        "receipt_id": str(receipt_id),
+        "job_state": str(job.state),
+        "external_actions": 0,
+    }
 
 
 class SyncAssistJobView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         jobs = SyncAssistJob.objects.filter(owner=request.user).order_by("-created_at")[:100]
         ticks = list(AuditLog.objects.filter(
@@ -29,7 +72,9 @@ class SyncAssistJobView(APIView):
         ).order_by("-id")[:2])
         observed = len(ticks) >= 2
         paused = is_paused(request.user)
+        targeted = _targeted_pilot_status(request.user)
         return Response({
+            **({"targeted_pilot": targeted} if targeted is not None else {}),
             "jobs": [serialize_job(job) for job in jobs],
             "worker_deployed": observed,
             "worker_status": "recent_runs_observed" if observed else "not_verified",
@@ -39,10 +84,10 @@ class SyncAssistJobView(APIView):
             "workday_execution_paused": paused,
             "pilot_budget": budget_snapshot(request.user),
             "notice": "Worker status is derived from recorded runs, not the deployment configuration. Two independent runs in 30 minutes are required for a recent activity indicator. Scheduling is disabled while execution is paused.",
-        })
+        }, headers={"Cache-Control": "private, no-store"})
 
     def post(self, request):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         try:
             goal_id = UUID(str(request.data.get("goal_id", "")))
@@ -60,7 +105,7 @@ class SyncAssistJobCancelView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, goal_id):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         try:
             key = UUID(str(goal_id))
@@ -76,12 +121,12 @@ class SyncAssistWorkdayPauseView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not _pilot(request.user) or not request.user.is_active:
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         return Response({"paused": is_paused(request.user), "scope": "pilot_workday"}, headers={"Cache-Control": "private, no-store"})
 
     def post(self, request):
-        if not _pilot(request.user) or not request.user.is_active:
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         if not isinstance(request.data, dict) or set(request.data) != {"paused"} or type(request.data["paused"]) is not bool:
             return Response({"detail": "Explicit boolean paused required."}, status=400)

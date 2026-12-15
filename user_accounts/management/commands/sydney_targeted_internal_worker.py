@@ -105,6 +105,7 @@ class Command(BaseCommand):
             AuditLog.objects.create(
                 actor=owner, action="sync_assist.queue.targeted_pilot_receipt",
                 metadata={"job_id": str(job.pk), "receipt_id": str(job.last_receipt_id),
-                          "state": str(job.state), "external_actions": 0},
+                          "state": str(job.state), "external_actions": 0,
+                          "run_source": "scheduled_targeted_pilot" if options.get("scheduled") else "manual_targeted_pilot"},
             )
         self.stdout.write("Targeted internal job executed; receipt saved; owner review required.")
