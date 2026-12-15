@@ -173,9 +173,10 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
     authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, invoice_id: int):
         stripe.api_key = settings.STRIPE_SECRET_KEY
-        invoice = get_object_or_404(Invoice.objects.select_related("ticket", "ticket__customer"), id=invoice_id)
+        invoice = get_object_or_404(Invoice.objects.select_for_update(of=("self",)).select_related("ticket", "ticket__customer"), id=invoice_id)
 
         if not _user_can_pay_invoice(request.user, invoice):
             return Response({"detail": "Not allowed."}, status=status.HTTP_403_FORBIDDEN)
@@ -191,10 +192,22 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
         if amount_cents <= 0:
             return Response({"detail": "No balance remains on this invoice."}, status=status.HTTP_400_BAD_REQUEST)
 
+        if invoice.stripe_checkout_session_id:
+            try:
+                existing = stripe.checkout.Session.retrieve(invoice.stripe_checkout_session_id)
+            except Exception:
+                return Response({"detail": "Existing checkout could not be verified. Please retry."}, status=503)
+            if existing.status == "open" and existing.url and existing.amount_total == amount_cents and existing.currency == "usd":
+                return Response({"checkout_url": existing.url, "session_id": existing.id,
+                                 "invoice_id": invoice.id, "amount_due": str(balance)})
+            if existing.status != "expired":
+                return Response({"detail": "Existing checkout must be resolved before starting another."}, status=409)
+
         title = (invoice.title or "").strip() or f"Invoice #{invoice.id}"
         notes = (invoice.notes or "").strip()
         try:
             session = stripe.checkout.Session.create(
+                idempotency_key=f"invoice-checkout-{invoice.id}-{amount_cents}-{invoice.stripe_checkout_session_id or 'initial'}",
                 mode="payment",
                 success_url=_build_success_url(invoice.id),
                 cancel_url=_build_cancel_url(invoice.id),
