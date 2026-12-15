@@ -340,6 +340,8 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         created = client.post(detail + "create_invoice/", invoice_payload, format="json", **scope)
         self.assertEqual(created.status_code, 201, created.data)
         invoice_id = created.data["id"]
+        duplicate = client.post(detail + "create_invoice/", invoice_payload, format="json", **scope)
+        self.assertEqual(duplicate.status_code, 409, duplicate.data)
         sent = client.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json", **scope)
         self.assertEqual(sent.status_code, 200, sent.data)
         invoice = Invoice.objects.get(pk=invoice_id)
