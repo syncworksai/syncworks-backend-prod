@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.db import connection
 from django.test import TestCase, override_settings
 from rest_framework.authtoken.models import Token
 
@@ -20,15 +19,15 @@ class SecondaryAccessTests(TestCase):
             username="owner-test", password="test-account-password", email_verified=True)
         self.other = get_user_model().objects.create_user(
             username="other-test", password="test-account-password", email_verified=True)
-        self.login = Token.objects.create(user=self.owner).key
-        self.other_login = Token.objects.create(user=self.other).key
+        self.login = Token.objects.get_or_create(user=self.owner)[0].key
+        self.other_login = Token.objects.get_or_create(user=self.other)[0].key
 
     def test_disabled_or_unsupported_database_denies(self):
         with override_settings(SECONDARY_ACCESS_ENABLED=False,
                                SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
             self.assertFalse(enroll(self.owner.pk, self.login, "test-account-password", "012345"))
         with override_settings(SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
-            with patch.object(connection.features, "has_select_for_update", False):
+            with patch("secondary_access.services._supports_locking", return_value=False):
                 self.assertFalse(enroll(self.owner.pk, self.login, "test-account-password", "012345"))
         self.assertFalse(AccessState.objects.exists())
 
@@ -36,7 +35,7 @@ class SecondaryAccessTests(TestCase):
         # Exercise sequential logic on SQLite too. This is not a concurrency test;
         # actual row-lock enforcement must be tested on PostgreSQL before release.
         with override_settings(SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
-            with patch.object(connection.features, "has_select_for_update", True):
+            with patch("secondary_access.services._supports_locking", return_value=True):
                 self.assertFalse(enroll(self.other.pk, self.other_login, "test-account-password", "012345"))
                 self.assertFalse(enroll(self.owner.pk, self.other_login, "test-account-password", "012345"))
                 self.assertFalse(enroll(self.owner.pk, self.login, "wrong", "012345"))
