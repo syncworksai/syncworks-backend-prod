@@ -205,6 +205,7 @@ INSTALLED_APPS = [
 
     # Local
     "user_accounts.apps.UserAccountsConfig",
+    "secondary_access.apps.SecondaryAccessConfig",
     "technician_time.apps.TechnicianTimeConfig",
     "feature_entitlements.apps.FeatureEntitlementsConfig",
     "business_finance.apps.BusinessFinanceConfig",
