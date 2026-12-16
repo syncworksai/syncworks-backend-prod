@@ -1,0 +1,59 @@
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.db import connection
+from django.test import TestCase, override_settings
+from rest_framework.authtoken.models import Token
+
+from .models import AccessState
+from .services import authorize, enroll, revoke, unlock
+
+
+@override_settings(
+    SECONDARY_ACCESS_ENABLED=True,
+    SECONDARY_ACCESS_PEPPER="unit-test-only-" + "x" * 32,
+    PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
+)
+class SecondaryAccessTests(TestCase):
+    def setUp(self):
+        self.owner = get_user_model().objects.create_user(
+            username="owner-test", password="test-account-password", email_verified=True)
+        self.other = get_user_model().objects.create_user(
+            username="other-test", password="test-account-password", email_verified=True)
+        self.login = Token.objects.create(user=self.owner).key
+        self.other_login = Token.objects.create(user=self.other).key
+
+    def test_disabled_or_unsupported_database_denies(self):
+        with override_settings(SECONDARY_ACCESS_ENABLED=False,
+                               SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
+            self.assertFalse(enroll(self.owner.pk, self.login, "test-account-password", "012345"))
+        with override_settings(SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
+            with patch.object(connection.features, "has_select_for_update", False):
+                self.assertFalse(enroll(self.owner.pk, self.login, "test-account-password", "012345"))
+        self.assertFalse(AccessState.objects.exists())
+
+    def test_sequential_lifecycle_and_isolation(self):
+        # Exercise sequential logic on SQLite too. This is not a concurrency test;
+        # actual row-lock enforcement must be tested on PostgreSQL before release.
+        with override_settings(SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
+            with patch.object(connection.features, "has_select_for_update", True):
+                self.assertFalse(enroll(self.other.pk, self.other_login, "test-account-password", "012345"))
+                self.assertFalse(enroll(self.owner.pk, self.other_login, "test-account-password", "012345"))
+                self.assertFalse(enroll(self.owner.pk, self.login, "wrong", "012345"))
+                self.assertTrue(enroll(self.owner.pk, self.login, "test-account-password", "012345"))
+                self.assertFalse(enroll(self.owner.pk, self.login, "test-account-password", "999999"))
+                self.assertIsNone(unlock(self.owner.pk, self.login, "999999"))
+                grant = unlock(self.owner.pk, self.login, "012345")
+                self.assertTrue(grant)
+                state = AccessState.objects.get(account=self.owner)
+                self.assertNotEqual(state.grant_digest, grant)
+                self.assertNotEqual(state.pin_hash, "012345")
+                self.assertTrue(authorize(self.owner.pk, self.login, grant))
+                self.assertFalse(authorize(self.other.pk, self.other_login, grant))
+                self.assertFalse(authorize(self.owner.pk, self.other_login, grant))
+                self.assertTrue(revoke(self.owner.pk, self.login))
+                self.assertFalse(authorize(self.owner.pk, self.login, grant))
+                for _ in range(5):
+                    self.assertIsNone(unlock(self.owner.pk, self.login, "999999"))
+                self.assertIsNone(unlock(self.owner.pk, self.login, "012345"))
+                self.assertEqual(AccessState.objects.get(account=self.owner).failures, 5)
