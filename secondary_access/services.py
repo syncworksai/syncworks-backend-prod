@@ -11,6 +11,10 @@ from user_accounts.step_up_policy import (
 from .models import AccessState
 
 
+def _supports_locking():
+    return connection.features.has_select_for_update
+
+
 def _eligible(user):
     owner_id = str(getattr(settings, "SECONDARY_ACCESS_OWNER_ID", "") or "")
     pepper = getattr(settings, "SECONDARY_ACCESS_PEPPER", "")
@@ -18,7 +22,7 @@ def _eligible(user):
             and bool(owner_id) and str(user.pk) == owner_id
             and user.is_active and user.email_verified
             and isinstance(pepper, str) and len(pepper) >= 32
-            and connection.features.has_select_for_update)
+            and _supports_locking())
 
 
 def _locked_account(account_id, login_secret):
