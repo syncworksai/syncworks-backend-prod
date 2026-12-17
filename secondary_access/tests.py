@@ -79,3 +79,38 @@ class SecondaryAccessTests(TestCase):
                 self.assertEqual(client.post(base + "check/", {"grant": grant}, format="json").status_code, 403)
         with override_settings(SECONDARY_ACCESS_ENABLED=False):
             self.assertEqual(client.post(base + "status/", {}, format="json").status_code, 404)
+
+
+from concurrent.futures import ThreadPoolExecutor
+from django.db import close_old_connections
+from django.test import TransactionTestCase, skipUnlessDBFeature
+
+
+@override_settings(
+    SECONDARY_ACCESS_ENABLED=True,
+    SECONDARY_ACCESS_PEPPER="unit-test-only-" + "x" * 32,
+    PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
+)
+class ConcurrentAttemptsTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_failed_attempts_cannot_bypass_lockout(self):
+        owner = get_user_model().objects.create_user(
+            username="concurrent-owner", password="test-password", email_verified=True)
+        login = Token.objects.get_or_create(user=owner)[0].key
+        account_id = owner.pk
+
+        def fail():
+            close_old_connections()
+            try:
+                return unlock(account_id, login, "999999")
+            finally:
+                close_old_connections()
+
+        with override_settings(SECONDARY_ACCESS_OWNER_ID=str(account_id)):
+            self.assertTrue(enroll(account_id, login, "test-password", "012345"))
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [pool.submit(fail) for _ in range(6)]
+                for future in futures:
+                    self.assertIsNone(future.result(timeout=30))
+            self.assertEqual(AccessState.objects.get(account=owner).failures, 5)
+            self.assertIsNone(unlock(account_id, login, "012345"))
