@@ -56,3 +56,26 @@ class SecondaryAccessTests(TestCase):
                     self.assertIsNone(unlock(self.owner.pk, self.login, "999999"))
                 self.assertIsNone(unlock(self.owner.pk, self.login, "012345"))
                 self.assertEqual(AccessState.objects.get(account=self.owner).failures, 5)
+
+    def test_http_access_and_no_cache(self):
+        from rest_framework.test import APIClient
+        client = APIClient()
+        base = "/api/v1/auth/secondary/"
+        self.assertIn(client.post(base + "status/", {}, format="json").status_code, (401, 403))
+        with override_settings(SECONDARY_ACCESS_OWNER_ID=str(self.owner.pk)):
+            with patch("secondary_access.services._supports_locking", return_value=True):
+                client.credentials(HTTP_AUTHORIZATION="Token " + self.other_login)
+                self.assertEqual(client.post(base + "status/", {}, format="json").status_code, 404)
+                client.credentials(HTTP_AUTHORIZATION="Token " + self.login)
+                self.assertEqual(client.post(base + "status/", {}, format="json").data, {"enrolled": False})
+                self.assertEqual(client.post(base + "enroll/", {
+                    "password": "test-account-password", "pin": "012345"}, format="json").status_code, 200)
+                response = client.post(base + "unlock/", {"pin": "012345"}, format="json")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("no-store", response["Cache-Control"])
+                grant = response.data["grant"]
+                self.assertEqual(client.post(base + "check/", {"grant": grant}, format="json").status_code, 200)
+                self.assertEqual(client.post(base + "lock/", {}, format="json").status_code, 204)
+                self.assertEqual(client.post(base + "check/", {"grant": grant}, format="json").status_code, 403)
+        with override_settings(SECONDARY_ACCESS_ENABLED=False):
+            self.assertEqual(client.post(base + "status/", {}, format="json").status_code, 404)
