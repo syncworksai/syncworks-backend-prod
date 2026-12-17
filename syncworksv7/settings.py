@@ -423,6 +423,13 @@ CACHES = {
 
 
 # -------------------------------------------------
+# Secondary access (disabled unless explicitly provisioned)
+# -------------------------------------------------
+SECONDARY_ACCESS_ENABLED = env_bool("SECONDARY_ACCESS_ENABLED", False)
+SECONDARY_ACCESS_OWNER_ID = env("SECONDARY_ACCESS_OWNER_ID", "") or ""
+SECONDARY_ACCESS_PEPPER = env("SECONDARY_ACCESS_PEPPER", "") or ""
+
+# -------------------------------------------------
 # Internal platform access
 # -------------------------------------------------
 GOD_MODE_EMAIL_ALLOWLIST = [
