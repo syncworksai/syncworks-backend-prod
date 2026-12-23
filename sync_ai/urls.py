@@ -10,6 +10,7 @@ from .freelance_pilot_views import FreelanceHistoricalOpportunitiesView, Freelan
 from .freelance_synthetic_views import FreelanceSyntheticJobsView, FreelanceSyntheticJobView, FreelanceSyntheticDownloadView
 from .freelance_business_ledger import FreelanceBusinessLedgerView, FreelanceBusinessRecordView
 from .forge_memory_views import ForgeProfileView, ForgeHistoryView
+from .coaching_checkpoint_views import SyncCoachCheckpointView
 from .forge_reflection_views import ForgeReflectionView
 from django.urls import path
 from .scheduling_preferences_views import SydneySchedulingPreferencesView
@@ -66,6 +67,7 @@ from .workflow_intake import SyncWorkflowIntakePreviewView, SyncWorkflowPMWorkOr
 from .voice_views import SyncVoiceStatusView, SyncVoiceSynthesizeView
 
 urlpatterns = [
+    path('coach/checkpoint/', SyncCoachCheckpointView.as_view(), name='synccoach-checkpoint'),
     path("freelance/pilot/draft-requests/", FreelanceDraftRequestsView.as_view(), name="freelance-draft-requests"),
     path("freelance/pilot/draft-requests/<uuid:request_id>/", FreelanceDraftRequestDetailView.as_view(), name="freelance-draft-request-detail"),
     path("freelance/pilot/operations-intelligence/", FreelanceOperationsIntelligenceView.as_view(), name="freelance-operations-intelligence"),
