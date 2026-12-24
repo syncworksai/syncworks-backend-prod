@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from pm_workspace.lifecycle_models import PMOccupancy
+from pm_workspace.communication_models import PMConversation
 from pm_workspace.models import (
     PMDocumentPacket,
     PMLedgerEntry,
@@ -119,6 +120,7 @@ class PMTenantVerticalSliceTests(APITestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(set(response.data["tenant"]), {"id", "status"})
         self.tenant.refresh_from_db()
         self.assertEqual(self.tenant.user, self.tenant_user)
         self.assertEqual(self.tenant.status, PMTenant.Status.CONNECTED)
@@ -194,6 +196,74 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(work_order.property, self.property)
         self.assertEqual(work_order.unit, self.unit)
         self.assertEqual(work_order.source, PMWorkOrder.Source.TENANT_PORTAL)
+
+    def test_resident_scope_blocks_manager_access_internal_messages_and_replay(self):
+        self.create_active_lease()
+        self.tenant.notes = "Synthetic manager-only note"
+        self.tenant.save(update_fields=["notes"])
+        self.connect_tenant()
+        invitation = PMTenantInvitation.objects.get(tenant=self.tenant)
+        private_thread = PMConversation.objects.create(
+            workspace=self.workspace, tenant=self.tenant,
+            category=PMConversation.Category.TENANT,
+            subject="Synthetic private manager note", internal_only=True,
+        )
+        public_thread = PMConversation.objects.create(
+            workspace=self.workspace, tenant=self.tenant,
+            category=PMConversation.Category.TENANT,
+            subject="Synthetic resident-visible message", internal_only=False,
+        )
+        other = PMTenant.objects.create(
+            workspace=self.workspace, first_name="Other", last_name="Resident",
+            email="other-resident@example.com",
+        )
+        other_thread = PMConversation.objects.create(
+            workspace=self.workspace, tenant=other,
+            category=PMConversation.Category.TENANT,
+            subject="Synthetic other resident message", internal_only=False,
+        )
+        self.client.force_authenticate(self.tenant_user)
+        # Forging a PM workspace header must not grant the manager's privileges.
+        for path in ("dashboard/command-center/", "tenants/", "ledger/"):
+            response = self.client.get("/api/v1/pm-hub/" + path, **self.owner_headers())
+            self.assertEqual(response.status_code, 403, response.data)
+        response = self.client.get("/api/v1/pm-hub/billing/my-account/", **self.owner_headers())
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["tenant"]["id"], self.tenant.id)
+        for path in ("tenant-portal/communications/", "conversations/mine/"):
+            response = self.client.get("/api/v1/pm-hub/" + path, **self.owner_headers())
+            self.assertEqual(response.status_code, 200, response.data)
+            threads = response.data if isinstance(response.data, list) else response.data["conversations"]
+            self.assertEqual({thread["id"] for thread in threads}, {public_thread.id})
+        for thread in (private_thread, other_thread):
+            response = self.client.post(
+                f"/api/v1/pm-hub/conversations/{thread.id}/requester-reply/",
+                {"body": "Must not post"}, format="json", **self.owner_headers(),
+            )
+            self.assertEqual(response.status_code, 404, response.data)
+            self.assertFalse(thread.messages.exists())
+        response = self.client.post(
+            "/api/v1/pm-hub/tenant-invitations/accept/",
+            {"code": invitation.code}, format="json",
+        )
+        self.assertEqual(response.status_code, 409, response.data)
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.notes, "Synthetic manager-only note")
+
+    def test_disconnected_resident_cannot_read_or_write_communications(self):
+        self.tenant.user = self.tenant_user
+        self.tenant.status = PMTenant.Status.DRAFT
+        self.tenant.save(update_fields=["user", "status"])
+        self.client.force_authenticate(self.tenant_user)
+        for path in ("billing/my-account/", "tenant-portal/communications/"):
+            response = self.client.get("/api/v1/pm-hub/" + path)
+            self.assertEqual(response.status_code, 404, response.data)
+        response = self.client.post(
+            "/api/v1/pm-hub/tenant-portal/communications/",
+            {"action": "MESSAGE", "body": "Must not post"}, format="json",
+        )
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertFalse(PMConversation.objects.filter(tenant=self.tenant).exists())
 
     def test_invitation_rejects_a_different_signed_in_email(self):
         self.client.force_authenticate(self.owner)
