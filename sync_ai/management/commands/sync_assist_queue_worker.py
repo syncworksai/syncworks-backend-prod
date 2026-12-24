@@ -2,6 +2,7 @@
 import os
 from django.core.management.base import BaseCommand, CommandError
 from sync_ai.assist_job_queue import run_batch
+from sync_ai.founder_access import get_verified_founder
 
 
 class Command(BaseCommand):
@@ -31,9 +32,11 @@ class Command(BaseCommand):
             raise CommandError("Use --once with an independently configured scheduler. This command never runs a hidden loop.")
         if options["scheduled"] and os.environ.get("SYNC_ASSIST_DURABLE_SCHEDULED_ENABLED") != "true":
             raise CommandError("Scheduled execution requires separate explicit opt-in.")
-        results = run_batch(limit=limit)
+        owner = get_verified_founder()
+        if owner is None:
+            raise CommandError("Verified founder identity not configured; queued jobs were not touched.")
+        results = run_batch(limit=limit, owner_id=owner.pk)
         from user_accounts.models import AuditLog
-        from sync_ai.founder_access import get_verified_founder
         owner = get_verified_founder()
         if owner and options["scheduled"]:
             from sync_ai.assist_followup_worker import run_due_executive_correspondence_review

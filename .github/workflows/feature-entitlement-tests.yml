@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'feature_entitlements/**'
+      - 'sync_ai/founder_access.py'
+      - 'sync_ai/assist_pilot_views.py'
       - 'sync_ai/views.py'
       - 'sync_ai/service.py'
       - 'sync_ai/business_prompt_safety.py'
