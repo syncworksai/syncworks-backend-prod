@@ -227,6 +227,16 @@ class PMTenantVerticalSliceTests(APITestCase):
         for path in ("dashboard/command-center/", "tenants/", "ledger/"):
             response = self.client.get("/api/v1/pm-hub/" + path, **self.owner_headers())
             self.assertEqual(response.status_code, 403, response.data)
+        # The manager's invite write must also reject a resident with a forged
+        # portfolio header; simulated mail must not increase.
+        response = self.client.post(
+            f"/api/v1/pm-hub/tenants/{self.tenant.id}/send-invite/",
+            {"mode": PMTenantInvitation.Mode.TENANT_ONBOARDING},
+            format="json", **self.owner_headers(),
+        )
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(PMTenantInvitation.objects.filter(tenant=self.tenant).count(), 1)
         response = self.client.get("/api/v1/pm-hub/billing/my-account/", **self.owner_headers())
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data["tenant"]["id"], self.tenant.id)
@@ -249,6 +259,75 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(response.status_code, 409, response.data)
         self.tenant.refresh_from_db()
         self.assertEqual(self.tenant.notes, "Synthetic manager-only note")
+
+    def test_onboarding_rejects_cross_portfolio_unit_and_document_links(self):
+        lease = self.create_active_lease()
+        other_owner = User.objects.create_user(username="other-pm-synthetic", email="other-pm@example.com", password="safe-password-123")
+        other_workspace = PMWorkspace.objects.create(owner=other_owner, name="Synthetic Other Portfolio")
+        other_property = PMProperty.objects.create(workspace=other_workspace, name="Synthetic Property", address="2 Test Lane")
+        other_unit = PMUnit.objects.create(workspace=other_workspace, property=other_property, label="X")
+        other_tenant = PMTenant.objects.create(workspace=other_workspace, first_name="Synthetic", email="other@example.com")
+        before = other_unit.availability
+        self.client.force_authenticate(self.owner)
+        response = self.client.post(
+            "/api/v1/pm-hub/leases/", {
+                "tenant": self.tenant.id, "unit": other_unit.id,
+                "term": PMLease.Term.TWELVE_MONTH, "start_date": timezone.localdate(),
+                "end_date": timezone.localdate() + timedelta(days=364), "monthly_rent": "1000.00",
+                "status": "ACTIVE",
+            }, format="json", **self.owner_headers(),
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        other_unit.refresh_from_db()
+        self.assertEqual(other_unit.availability, before)
+        self.assertFalse(PMLease.objects.filter(unit=other_unit).exists())
+
+        self.client.force_authenticate(other_owner)
+        other_headers = {"HTTP_X_PM_WORKSPACE_ID": str(other_workspace.id)}
+        for payload in (
+            {"tenant": self.tenant.id, "template_name": "Foreign tenant"},
+            {"tenant": other_tenant.id, "lease": lease.id, "template_name": "Foreign lease"},
+        ):
+            response = self.client.post("/api/v1/pm-hub/document-packets/", payload, format="json", **other_headers)
+            self.assertEqual(response.status_code, 400, response.data)
+        packet = PMDocumentPacket.objects.create(workspace=other_workspace, tenant=other_tenant, template_name="Own packet")
+        response = self.client.patch(
+            f"/api/v1/pm-hub/document-packets/{packet.id}/", {"tenant": self.tenant.id},
+            format="json", **other_headers,
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        packet.refresh_from_db()
+        self.assertEqual(packet.tenant_id, other_tenant.id)
+
+    def test_resident_account_filters_legacy_foreign_rows_and_private_profile_fields(self):
+        self.create_active_lease()
+        self.connect_tenant()
+        other_owner = User.objects.create_user(username="foreign-owner-synthetic", email="foreign-owner@example.com", password="safe-password-123")
+        other_workspace = PMWorkspace.objects.create(owner=other_owner, name="Synthetic Foreign Portfolio")
+        # Simulate historic bad references in the isolated test DB only.
+        foreign_packet = PMDocumentPacket.objects.create(
+            workspace=other_workspace, tenant=self.tenant, template_name="Foreign private packet", status=PMDocumentPacket.Status.SENT,
+        )
+        foreign_entry = PMLedgerEntry.objects.create(
+            workspace=other_workspace, tenant=self.tenant, entry_type=PMLedgerEntry.EntryType.CHARGE, amount=Decimal("9999.00"),
+        )
+        own_packet = PMDocumentPacket.objects.create(
+            workspace=self.workspace, tenant=self.tenant, template_name="Own packet", status=PMDocumentPacket.Status.SENT,
+        )
+        PMDocumentPacket.objects.create(
+            workspace=self.workspace, tenant=self.tenant, template_name="Billing Profile", packet_type="TENANT_BILLING_PROFILE",
+            field_data={"rent_due_day": 1, "private_manager_note": "Synthetic private note"},
+        )
+        self.client.force_authenticate(self.tenant_user)
+        response = self.client.get("/api/v1/pm-hub/billing/my-account/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["account"]["amount_due"], "0.00")
+        self.assertEqual(response.data["ledger"], [])
+        self.assertEqual({doc["id"] for doc in response.data["documents"]}, {own_packet.id})
+        self.assertNotIn("private_manager_note", response.data["account"]["profile"])
+        self.assertEqual(response.data["account"]["profile"]["rent_due_day"], 1)
+        self.assertTrue(PMDocumentPacket.objects.filter(pk=foreign_packet.pk).exists())
+        self.assertTrue(PMLedgerEntry.objects.filter(pk=foreign_entry.pk).exists())
 
     def test_disconnected_resident_cannot_read_or_write_communications(self):
         self.tenant.user = self.tenant_user

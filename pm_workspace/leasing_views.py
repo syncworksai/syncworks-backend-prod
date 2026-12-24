@@ -145,7 +145,9 @@ class PMLeaseViewSet(viewsets.ModelViewSet):
         existing=serializer.instance
         tenant=serializer.validated_data.get("tenant",existing.tenant)
         unit=serializer.validated_data.get("unit",existing.unit)
-        if tenant.workspace_id!=workspace.id or (unit and unit.workspace_id!=workspace.id):
+        if tenant.workspace_id != workspace.id or (
+            unit and (unit.workspace_id != workspace.id or unit.property.workspace_id != workspace.id)
+        ):
             raise ValidationError({"detail":"Lease tenant and unit must belong to the selected portfolio."})
         if tenant.id!=existing.tenant_id:
             raise ValidationError({"tenant":"Existing leases cannot be moved between residents. Use a documented new lease or transfer workflow."})
@@ -173,6 +175,9 @@ class PMLeaseViewSet(viewsets.ModelViewSet):
         tenant = serializer.validated_data["tenant"]
         if tenant.workspace_id != workspace.id:
             raise ValidationError({"tenant": "Tenant is not in the selected portfolio."})
+        unit = serializer.validated_data.get("unit")
+        if unit and (unit.workspace_id != workspace.id or unit.property.workspace_id != workspace.id):
+            raise ValidationError({"unit": "Unit is not in the selected portfolio."})
         lease = serializer.save(workspace=workspace)
         tenant.lease_start = lease.start_date
         tenant.lease_end = lease.end_date
@@ -229,8 +234,27 @@ class PMDocumentPacketViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return PMDocumentPacket.objects.filter(workspace=requested_workspace(self.request)).select_related("tenant", "prospect", "lease")
 
+    def _validate_portfolio(self, serializer, workspace):
+        # Effective associations include untouched fields on partial updates.
+        related = {
+            field: serializer.validated_data.get(field, getattr(serializer.instance, field, None))
+            for field in ("tenant", "prospect", "lease")
+        }
+        for field, record in related.items():
+            if record and record.workspace_id != workspace.id:
+                raise ValidationError({field: "Record is not in the selected portfolio."})
+        if related["lease"] and related["tenant"] and related["lease"].tenant_id != related["tenant"].id:
+            raise ValidationError({"lease": "Lease must belong to the selected tenant."})
+
     def perform_create(self, serializer):
-        serializer.save(workspace=requested_workspace(self.request))
+        workspace = requested_workspace(self.request)
+        self._validate_portfolio(serializer, workspace)
+        serializer.save(workspace=workspace)
+
+    def perform_update(self, serializer):
+        workspace = requested_workspace(self.request)
+        self._validate_portfolio(serializer, workspace)
+        serializer.save()
 
     @action(detail=True, methods=["post"], url_path="mark-sent")
     def mark_sent(self, request, pk=None):

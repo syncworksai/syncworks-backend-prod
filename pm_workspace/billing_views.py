@@ -45,11 +45,11 @@ def _tenant_for_workspace(workspace, tenant_id):
 
 
 def _active_lease(tenant):
-    return tenant.leases.exclude(status="ENDED").order_by("-start_date", "-id").first()
+    return tenant.leases.filter(workspace_id=tenant.workspace_id).exclude(status="ENDED").order_by("-start_date", "-id").first()
 
 
 def _profile_packet(tenant, create=False):
-    packet = tenant.document_packets.filter(packet_type=PROFILE_PACKET_TYPE).order_by("-updated_at", "-id").first()
+    packet = tenant.document_packets.filter(workspace_id=tenant.workspace_id, packet_type=PROFILE_PACKET_TYPE).order_by("-updated_at", "-id").first()
     if packet or not create:
         return packet
     lease = _active_lease(tenant)
@@ -97,7 +97,7 @@ def _signed(entry):
 
 def _tenant_account(tenant, as_of=None):
     as_of = as_of or timezone.localdate()
-    all_entries = list(tenant.ledger_entries.order_by("entry_date", "id"))
+    all_entries = list(tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).order_by("entry_date", "id"))
     # Escrow/deposit charges and their reversals are not rent payments.
     # Historic imports may contain either SECURITY_DEPOSIT or SECURITY DEPOSIT.
     entries = [e for e in all_entries if e.category.strip().upper().replace(" ", "_") != "SECURITY_DEPOSIT"]
@@ -365,8 +365,17 @@ def my_tenant_account(request):
     if not tenant:
         return Response({"detail": "No connected tenant account was found."}, status=status.HTTP_404_NOT_FOUND)
     lease = _active_lease(tenant)
-    entries = tenant.ledger_entries.order_by("-entry_date", "-id")[:100]
-    documents = tenant.document_packets.exclude(packet_type=PROFILE_PACKET_TYPE).order_by("-updated_at", "-id")[:50]
+    # Defend against historic inconsistent relationships without rewriting records.
+    entries = tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).order_by("-entry_date", "-id")[:100]
+    documents = tenant.document_packets.filter(workspace_id=tenant.workspace_id).exclude(packet_type=PROFILE_PACKET_TYPE).order_by("-updated_at", "-id")[:50]
+    account = _tenant_account(tenant)
+    # Billing profiles may contain arbitrary management metadata. Expose only
+    # the established billing terms and computed tenant/lease fields.
+    profile_fields = set(DEFAULT_PROFILE) | {
+        "tenant_id", "tenant_name", "lease_id", "monthly_rent", "security_deposit",
+        "section8", "tenant_portion", "assistance_portion", "lease_start", "lease_end",
+    }
+    account["profile"] = {key: value for key, value in account["profile"].items() if key in profile_fields}
     return Response({
         "tenant": {
             "id": tenant.id,
@@ -380,7 +389,7 @@ def my_tenant_account(request):
             "phone": tenant.workspace.phone,
             "email": tenant.workspace.tenant_email or tenant.workspace.office_email,
         },
-        "account": _tenant_account(tenant),
+        "account": account,
         "property_name": tenant.property_name,
         "unit_label": tenant.unit_label,
         "lease": {
