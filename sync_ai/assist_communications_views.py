@@ -18,7 +18,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from user_accounts.models import AuditLog
-from .assist_pilot_views import PILOT_EMAIL, _pilot
+from .assist_pilot_views import _pilot
+from .founder_access import founder_authorized, get_verified_founder
 
 INBOUND = "sync_assist.pilot.communication_inbound"
 OUTBOUND_ENABLED = False
@@ -109,12 +110,14 @@ class SyncAssistWhatsAppInboundView(APIView):
             return Response({"detail": "Invalid message"}, status=400)
         if len(body) > 4000:
             return Response({"detail": "Message too long"}, status=400)
-        owner = get_user_model().objects.filter(email__iexact=PILOT_EMAIL, is_active=True).first()
+        owner = get_verified_founder()
         if owner is None:
             return Response({"detail": "Channel unavailable"}, status=503)
         # Lock the single account row to serialize concurrent webhook retries.
         with transaction.atomic():
-            get_user_model().objects.select_for_update().get(pk=owner.pk)
+            owner = get_user_model().objects.select_for_update().get(pk=owner.pk)
+            if not founder_authorized(owner):
+                return Response({"detail": "Channel unavailable"}, status=503)
             exists = AuditLog.objects.filter(actor=owner, action=INBOUND, metadata__message_sid=sid).exists()
             if not exists:
                 AuditLog.objects.create(actor=owner, action=INBOUND, metadata={

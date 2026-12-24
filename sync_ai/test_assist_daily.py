@@ -7,7 +7,8 @@ URL = "/api/v1/sync-ai/assist/pilot/daily/"
 class DailyAssistantTests(TestCase):
     def setUp(self):
         U = get_user_model()
-        self.pilot = U.objects.create_user(username="daily-pilot", email="jacoblord7@outlook.com", password="unit-test-password")
+        self.pilot = U.objects.create_user(username="daily-pilot", email="jacoblord7@outlook.com", password="unit-test-password", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.pilot.pk)))
         self.client = APIClient()
         self.client.force_authenticate(self.pilot)
 

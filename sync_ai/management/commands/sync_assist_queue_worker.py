@@ -32,10 +32,9 @@ class Command(BaseCommand):
         if options["scheduled"] and os.environ.get("SYNC_ASSIST_DURABLE_SCHEDULED_ENABLED") != "true":
             raise CommandError("Scheduled execution requires separate explicit opt-in.")
         results = run_batch(limit=limit)
-        from django.contrib.auth import get_user_model
         from user_accounts.models import AuditLog
-        from sync_ai.assist_pilot_views import PILOT_EMAIL
-        owner = get_user_model().objects.filter(email__iexact=PILOT_EMAIL, is_active=True).first()
+        from sync_ai.founder_access import get_verified_founder
+        owner = get_verified_founder()
         if owner and options["scheduled"]:
             from sync_ai.assist_followup_worker import run_due_executive_correspondence_review
             run_due_executive_correspondence_review(owner)

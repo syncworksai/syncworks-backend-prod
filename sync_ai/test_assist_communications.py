@@ -15,7 +15,8 @@ HOOK = "/api/v1/sync-ai/assist/pilot/whatsapp/inbound/"
 class SyncAssistCommunicationsTests(TestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="assist-whatsapp-owner", email="jacoblord7@outlook.com", password="pass12345")
+        self.owner = User.objects.create_user(username="assist-whatsapp-owner", email="jacoblord7@outlook.com", password="pass12345", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="assist-whatsapp-other", email="unapproved@example.com", password="pass12345")
         self.client = APIClient()
 

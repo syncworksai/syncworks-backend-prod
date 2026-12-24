@@ -8,7 +8,8 @@ BASE="/api/v1/sync-ai/assist/pilot/"
 class ChiefOfStaffLearningTests(TestCase):
     def setUp(self):
         U=get_user_model()
-        self.pilot=U.objects.create_user(username="jarvislearn",email="jacoblord7@outlook.com",password="password-test")
+        self.pilot=U.objects.create_user(username="jarvislearn",email="jacoblord7@outlook.com",password="password-test", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.pilot.pk)))
         self.other=U.objects.create_user(username="jarvisother",email="outsider@example.org",password="password-test")
         self.client=APIClient()
 

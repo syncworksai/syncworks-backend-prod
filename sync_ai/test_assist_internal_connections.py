@@ -10,7 +10,8 @@ URL = "/api/v1/sync-ai/assist/pilot/internal-connections/"
 class InternalConnectionsTests(TestCase):
     def setUp(self):
         U = get_user_model()
-        self.owner = U.objects.create_user(username="assist-owner-internal", email="jacoblord7@outlook.com", password="safe-test-123")
+        self.owner = U.objects.create_user(username="assist-owner-internal", email="jacoblord7@outlook.com", password="safe-test-123", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = U.objects.create_user(username="assist-outsider-internal", email="outside-connection@example.net", password="safe-test-123")
         self.client = APIClient()
 

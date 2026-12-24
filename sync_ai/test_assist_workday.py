@@ -13,7 +13,8 @@ BASE = "/api/v1/sync-ai/assist/pilot/workday/"
 class WorkdayPilotTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="workday-owner", email="jacoblord7@outlook.com", password="test12345")
+        self.owner = User.objects.create_user(username="workday-owner", email="jacoblord7@outlook.com", password="test12345", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="workday-other", email="not-pilot@example.com", password="test12345")
 
     def _create(self):

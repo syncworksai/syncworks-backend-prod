@@ -24,6 +24,7 @@ class TargetedWorkerTests(APITestCase):
         )
         self.owner.email_verified = True
         self.owner.save(update_fields=["email_verified"])
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.client.force_authenticate(self.owner)
         self.assertEqual(self.client.post(
             "/api/v1/sync-ai/assist/pilot/growth/prospects/",

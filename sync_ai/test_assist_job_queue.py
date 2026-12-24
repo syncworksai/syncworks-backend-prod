@@ -14,7 +14,8 @@ BASE = "/api/v1/sync-ai/assist/pilot/workday/"
 class DurableWorkdayTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="queue-pilot", email="jacoblord7@outlook.com", password="test12345")
+        self.owner = User.objects.create_user(username="queue-pilot", email="jacoblord7@outlook.com", password="test12345", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="queue-outside", email="outside@example.com", password="test12345")
         self.client.force_authenticate(self.owner)
 
@@ -412,3 +413,16 @@ class DurableWorkdayTests(APITestCase):
         self.assertEqual(self.enroll(queued_id).status_code, 200)
         self.assertIsNotNone(claim_one())
         self.assertEqual(jobs.get(goal_id=retry_id).state, SyncAssistJob.State.WAITING)
+
+    def test_worker_revalidates_verified_identity_at_execution(self):
+        from unittest.mock import patch
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from user_accounts.models import AuditLog
+        self.assertEqual(self.enroll(self.make_goal()).status_code, 201)
+        claimed = claim_one()
+        self.assertIsNotNone(claimed)
+        get_user_model().objects.filter(pk=self.owner.pk).update(email_verified=False)
+        with patch("sync_ai.assist_workday_execution.execute_one") as execute:
+            self.assertEqual(run_claimed(*claimed), "FAILED")
+            execute.assert_not_called()
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())

@@ -5,10 +5,9 @@ Only one non-network internal action per invocation; no email or external writes
 """
 import os
 
-from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 
-from sync_ai.assist_pilot_views import PILOT_EMAIL
+from sync_ai.founder_access import get_verified_founder
 from sync_ai.assist_workday_views import _snapshot
 from sync_ai.assist_workday_execution import execute_one
 
@@ -26,7 +25,7 @@ class Command(BaseCommand):
             raise CommandError("Scheduled workday execution disabled. Explicit pilot opt-in required.")
         if not options["dry_run"] and os.environ.get("SYNC_ASSIST_WORKDAY_INTERNAL_EXECUTION_ENABLED") != "true":
             raise CommandError("Internal execution disabled. Enable the pilot worker explicitly.")
-        user = get_user_model().objects.filter(email__iexact=PILOT_EMAIL, is_active=True).first()
+        user = get_verified_founder()
         if not user:
             raise CommandError("Pilot account not found.")
         goal_id = options.get("goal_id")

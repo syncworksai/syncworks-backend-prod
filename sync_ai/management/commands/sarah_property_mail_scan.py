@@ -9,12 +9,11 @@ import os
 from datetime import timedelta
 from collections import Counter
 
-from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 from user_accounts.models import AuditLog
 
-from sync_ai.assist_pilot_views import PILOT_EMAIL
+from sync_ai.founder_access import get_verified_founder
 from sync_ai.assist_multi_mailbox_views import settings, snapshot, graph
 from sync_ai.assist_property_mail_analysis import classify, SCAN_ACTION, MAX_SCAN
 
@@ -32,7 +31,7 @@ class Command(BaseCommand):
         if cfg is None:
             self.stdout.write("Sarah mailbox scan skipped: Outlook credentials unavailable on cron.")
             return
-        user = get_user_model().objects.filter(email__iexact=PILOT_EMAIL, is_active=True).first()
+        user = get_verified_founder()
         if user is None:
             self.stdout.write("Sarah mailbox scan skipped: account not available.")
             return

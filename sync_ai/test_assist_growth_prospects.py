@@ -9,7 +9,8 @@ BASE = "/api/v1/sync-ai/assist/pilot/growth/prospects/"
 class SyncAssistGrowthTests(TestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="growth-owner", email="jacoblord7@outlook.com", password="test123456")
+        self.owner = User.objects.create_user(username="growth-owner", email="jacoblord7@outlook.com", password="test123456", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="growth-other", email="unrelated@example.net", password="test123456")
         self.client = APIClient()
 
