@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from user_accounts.models import AuditLog
-from .assist_pilot_views import _pilot
+from .freelance_pilot_views import _founder_authorized
 
 ACTION = "sync_assist.team.config_updated"
 SLOTS = {
@@ -115,12 +115,12 @@ class SyncAssistTeamView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         return Response(team_snapshot(request.user))
 
     def put(self, request):
-        if not _pilot(request.user):
+        if not _founder_authorized(request.user):
             return Response({"detail": "Private pilot only."}, status=403)
         submitted = request.data.get("employees")
         if not isinstance(submitted, list) or len(submitted) != len(SLOTS):

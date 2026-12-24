@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from django.test import override_settings
 from rest_framework.test import APITestCase
@@ -13,8 +15,9 @@ URL = "/api/v1/sync-ai/assist/pilot/team/"
 class TeamConfigurationTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="team-owner", email="jacoblord7@outlook.com", password="test12345")
+        self.owner = User.objects.create_user(username="team-owner", email="jacoblord7@outlook.com", password="test12345", email_verified=True)
         self.other = User.objects.create_user(username="team-other", email="outside-team@example.org", password="test12345")
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.client.force_authenticate(self.owner)
 
     def test_defaults_and_persistence(self):
@@ -74,3 +77,28 @@ class TeamConfigurationTests(APITestCase):
         self.assertEqual(self.client.put(URL, {"employees": []}, format="json").status_code, 403)
         self.client.force_authenticate(user=None)
         self.assertIn(self.client.get(URL).status_code, [401, 403])
+
+    def assert_private_team_denied(self):
+        self.assertEqual(self.client.get(URL).status_code, 403)
+        self.assertEqual(self.client.put(URL, {"employees": []}, format="json").status_code, 403)
+        self.assertFalse(AuditLog.objects.filter(action="sync_assist.team.config_updated").exists())
+
+    def test_matching_verified_email_on_wrong_identity_is_denied(self):
+        self.other.email = self.owner.email
+        self.other.email_verified = True
+        self.other.save(update_fields=["email", "email_verified"])
+        self.client.force_authenticate(self.other)
+        self.assert_private_team_denied()
+
+    def test_unverified_or_inactive_founder_is_denied(self):
+        self.owner.email_verified = False
+        self.owner.save(update_fields=["email_verified"])
+        self.assert_private_team_denied()
+        self.owner.email_verified = True
+        self.owner.is_active = False
+        self.owner.save(update_fields=["email_verified", "is_active"])
+        self.assert_private_team_denied()
+
+    def test_unconfigured_identity_fails_closed(self):
+        with self.settings(FREELANCE_PILOT_USER_ID=""), patch.dict("os.environ", {"FREELANCE_PILOT_USER_ID": ""}):
+            self.assert_private_team_denied()
