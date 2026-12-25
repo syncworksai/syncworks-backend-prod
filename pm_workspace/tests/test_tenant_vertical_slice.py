@@ -1112,6 +1112,9 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(res.data["posted_by_month"]["2026-12"],{"tenant":"1204.00","housing":"280.00"})
 
     def test_tagged_temporary_credit_is_not_a_receipt_or_double_subtracted(self):
+        lease=self.create_active_lease()
+        lease.section8=True
+        lease.save()
         self.client.force_authenticate(self.owner)
         PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,
             packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW",template_name="Owner evidence",
@@ -1122,6 +1125,11 @@ class PMTenantVerticalSliceTests(APITestCase):
             entry_date="2026-03-01",entry_type="CREDIT",category="RENT_TENANT",amount=Decimal("200"),
             reference="OWNER-REPORTED-RENT-ADJUSTMENT-2026-03")
         url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/owner-payment-review/"
+        recon_url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/reconcile-month/"
+        preview=self.client.post(recon_url,{"month":"2026-03","contract_rent":"1000",
+            "tenant_portion":"1000","housing_portion":"0","source_note":"Verified fixture rent without assistance"},format="json",**self.owner_headers())
+        self.assertEqual(preview.status_code,200,preview.data)
+        self.assertEqual(preview.data["tenant_charge_adjustment"],"0.00")
         report=self.client.get(url,**self.owner_headers()).data["report"]
         self.assertEqual(report["posted_tenant_balance"],"800.00")
         self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")

@@ -298,13 +298,24 @@ def reconcile_monthly_rent(request, tenant_id):
     rows = list(tenant.ledger_entries.select_for_update().filter(
         entry_date__year=month.year, entry_date__month=month.month
     ).order_by("entry_date", "id"))
+    # Non-cash owner reconciliation credits and their explicit reversals reduce the account,
+    # but do not change the amount of rent originally billed for any month.
+    temporary_credit_ids=set()
+    for credit in tenant.ledger_entries.filter(workspace_id=tenant.workspace_id,entry_type="CREDIT",
+                                                category__in=("RENT","RENT_TENANT"),
+                                                reference__startswith="OWNER-REPORTED-RENT-ADJUSTMENT-"):
+        if (credit.reference==f"OWNER-REPORTED-RENT-ADJUSTMENT-{credit.entry_date:%Y-%m}"
+                and credit.payment_method!="HOUSING_AUTHORITY"):
+            temporary_credit_ids.add(credit.id)
+    temporary_reversals={f"REVERSAL-{key}" for key in temporary_credit_ids}
     categories = {"TENANT": ("RENT", "RENT_TENANT"), "HOUSING": ("RENT_HOUSING",)}
     recorded = {"TENANT": Decimal("0.00"), "HOUSING": Decimal("0.00")}
     receipts = {"TENANT": Decimal("0.00"), "HOUSING": Decimal("0.00")}
     late_fee_net = Decimal("0.00")
     for row in rows:
         bucket = "HOUSING" if row.category == "RENT_HOUSING" or row.payment_method == "HOUSING_AUTHORITY" else "TENANT"
-        if row.category in ("RENT", "RENT_TENANT", "RENT_HOUSING") and row.entry_type != PMLedgerEntry.EntryType.PAYMENT:
+        if (row.category in ("RENT", "RENT_TENANT", "RENT_HOUSING") and row.entry_type != PMLedgerEntry.EntryType.PAYMENT
+                and row.id not in temporary_credit_ids and row.reference not in temporary_reversals):
             recorded[bucket] += _signed(row)
         if row.entry_type == PMLedgerEntry.EntryType.PAYMENT:
             receipts[bucket] += row.amount
