@@ -495,3 +495,33 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         result = reopened.get(detail)
         self.assertEqual(result.status_code, 200, result.data)
         self.assertEqual(result.data["status"], Ticket.Status.PAID)
+
+
+class CustomerTicketScopeTests(APITestCase):
+    def setUp(self):
+        from user_accounts.models import Business, Ticket
+        self.customer=User.objects.create_user(username="scope-customer",email="scope-customer@example.com",role=Roles.CUSTOMER)
+        self.admin=User.objects.create_user(username="scope-admin",email="scope-admin@example.com",is_superuser=True)
+        self.other=User.objects.create_user(username="scope-other",email="scope-other@example.com",role=Roles.CUSTOMER)
+        self.business=Business.objects.create(name="Scope provider",owner=self.admin)
+        self.customer_ticket=Ticket.objects.create(customer=self.customer,work_title="Customer fixture")
+        self.admin_ticket=Ticket.objects.create(customer=self.admin,work_title="Admin fixture")
+        self.other_ticket=Ticket.objects.create(customer=self.other,assigned_business=self.business,work_title="Other fixture")
+        self.hidden=Ticket.objects.create(customer=self.admin,customer_visible=False,work_title="Internal fixture")
+
+    def personal_ids(self,user,**headers):
+        self.client.force_authenticate(user)
+        response=self.client.get("/api/v1/tickets/?scope=customer",**headers)
+        self.assertEqual(response.status_code,200)
+        return {row["id"] for row in response.data["results"]}
+
+    def test_customer_scope_is_exactly_own_visible_rows_on_account_switch(self):
+        self.assertEqual(self.personal_ids(self.customer),{self.customer_ticket.pk})
+        self.assertEqual(self.personal_ids(self.other),{self.other_ticket.pk})
+
+    def test_admin_personal_scope_never_returns_others_or_hidden_business_rows(self):
+        self.assertEqual(self.personal_ids(self.admin),{self.admin_ticket.pk})
+        self.assertEqual(self.personal_ids(self.admin,HTTP_X_BUSINESS_ID=str(self.business.pk)),{self.admin_ticket.pk})
+        response=self.client.get("/api/v1/tickets/")
+        self.assertEqual(response.status_code,200)
+        self.assertTrue({self.customer_ticket.pk,self.admin_ticket.pk,self.other_ticket.pk,self.hidden.pk}.issubset({row["id"] for row in response.data["results"]}))
