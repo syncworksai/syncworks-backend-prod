@@ -126,6 +126,9 @@ class SydneyBubbleAccessTests(APITestCase):
         return event
 
     def test_anonymous_and_unknown_deny_without_writes(self):
+        # Signup may provision settings automatically; remove test-only rows to prove this GET never creates them.
+        CustomerSettings.objects.filter(user=self.owner).delete()
+        self.billing.objects.filter(user=self.owner).delete()
         self.assertFalse(self.client.get(self.url).data["access"])
         self.assertFalse(CustomerSettings.objects.filter(user=self.owner).exists())
         self.assertFalse(self.billing.objects.filter(user=self.owner).exists())
@@ -135,13 +138,14 @@ class SydneyBubbleAccessTests(APITestCase):
 
     def test_configured_founder_access_and_no_billing_creation(self):
         from unittest.mock import patch
+        billing_before=self.billing.objects.filter(user=self.owner).count()
         with patch.dict("os.environ", {"SYNC_ASSISTANT_TEST_EMAILS":self.owner.email}):
             self.assertEqual(self.client.get(self.url).data,{"user_id":self.owner.pk,"access":True})
-        self.assertFalse(self.billing.objects.filter(user=self.owner).exists())
+        self.assertEqual(self.billing.objects.filter(user=self.owner).count(), billing_before)
 
     def test_generic_active_billing_and_forged_profile_cannot_enable_access(self):
-        CustomerSettings.objects.create(user=self.owner,finance_profile={"sync_assistant":{"plan":"EXECUTIVE"}})
-        self.billing.objects.create(user=self.owner,subscription_status="active",stripe_subscription_id="sub_other")
+        CustomerSettings.objects.update_or_create(user=self.owner,defaults={"finance_profile":{"sync_assistant":{"plan":"EXECUTIVE"}}})
+        self.billing.objects.update_or_create(user=self.owner,defaults={"subscription_status":"active","stripe_subscription_id":"sub_other"})
         self.assertFalse(self.client.get(self.url).data["access"])
 
     def test_verified_live_paid_product_and_account_isolation(self):
@@ -166,3 +170,22 @@ class SydneyBubbleAccessTests(APITestCase):
         self.receipt("evt_cancel",created=now-10,status="canceled",event_type="customer.subscription.deleted")
         self.receipt("evt_late_old",created=now-20)
         self.assertFalse(self.client.get(self.url).data["access"])
+
+    def test_signed_webhook_sets_and_revokes_evidence_only_after_verification(self):
+        from unittest.mock import patch
+        from django.utils import timezone
+        now=int(timezone.now().timestamp())
+        endpoint="/api/v1/sync-ai/assistant/billing/webhook/"
+        event={"id":"evt_verified_sydney_status","type":"customer.subscription.updated","livemode":True,"created":now-20,"data":{"object":{"id":"sub_verified_sydney","status":"active","current_period_end":now+3600,"metadata":{"user_id":str(self.owner.pk),"sync_product":"ASSISTANT","jarvis_plan":"PERSONAL","price_id":"price_verified"},"items":{"data":[{"price":{"id":"price_verified"}}]}}}}
+        with patch.dict("os.environ",{"STRIPE_JARVIS_WEBHOOK_SECRET":"whsec_test","STRIPE_JARVIS_PERSONAL_PRICE_ID":"price_verified"}), patch("sync_ai.jarvis_product_views.stripe.Webhook.construct_event") as verify:
+            verify.side_effect=ValueError("invalid signature")
+            self.assertEqual(self.client.post(endpoint,data=b"{}",content_type="application/json",HTTP_STRIPE_SIGNATURE="invalid").status_code,400)
+            self.assertFalse(self.client.get(self.url).data["access"])
+            verify.side_effect=None;verify.return_value=event
+            self.assertEqual(self.client.post(endpoint,data=b"{}",content_type="application/json",HTTP_STRIPE_SIGNATURE="verified").status_code,200)
+            self.assertTrue(self.client.get(self.url).data["access"])
+            self.assertTrue(self.client.post(endpoint,data=b"{}",content_type="application/json",HTTP_STRIPE_SIGNATURE="verified").data["duplicate"])
+            self.assertEqual(self.audit.objects.filter(actor=self.owner,action="sync_assistant.subscription.access").count(),1)
+            event["id"]="evt_verified_sydney_cancel";event["created"]=now-10;event["type"]="customer.subscription.deleted";event["data"]["object"]["status"]="canceled"
+            self.assertEqual(self.client.post(endpoint,data=b"{}",content_type="application/json",HTTP_STRIPE_SIGNATURE="verified").status_code,200)
+            self.assertFalse(self.client.get(self.url).data["access"])
