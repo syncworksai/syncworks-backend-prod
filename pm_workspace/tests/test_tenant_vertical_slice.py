@@ -1134,15 +1134,15 @@ class PMTenantVerticalSliceTests(APITestCase):
         report=self.client.get(url,**self.owner_headers()).data["report"]
         self.assertEqual(report["posted_tenant_balance"],"800.00")
         self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
-        self.assertEqual(report["pending_tenant_receipts_without_dated_transactions"],"200.00")
-        self.assertEqual(report["months"][0]["tenant_paid_already_posted"],"0")
+        self.assertEqual(Decimal(report["pending_tenant_receipts_without_dated_transactions"]),Decimal("200.00"))
+        self.assertEqual(Decimal(report["months"][0]["tenant_paid_already_posted"]),Decimal("0"))
         PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
             entry_date="2026-04-01",entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("200"),
             reference=f"REVERSAL-{credit.id}")
         report=self.client.get(url,**self.owner_headers()).data["report"]
         self.assertEqual(report["posted_tenant_balance"],"1000.00")
         self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
-        self.assertEqual(report["months"][0]["temporary_reconciliation_credit"],"0")
+        self.assertEqual(Decimal(report["months"][0]["temporary_reconciliation_credit"]),Decimal("0"))
 
     def test_duplicate_manual_rent_charge_for_may_is_rejected_clearly(self):
         self.client.force_authenticate(self.owner)
