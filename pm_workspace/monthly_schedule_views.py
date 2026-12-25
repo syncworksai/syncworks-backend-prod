@@ -54,9 +54,13 @@ def simple_monthly_rent_schedule(request,tenant_id):
         housing=_amount(row.get("mha"))
         if rent is None or rent<=0 or housing is None or housing>rent:
             return Response({"detail":f"{label}: total rent must be positive and MHA share between $0 and total rent."},status=400)
-        clean.append({"month":label,"rent":str(rent),"mha":str(housing),
+        status_label=str(row.get("status") or "PROPOSED")[:70]
+        abated=_amount(row.get("abated", housing if status_label=="ABATED_NOT_RECEIVABLE" else 0))
+        if abated is None or abated>housing:
+            return Response({"detail":f"{label}: abatement must be between $0 and the gross MHA share."},status=400)
+        clean.append({"month":label,"rent":str(rent),"mha":str(housing),"abated":str(abated),
                       "tenant":str(rent-housing),
-                      "source_status":str(row.get("status") or "PROPOSED")[:70]})
+                      "source_status":status_label})
     note=str(request.data.get("source_note") or "").strip()
     if len(note)<12 or len(note)>2000:
         return Response({"detail":"Add a source note describing the proposed monthly allocations (12–2000 characters)."},status=400)

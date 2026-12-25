@@ -1085,6 +1085,65 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(got.data["schedule"]["months"][1]["source_status"],"REQUIRES_VERIFICATION")
         self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),0)
 
+    def test_monthly_schedule_keeps_partial_abatement_out_of_tenant_share(self):
+        self.client.force_authenticate(self.owner)
+        url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/simple-schedule/"
+        payload={"source_note":"Verified gross assistance, partial agency abatement",
+                 "months":[{"month":"2026-11","rent":"1485","mha":"377","abated":"377"},
+                           {"month":"2026-12","rent":"1485","mha":"377","abated":"97"}]}
+        res=self.client.patch(url,payload,format="json",**self.owner_headers())
+        self.assertEqual(res.status_code,200,res.data)
+        self.assertEqual([x["tenant"] for x in res.data["schedule"]["months"]],["1108.00","1108.00"])
+        self.assertEqual(res.data["schedule"]["months"][1]["abated"],"97.00")
+        payload["months"][1]["abated"]="378"
+        self.assertEqual(self.client.patch(url,payload,format="json",**self.owner_headers()).status_code,400)
+        self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),0)
+
+    def test_review_monthly_posted_amounts_include_legacy_rent_and_exclude_escrow(self):
+        self.client.force_authenticate(self.owner)
+        for category,amount,method in [("RENT","704","CASH"),("RENT_TENANT","500","CASH"),
+                                       ("RENT_HOUSING","280","HOUSING_AUTHORITY"),("RENT","77","HOUSING_AUTHORITY"),
+                                       ("SECURITY_DEPOSIT","1485","CASH"),("UTILITY","30","CASH"),("LATE_FEE","50","CASH")]:
+            PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+                entry_date="2026-12-11",entry_type="PAYMENT",category=category,amount=Decimal(amount),
+                payment_method=method)
+        url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/owner-payment-review/"
+        res=self.client.get(url,**self.owner_headers())
+        self.assertEqual(res.status_code,200,res.data)
+        self.assertEqual(res.data["posted_by_month"]["2026-12"],{"tenant":"1204.00","housing":"357.00"})
+
+    def test_tagged_temporary_credit_is_not_a_receipt_or_double_subtracted(self):
+        lease=self.create_active_lease()
+        lease.section8=True
+        lease.save()
+        self.client.force_authenticate(self.owner)
+        PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,
+            packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW",template_name="Owner evidence",
+            field_data={"monthly_payment_summary":[{"month":"2026-03","reported_tenant_paid":"200"}]})
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-03-01",entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("1000"))
+        credit=PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-03-01",entry_type="CREDIT",category="RENT_TENANT",amount=Decimal("200"),
+            reference="OWNER-REPORTED-RENT-ADJUSTMENT-2026-03")
+        url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/owner-payment-review/"
+        recon_url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/reconcile-month/"
+        preview=self.client.post(recon_url,{"month":"2026-03","contract_rent":"1000",
+            "tenant_portion":"1000","housing_portion":"0","source_note":"Verified fixture rent without assistance"},format="json",**self.owner_headers())
+        self.assertEqual(preview.status_code,200,preview.data)
+        self.assertEqual(preview.data["tenant_charge_adjustment"],"0.00")
+        report=self.client.get(url,**self.owner_headers()).data["report"]
+        self.assertEqual(report["posted_tenant_balance"],"800.00")
+        self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
+        self.assertEqual(Decimal(report["pending_tenant_receipts_without_dated_transactions"]),Decimal("200.00"))
+        self.assertEqual(Decimal(report["months"][0]["tenant_paid_already_posted"]),Decimal("0"))
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-04-01",entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("200"),
+            reference=f"REVERSAL-{credit.id}")
+        report=self.client.get(url,**self.owner_headers()).data["report"]
+        self.assertEqual(report["posted_tenant_balance"],"1000.00")
+        self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
+        self.assertEqual(Decimal(report["months"][0]["temporary_reconciliation_credit"]),Decimal("0"))
+
     def test_duplicate_manual_rent_charge_for_may_is_rejected_clearly(self):
         self.client.force_authenticate(self.owner)
         PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
