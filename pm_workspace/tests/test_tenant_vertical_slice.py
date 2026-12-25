@@ -1111,6 +1111,30 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(res.status_code,200,res.data)
         self.assertEqual(res.data["posted_by_month"]["2026-12"],{"tenant":"1204.00","housing":"280.00"})
 
+    def test_tagged_temporary_credit_is_not_a_receipt_or_double_subtracted(self):
+        self.client.force_authenticate(self.owner)
+        PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,
+            packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW",template_name="Owner evidence",
+            field_data={"monthly_payment_summary":[{"month":"2026-03","reported_tenant_paid":"200"}]})
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-03-01",entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("1000"))
+        credit=PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-03-01",entry_type="CREDIT",category="RENT_TENANT",amount=Decimal("200"),
+            reference="OWNER-REPORTED-RENT-ADJUSTMENT-2026-03")
+        url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/owner-payment-review/"
+        report=self.client.get(url,**self.owner_headers()).data["report"]
+        self.assertEqual(report["posted_tenant_balance"],"800.00")
+        self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
+        self.assertEqual(report["pending_tenant_receipts_without_dated_transactions"],"200.00")
+        self.assertEqual(report["months"][0]["tenant_paid_already_posted"],"0")
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-04-01",entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("200"),
+            reference=f"REVERSAL-{credit.id}")
+        report=self.client.get(url,**self.owner_headers()).data["report"]
+        self.assertEqual(report["posted_tenant_balance"],"1000.00")
+        self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
+        self.assertEqual(report["months"][0]["temporary_reconciliation_credit"],"0")
+
     def test_duplicate_manual_rent_charge_for_may_is_rejected_clearly(self):
         self.client.force_authenticate(self.owner)
         PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,

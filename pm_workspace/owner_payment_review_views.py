@@ -1,4 +1,5 @@
 """Return provisional owner-reported monthly receipts without fabricating payment dates."""
+import re
 from decimal import Decimal
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -25,6 +26,17 @@ def owner_payment_review(request,tenant_id):
         bucket="housing" if category=="RENT_HOUSING" or receipt.payment_method=="HOUSING_AUTHORITY" else "tenant"
         amounts=receipts_by_month.setdefault(month,{"tenant":Decimal("0"),"housing":Decimal("0")})
         amounts[bucket]+=receipt.amount
+    reversed_refs={row.reference for row in all_rows if row.entry_type=="CHARGE"}
+    temporary_credits={}
+    for row in all_rows:
+        match=re.fullmatch(r"OWNER-REPORTED-RENT-ADJUSTMENT-(\d{4}-(?:0[1-9]|1[0-2]))",str(row.reference or ""))
+        if (not match or row.entry_type!="CREDIT" or row.category not in ("RENT","RENT_TENANT")
+                or row.payment_method=="HOUSING_AUTHORITY" or f"REVERSAL-{row.id}" in reversed_refs
+                or row.entry_date.strftime("%Y-%m")!=match.group(1)):
+            continue
+        month=match.group(1)
+        temporary_credits[month]=temporary_credits.get(month,Decimal("0"))+row.amount
+    temporary_credit_by_month={key:str(value) for key,value in temporary_credits.items()}
     posted_by_month={month:{key:str(value) for key,value in amounts.items()}
                      for month,amounts in receipts_by_month.items()}
     fees=sum((x.amount if x.entry_type in ("CHARGE","ADJUSTMENT") else -x.amount
@@ -34,7 +46,7 @@ def owner_payment_review(request,tenant_id):
         workspace=ws,tenant=tenant,
         packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW").order_by("-id").first()
     if not packet:
-        return Response({"report":None,"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"detail":"No owner-reported undated payments are pending review."})
+        return Response({"report":None,"posted_by_month":posted_by_month,"temporary_credit_by_month":temporary_credit_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"detail":"No owner-reported undated payments are pending review."})
     source=dict(packet.field_data or {})
     months=[]
     for row in source.get("monthly_payment_summary",[]):
@@ -44,23 +56,28 @@ def owner_payment_review(request,tenant_id):
         item["tenant_paid_already_posted"]=str(posted)
         item["tenant_payment_not_yet_posted"]=str(max(Decimal("0"),
             Decimal(str(item.get("reported_tenant_paid") or "0"))-posted)) if month!="2026-02" else "0.00"
+        temp=temporary_credits.get(month,Decimal("0"))
+        item["temporary_reconciliation_credit"]=str(temp)
+        item["uncredited_reported_amount"]=str(max(Decimal("0"),Decimal(item["tenant_payment_not_yet_posted"])-temp))
         months.append(item)
     after=[x for x in months if x.get("month")!="2026-02"]
     pending=sum((Decimal(x["tenant_payment_not_yet_posted"]) for x in after),Decimal("0"))
+    uncredited=sum((Decimal(x["uncredited_reported_amount"]) for x in after),Decimal("0"))
     posted_balance=sum((x.amount if x.entry_type in ("CHARGE","ADJUSTMENT") else -x.amount
         for x in tenant.ledger_entries.filter(workspace=ws).exclude(category="RENT_HOUSING")
          if x.category.strip().upper().replace(" ","_")!="SECURITY_DEPOSIT"
          and x.payment_method!="HOUSING_AUTHORITY"),Decimal("0"))
-    return Response({"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"report":{
+    return Response({"posted_by_month":posted_by_month,"temporary_credit_by_month":temporary_credit_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"report":{
         "months":months,"reported_by_owner":True,
         "pending_tenant_receipts_without_dated_transactions":str(pending),
         "posted_tenant_balance":str(posted_balance),
-        "provisional_tenant_balance_if_verified":str(posted_balance-pending),
+        "pending_uncredited_amount":str(uncredited),
+        "provisional_tenant_balance_if_verified":str(posted_balance-uncredited),
         "existing_late_fees":str(fees),
         "potential_additional_late_fees_unposted":source.get("max_additional_late_fees_to_review","0.00"),
         "housing_separate":source.get("mha_unreceived_from_march_to_september","0.00"),
         "security_deposit_applied":"0.00",
         "status":"RECEIPT_MATCHING_PENDING" if pending else "RECEIPTS_MATCH_LEDGER",
         "source_note":source.get("source_note",""),
-        "notice":"Pending monthly payments change only the provisional balance, not the posted ledger, until individual bank receipt dates and amounts are recorded. Existing $50 late fees remain unchanged."
+        "notice":"Undated owner-reported amounts are provisional. Explicit temporary reconciliation credits are already reflected in the posted balance, not receipts; reverse them before matching actual dated receipts. Existing fees are unchanged."
     }})
