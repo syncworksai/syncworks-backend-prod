@@ -5,6 +5,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from .billing_views import _workspace
 from .models import PMDocumentPacket, PMTenant
+from .ledger_audit_views import _allocation, _json_allocation
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
@@ -12,7 +13,9 @@ def owner_payment_review(request,tenant_id):
     ws=_workspace(request)
     tenant=PMTenant.objects.filter(workspace=ws,pk=tenant_id).first()
     if not tenant:return Response({"detail":"Tenant not found."},status=404)
-    ledger=list(tenant.ledger_entries.filter(workspace=ws,entry_type="PAYMENT").order_by("entry_date","id"))
+    all_rows=list(tenant.ledger_entries.filter(workspace=ws).order_by("entry_date","id"))
+    allocation=_json_allocation(_allocation(all_rows))
+    ledger=[row for row in all_rows if row.entry_type=="PAYMENT"]
     receipts_by_month={}
     for receipt in ledger:
         category=receipt.category.strip().upper().replace(" ","_")
@@ -31,7 +34,7 @@ def owner_payment_review(request,tenant_id):
         workspace=ws,tenant=tenant,
         packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW").order_by("-id").first()
     if not packet:
-        return Response({"report":None,"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"detail":"No owner-reported undated payments are pending review."})
+        return Response({"report":None,"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"detail":"No owner-reported undated payments are pending review."})
     source=dict(packet.field_data or {})
     months=[]
     for row in source.get("monthly_payment_summary",[]):
@@ -48,7 +51,7 @@ def owner_payment_review(request,tenant_id):
         for x in tenant.ledger_entries.filter(workspace=ws).exclude(category="RENT_HOUSING")
          if x.category.strip().upper().replace(" ","_")!="SECURITY_DEPOSIT"
          and x.payment_method!="HOUSING_AUTHORITY"),Decimal("0"))
-    return Response({"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"report":{
+    return Response({"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"report":{
         "months":months,"reported_by_owner":True,
         "pending_tenant_receipts_without_dated_transactions":str(pending),
         "posted_tenant_balance":str(posted_balance),
