@@ -1144,6 +1144,37 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(report["provisional_tenant_balance_if_verified"],"800.00")
         self.assertEqual(Decimal(report["months"][0]["temporary_reconciliation_credit"]),Decimal("0"))
 
+    def test_correct_ledger_validates_before_reversal_and_rejects_duplicate_replacement(self):
+        self.client.force_authenticate(self.owner)
+        entry=PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date="2026-03-01",entry_type="CREDIT",amount=Decimal("200.00"),category="RENT_TENANT",
+            reference="OWNER-REPORTED-RENT-ADJUSTMENT-2026-03")
+        url=f"/api/v1/pm-hub/ledger/{entry.id}/correct/"
+        correct={"correction_date":"2026-12-24","reason":"Owner confirmed actual receipt date",
+                 "replacement":{"entry_date":"2026-03-01","entry_type":"PAYMENT","amount":"200.00",
+                                "category":"RENT_TENANT","payment_method":"OTHER"}}
+        for key,value in [("amount","NaN"),("amount","-20"),("entry_type","INVALID"),("entry_date","bad"),("payment_method","INVALID")]:
+            payload={**correct,"replacement":{**correct["replacement"],key:value}}
+            result=self.client.post(url,payload,format="json",**self.owner_headers())
+            self.assertEqual(result.status_code,400,result.data)
+            self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),1)
+        result=self.client.post(url,correct,format="json",**self.owner_headers())
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.data["reversal"]["reference"],f"REVERSAL-{entry.id}")
+        self.assertTrue(result.data["replacement"]["reference"].startswith(f"CORRECTION-{entry.id}-"))
+        self.assertEqual(result.data["replacement"]["entry_type"],"PAYMENT")
+        self.assertEqual(result.data["replacement"]["entry_date"],"2026-03-01")
+        self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),3)
+        duplicate=self.client.post(url,correct,format="json",**self.owner_headers())
+        self.assertEqual(duplicate.status_code,409,duplicate.data)
+        self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),3)
+        other=User.objects.create_user(username="other-ledger-owner",email="other-ledger@example.com")
+        other_workspace=PMWorkspace.objects.create(owner=other,name="Other portfolio")
+        self.client.force_authenticate(other)
+        denied=self.client.post(url,correct,format="json",HTTP_X_PM_WORKSPACE_ID=str(other_workspace.id))
+        self.assertEqual(denied.status_code,404,denied.data)
+        self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),3)
+
     def test_duplicate_manual_rent_charge_for_may_is_rejected_clearly(self):
         self.client.force_authenticate(self.owner)
         PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
