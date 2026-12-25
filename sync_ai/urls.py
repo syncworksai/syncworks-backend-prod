@@ -54,7 +54,7 @@ from .drive_state_views import SyncAssistantDriveStateView
 from .health_views import LivenessView, ReadinessView
 from .invoice_customer_views import CustomerInvoiceCenterView, CustomerInvoiceDetailView
 from .live_operations_views import BusinessLiveOperationsView, EmployeeJobClockView, EmployeeLiveDayView
-from .jarvis_product_views import UserJarvisCheckInView, UserJarvisCheckOutView, UserJarvisCheckoutView, UserJarvisPortalView, UserJarvisProfileView, UserJarvisWebhookView, UserSyncAssistantLiveCheckoutView
+from .jarvis_product_views import UserJarvisCheckInView, UserJarvisCheckOutView, UserJarvisCheckoutView, UserJarvisPortalView, UserJarvisProfileView, UserSydneyBubbleAccessView, UserJarvisWebhookView, UserSyncAssistantLiveCheckoutView
 from .local_intelligence_views import SyncLocalIntelligenceView
 from .marketplace_views import MarketplaceAvailabilityView, MarketplaceBookView
 from .notification_views import SyncNotificationRefreshView, SyncNotificationSettingsView, SyncPushDeviceView
@@ -189,6 +189,7 @@ urlpatterns = [
     path("professional/business/appointments/", BusinessProfessionalAppointmentsView.as_view(), name="professional-business-appointments"),
     path("professional/customer/appointments/", CustomerProfessionalAppointmentsView.as_view(), name="professional-customer-appointments"),
     path("professional/customer/appointments/<int:appointment_id>/respond/", CustomerProfessionalAppointmentResponseView.as_view(), name="professional-customer-appointment-respond"),
+    path("assistant/launcher-access/", UserSydneyBubbleAccessView.as_view(), name="sync-assistant-launcher-access"),
     path("assistant/profile/", UserJarvisProfileView.as_view(), name="sync-assistant-profile"),
     path("assistant/scheduling-preferences/", SydneySchedulingPreferencesView.as_view(), name="sydney-scheduling-preferences"),
     path("assistant/calendar-preview/", SydneyCalendarPreviewView.as_view(), name="sydney-calendar-preview"),

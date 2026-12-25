@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 from user_accounts.models import AuditLog, User, UserBillingProfile
 from user_accounts.stripe_webhook_events import claim_stripe_event, mark_stripe_event_failed, mark_stripe_event_processed
 
+from .sydney_bubble_access import has_sydney_bubble_access, record_subscription_evidence
 from .jarvis_product import is_test_access, live_access, load_profile, product_payload, save_profile
 
 PRICE_ENV = {
@@ -27,6 +28,13 @@ def _frontend():
 
 def _stripe_secret():
     return (os.getenv("STRIPE_SECRET_KEY") or "").strip()
+
+
+class UserSydneyBubbleAccessView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response({"user_id": request.user.pk, "access": has_sydney_bubble_access(request.user)})
 
 
 class UserJarvisProfileView(APIView):
@@ -188,6 +196,9 @@ class UserJarvisWebhookView(APIView):
                 if period_end:
                     billing.subscription_current_period_end = datetime.fromtimestamp(period_end, tz=dt_timezone.utc)
                 billing.save()
+                plan = str(metadata.get("jarvis_plan") or "").upper()
+                expected_price = (os.getenv(PRICE_ENV[plan]) or "").strip() if plan in PRICE_ENV else ""
+                record_subscription_evidence(event, user, expected_price)
                 handled = True
 
             mark_stripe_event_processed(ledger, ignored=not handled)

@@ -98,3 +98,71 @@ class UserJarvisProductTests(APITestCase):
         self.assertFalse(response.data["news"]["available"])
         self.assertIn("recommended_next", response.data)
         self.assertIn("briefing_sections", response.data)
+
+class SydneyBubbleAccessTests(APITestCase):
+    url = "/api/v1/sync-ai/assistant/launcher-access/"
+
+    def setUp(self):
+        from user_accounts.models import AuditLog, UserBillingProfile
+        self.owner = User.objects.create_user(username="bubble-owner", email="bubble-owner@example.com")
+        self.other = User.objects.create_user(username="bubble-other", email="bubble-other@example.com")
+        self.client.force_authenticate(self.owner)
+        self.audit = AuditLog
+        self.billing = UserBillingProfile
+
+    def receipt(self, eid, *, user=None, status="active", period=None, created=None, product="ASSISTANT", price="price_sydney", livemode=True, processed=True, event_type="customer.subscription.updated"):
+        from django.utils import timezone
+        from sync_ai.sydney_bubble_access import record_subscription_evidence
+        from user_accounts.models.stripe_webhook_event import StripeWebhookEvent
+        user = user or self.owner
+        now = int(timezone.now().timestamp())
+        event = {"id": eid, "created": created or now-10, "type": event_type, "livemode": livemode, "data":{"object":{
+            "id":"sub_"+str(user.pk), "status":status, "current_period_end":period if period is not None else now+3600,
+            "metadata":{"sync_product":product,"user_id":str(user.pk),"jarvis_plan":"PERSONAL","price_id":"price_sydney"},
+            "items":{"data":[{"price":{"id":price}}]},
+        }}}
+        StripeWebhookEvent.objects.get_or_create(stripe_event_id=eid,defaults={"endpoint":"sync_assistant","event_type":event_type,"livemode":livemode,"status":StripeWebhookEvent.Status.PROCESSED if processed else StripeWebhookEvent.Status.FAILED})
+        record_subscription_evidence(event,user,"price_sydney")
+        return event
+
+    def test_anonymous_and_unknown_deny_without_writes(self):
+        self.assertFalse(self.client.get(self.url).data["access"])
+        self.assertFalse(CustomerSettings.objects.filter(user=self.owner).exists())
+        self.assertFalse(self.billing.objects.filter(user=self.owner).exists())
+        self.assertFalse(self.audit.objects.filter(actor=self.owner).exists())
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get(self.url).status_code,401)
+
+    def test_configured_founder_access_and_no_billing_creation(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"SYNC_ASSISTANT_TEST_EMAILS":self.owner.email}):
+            self.assertEqual(self.client.get(self.url).data,{"user_id":self.owner.pk,"access":True})
+        self.assertFalse(self.billing.objects.filter(user=self.owner).exists())
+
+    def test_generic_active_billing_and_forged_profile_cannot_enable_access(self):
+        CustomerSettings.objects.create(user=self.owner,finance_profile={"sync_assistant":{"plan":"EXECUTIVE"}})
+        self.billing.objects.create(user=self.owner,subscription_status="active",stripe_subscription_id="sub_other")
+        self.assertFalse(self.client.get(self.url).data["access"])
+
+    def test_verified_live_paid_product_and_account_isolation(self):
+        self.receipt("evt_access_owner")
+        self.receipt("evt_access_owner")  # idempotency
+        self.assertEqual(self.audit.objects.filter(actor=self.owner,action="sync_assistant.subscription.access").count(),1)
+        self.assertTrue(self.client.get(self.url).data["access"])
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(self.url).data,{"user_id":self.other.pk,"access":False})
+
+    def test_unrelated_wrong_price_test_mode_failed_trial_and_expired_deny(self):
+        from django.utils import timezone
+        for idx,kw in enumerate([{"product":"SBO"},{"price":"price_other"},{"livemode":False},{"processed":False},{"status":"trialing"},{"period":int(timezone.now().timestamp())-1}]):
+            self.receipt("evt_denied_"+str(idx),**kw)
+            self.assertFalse(self.client.get(self.url).data["access"])
+
+    def test_cancellation_and_out_of_order_replay_do_not_restore_access(self):
+        from django.utils import timezone
+        now=int(timezone.now().timestamp())
+        self.receipt("evt_before_cancel",created=now-30)
+        self.assertTrue(self.client.get(self.url).data["access"])
+        self.receipt("evt_cancel",created=now-10,status="canceled",event_type="customer.subscription.deleted")
+        self.receipt("evt_late_old",created=now-20)
+        self.assertFalse(self.client.get(self.url).data["access"])
