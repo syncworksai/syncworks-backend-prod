@@ -173,9 +173,10 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
     authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, invoice_id: int):
         stripe.api_key = settings.STRIPE_SECRET_KEY
-        invoice = get_object_or_404(Invoice.objects.select_related("ticket", "ticket__customer"), id=invoice_id)
+        invoice = get_object_or_404(Invoice.objects.select_for_update(of=("self",)).select_related("ticket", "ticket__customer"), id=invoice_id)
 
         if not _user_can_pay_invoice(request.user, invoice):
             return Response({"detail": "Not allowed."}, status=status.HTTP_403_FORBIDDEN)
@@ -191,10 +192,22 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
         if amount_cents <= 0:
             return Response({"detail": "No balance remains on this invoice."}, status=status.HTTP_400_BAD_REQUEST)
 
+        if invoice.stripe_checkout_session_id:
+            try:
+                existing = stripe.checkout.Session.retrieve(invoice.stripe_checkout_session_id)
+            except Exception:
+                return Response({"detail": "Existing checkout could not be verified. Please retry."}, status=503)
+            if existing.status == "open" and existing.url and existing.amount_total == amount_cents and existing.currency == "usd":
+                return Response({"checkout_url": existing.url, "session_id": existing.id,
+                                 "invoice_id": invoice.id, "amount_due": str(balance)})
+            if existing.status != "expired":
+                return Response({"detail": "Existing checkout must be resolved before starting another."}, status=409)
+
         title = (invoice.title or "").strip() or f"Invoice #{invoice.id}"
         notes = (invoice.notes or "").strip()
         try:
             session = stripe.checkout.Session.create(
+                idempotency_key=f"invoice-checkout-{invoice.id}-{amount_cents}-{invoice.stripe_checkout_session_id or 'initial'}",
                 mode="payment",
                 success_url=_build_success_url(invoice.id),
                 cancel_url=_build_cancel_url(invoice.id),
@@ -272,6 +285,13 @@ class InvoicePaymentWebhookAPIView(APIView):
                     invoice = _resolve_invoice_from_checkout_session(data_object)
                     if invoice is None:
                         return Response({"ok": True, "ignored": "invoice_not_found"})
+                    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+                    if invoice.status != INVOICE_STATUS_SENT:
+                        return Response({"ok": True, "ignored": "invoice_not_payable"})
+                    if data_object.get("id") != invoice.stripe_checkout_session_id or not invoice.stripe_checkout_session_id:
+                        return Response({"ok": True, "ignored": "session_mismatch"})
+                    if data_object.get("currency") != "usd" or data_object.get("amount_total") != _money_to_cents(_invoice_balance(invoice)):
+                        return Response({"ok": True, "ignored": "amount_or_currency_mismatch"})
                     payment_intent_id = data_object.get("payment_intent") or ""
                     changed_fields = []
                     session_id = data_object.get("id") or ""
@@ -291,6 +311,22 @@ class InvoicePaymentWebhookAPIView(APIView):
                     invoice = _resolve_invoice_from_payment_intent(data_object)
                     if invoice is None:
                         return Response({"ok": True, "ignored": "invoice_not_found"})
+                    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+                    if invoice.status != INVOICE_STATUS_SENT:
+                        return Response({"ok": True, "ignored": "invoice_not_payable"})
+                    intent_id = data_object.get("id") or ""
+                    if not intent_id or not invoice.stripe_checkout_session_id:
+                        return Response({"ok": True, "ignored": "intent_mismatch"})
+                    if intent_id != invoice.stripe_payment_intent_id:
+                        # Stripe can deliver the intent before checkout.session.completed.
+                        # Bind only to the current provider-confirmed checkout session.
+                        session = stripe.checkout.Session.retrieve(invoice.stripe_checkout_session_id)
+                        if session.id != invoice.stripe_checkout_session_id or session.payment_intent != intent_id:
+                            return Response({"ok": True, "ignored": "intent_mismatch"})
+                        if session.currency != "usd" or session.amount_total != _money_to_cents(_invoice_balance(invoice)):
+                            return Response({"ok": True, "ignored": "amount_or_currency_mismatch"})
+                    if data_object.get("currency") != "usd" or data_object.get("amount_received") != _money_to_cents(_invoice_balance(invoice)):
+                        return Response({"ok": True, "ignored": "amount_or_currency_mismatch"})
                     _mark_invoice_and_ticket_paid(
                         invoice,
                         payment_intent_id=data_object.get("id") or "",

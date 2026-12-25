@@ -7,7 +7,8 @@ from user_accounts.models import AuditLog
 class GrowthCampaignAndOperationsTests(TestCase):
     def setUp(self):
         U = get_user_model()
-        self.owner = U.objects.create_user(username="campaign-owner", email="jacoblord7@outlook.com", password="test123456")
+        self.owner = U.objects.create_user(username="campaign-owner", email="jacoblord7@outlook.com", password="test123456", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = U.objects.create_user(username="campaign-other", email="someoneelse@example.net", password="test123456")
         self.client = APIClient()
         self.base = "/api/v1/sync-ai/assist/pilot/"

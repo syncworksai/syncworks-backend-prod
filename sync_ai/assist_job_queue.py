@@ -100,10 +100,13 @@ def _lock_candidates(qs):
     return qs.select_for_update()
 
 
-def claim_one():
+def claim_one(*, owner_id=None):
     now = timezone.now()
     with transaction.atomic():
-        stale = _lock_candidates(SyncAssistJob.objects.filter(
+        scoped = SyncAssistJob.objects.all()
+        if owner_id is not None:
+            scoped = scoped.filter(owner_id=owner_id)
+        stale = _lock_candidates(scoped.filter(
             Q(lease_expires_at__lte=now) | Q(lease_expires_at__isnull=True) | Q(lease_token__isnull=True),
             state=SyncAssistJob.State.RUNNING,
         ).order_by("created_at")).first()
@@ -115,7 +118,7 @@ def claim_one():
             stale.lease_expires_at = None
             stale.last_error = "Worker lease expired; job needs re-evaluation."
             stale.save()
-        candidates = SyncAssistJob.objects.filter(
+        candidates = scoped.filter(
             state__in=[SyncAssistJob.State.QUEUED, SyncAssistJob.State.RETRY],
             next_run_at__lte=now,
         ).order_by("next_run_at", "created_at")
@@ -192,10 +195,10 @@ def run_claimed(job_id, token):
         return fresh.state
 
 
-def run_batch(limit=1):
+def run_batch(limit=1, *, owner_id=None):
     results = []
     for _ in range(min(MAX_BATCH, max(0, int(limit)))):
-        claimed = claim_one()
+        claimed = claim_one(owner_id=owner_id)
         if claimed is None:
             break
         results.append(run_claimed(*claimed))

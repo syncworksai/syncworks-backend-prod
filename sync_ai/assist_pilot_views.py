@@ -17,16 +17,13 @@ from rest_framework.views import APIView
 
 from user_accounts.models import AuditLog
 
-PILOT_EMAIL = "jacoblord7@outlook.com"
+from .founder_access import PILOT_EMAIL, founder_authorized as _pilot
+
 CREATED = "sync_assist.pilot.task_created"
 APPROVED = "sync_assist.pilot.task_approved"
 REJECTED = "sync_assist.pilot.task_rejected"
 KINDS = {"LEAD_FOLLOW_UP", "TICKET_REVIEW", "INVOICE_REMINDER", "GENERAL"}
 MAX_ITEMS = 100
-
-
-def _pilot(user):
-    return bool(user and user.is_authenticated and (user.email or "").strip().lower() == PILOT_EMAIL)
 
 
 def _events(user):

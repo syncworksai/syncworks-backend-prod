@@ -14,7 +14,8 @@ BASE = "/api/v1/sync-ai/assist/pilot/"
 class SyncAssistPilotTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="assist-pilot", email="jacoblord7@outlook.com", password="pass12345")
+        self.owner = User.objects.create_user(username="assist-pilot", email="jacoblord7@outlook.com", password="pass12345", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="assist-outsider", email="elsewhere@example.com", password="pass12345")
 
     def test_only_authenticated_pilot_can_access(self):
@@ -82,3 +83,36 @@ class SyncAssistPilotTests(APITestCase):
         self.assertTrue(data["background_worker_enabled"])
         self.assertEqual(data["last_discovery_scan"]["run_source"], "scheduled")
         self.assertFalse(data["execution_enabled"])
+
+    def test_verified_same_email_wrong_id_denied_across_pilot_surfaces(self):
+        self.other.email = self.owner.email
+        self.other.email_verified = True
+        self.other.save(update_fields=["email", "email_verified"])
+        self.client.force_authenticate(self.other)
+        before = AuditLog.objects.count()
+        for path in ("", "team/", "budget/", "workday/", "workday/jobs/", "assignments/", "chief/brief/", "outlook/status/", "mailboxes/"):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(BASE + path).status_code, 403)
+        self.assertEqual(self.client.post(BASE + "scan/").status_code, 403)
+        self.assertEqual(self.client.post(BASE + "assignments/", {}, format="json").status_code, 403)
+        self.assertEqual(AuditLog.objects.count(), before)
+        from sync_ai.founder_access import get_verified_founder
+        self.assertEqual(get_verified_founder().pk, self.owner.pk)
+        self.client.force_authenticate(self.owner)
+        self.assertEqual(self.client.get(BASE + "team/").data["pilot_entitlement"], "FREE_TEST_ACCOUNT")
+
+    def test_missing_unverified_and_inactive_identity_fail_closed(self):
+        from unittest.mock import patch
+        from sync_ai.founder_access import get_verified_founder
+        self.client.force_authenticate(self.owner)
+        with self.settings(FREELANCE_PILOT_USER_ID=""), patch.dict("os.environ", {"FREELANCE_PILOT_USER_ID": ""}):
+            self.assertEqual(self.client.get(BASE).status_code, 403)
+            self.assertIsNone(get_verified_founder())
+        for field in ("email_verified", "is_active"):
+            setattr(self.owner, field, False)
+            self.owner.save(update_fields=[field])
+            self.client.force_authenticate(self.owner)
+            self.assertEqual(self.client.get(BASE + "workday/jobs/").status_code, 403)
+            self.assertIsNone(get_verified_founder())
+            setattr(self.owner, field, True)
+            self.owner.save(update_fields=[field])

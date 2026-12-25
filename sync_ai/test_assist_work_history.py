@@ -14,7 +14,8 @@ HISTORY = BASE + "history/"
 class WorkHistoryTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="history-founder", email="jacoblord7@outlook.com", password="test12345")
+        self.owner = User.objects.create_user(username="history-founder", email="jacoblord7@outlook.com", password="test12345", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="history-stranger", email="stranger@example.net", password="test12345")
         self.client.force_authenticate(self.owner)
 

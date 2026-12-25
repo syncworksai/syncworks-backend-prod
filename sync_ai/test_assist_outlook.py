@@ -10,7 +10,8 @@ BASE="/api/v1/sync-ai/assist/pilot/outlook/"
 class OutlookPilotTests(TestCase):
     def setUp(self):
         U=get_user_model()
-        self.pilot=U.objects.create_user(username="outlookpilot",email="jacoblord7@outlook.com",password="examplepassword")
+        self.pilot=U.objects.create_user(username="outlookpilot",email="jacoblord7@outlook.com",password="examplepassword", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.pilot.pk)))
         self.other=U.objects.create_user(username="outlookother",email="external-user@example.org",password="examplepassword")
         self.client=APIClient()
 

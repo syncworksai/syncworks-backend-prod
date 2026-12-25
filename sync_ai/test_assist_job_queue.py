@@ -14,7 +14,8 @@ BASE = "/api/v1/sync-ai/assist/pilot/workday/"
 class DurableWorkdayTests(APITestCase):
     def setUp(self):
         User = get_user_model()
-        self.owner = User.objects.create_user(username="queue-pilot", email="jacoblord7@outlook.com", password="test12345")
+        self.owner = User.objects.create_user(username="queue-pilot", email="jacoblord7@outlook.com", password="test12345", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(username="queue-outside", email="outside@example.com", password="test12345")
         self.client.force_authenticate(self.owner)
 
@@ -412,3 +413,42 @@ class DurableWorkdayTests(APITestCase):
         self.assertEqual(self.enroll(queued_id).status_code, 200)
         self.assertIsNotNone(claim_one())
         self.assertEqual(jobs.get(goal_id=retry_id).state, SyncAssistJob.State.WAITING)
+
+    def test_worker_revalidates_verified_identity_at_execution(self):
+        from unittest.mock import patch
+        from sync_ai.assist_job_queue import claim_one, run_claimed
+        from user_accounts.models import AuditLog
+        self.assertEqual(self.enroll(self.make_goal()).status_code, 201)
+        claimed = claim_one()
+        self.assertIsNotNone(claimed)
+        get_user_model().objects.filter(pk=self.owner.pk).update(email_verified=False)
+        with patch("sync_ai.assist_workday_execution.execute_one") as execute:
+            self.assertEqual(run_claimed(*claimed), "FAILED")
+            execute.assert_not_called()
+        self.assertFalse(AuditLog.objects.filter(actor=self.owner, action="sync_assist.workday.worker_receipt").exists())
+
+    def test_worker_command_does_not_claim_jobs_with_missing_identity_pin(self):
+        from io import StringIO
+        from unittest.mock import patch
+        from django.core.management import call_command, CommandError
+        self.assertEqual(self.enroll(self.make_goal()).status_code, 201)
+        before = list(SyncAssistJob.objects.values())
+        with self.settings(FREELANCE_PILOT_USER_ID=""), patch.dict("os.environ", {
+            "FREELANCE_PILOT_USER_ID": "", "SYNC_ASSIST_DURABLE_WORKER_ENABLED": "true",
+        }):
+            with self.assertRaises(CommandError):
+                call_command("sync_assist_queue_worker", "--once", stdout=StringIO())
+        self.assertEqual(list(SyncAssistJob.objects.values()), before)
+
+    def test_worker_command_only_claims_pinned_founder_jobs(self):
+        from io import StringIO
+        from uuid import uuid4
+        from unittest.mock import patch
+        from django.core.management import call_command
+        other_job = SyncAssistJob.objects.create(owner=self.other, goal_id=uuid4())
+        self.assertEqual(self.enroll(self.make_goal()).status_code, 201)
+        before = SyncAssistJob.objects.filter(pk=other_job.pk).values().get()
+        with patch.dict("os.environ", {"SYNC_ASSIST_DURABLE_WORKER_ENABLED": "true"}):
+            call_command("sync_assist_queue_worker", "--once", "--max-jobs", "2", stdout=StringIO())
+        self.assertEqual(SyncAssistJob.objects.filter(pk=other_job.pk).values().get(), before)
+        self.assertEqual(SyncAssistJob.objects.get(owner=self.owner).state, SyncAssistJob.State.WAITING)

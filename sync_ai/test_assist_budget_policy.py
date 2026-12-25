@@ -64,7 +64,8 @@ class BudgetApiTests(APITestCase):
     def setUp(self):
         User = get_user_model()
         self.owner = User.objects.create_user(
-            username="cost-pilot", email="jacoblord7@outlook.com", password="testpass123")
+            username="cost-pilot", email="jacoblord7@outlook.com", password="testpass123", email_verified=True)
+        self.enterContext(self.settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)))
         self.other = User.objects.create_user(
             username="cost-non-pilot", email="not-pilot@example.com", password="testpass123")
 

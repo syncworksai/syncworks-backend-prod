@@ -14,7 +14,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from user_accounts.models import AuditLog, Business, Invoice, PMRentCharge, PMWorkOrder, ServiceRequest, Ticket
-from .assist_pilot_views import CREATED, PILOT_EMAIL
+from .assist_pilot_views import CREATED
+from .founder_access import founder_authorized, get_verified_founder
 
 SCAN = "sync_assist.pilot.discovery_scan"
 MAX_NEW_PER_RUN = 10
@@ -108,7 +109,7 @@ def _candidates(user):
 def discover_pilot_tasks(*, dry_run=False, run_source="manual"):
     if run_source not in {"manual", "scheduled"}:
         raise ValueError("Unsupported scan source")
-    user = get_user_model().objects.filter(email__iexact=PILOT_EMAIL, is_active=True).first()
+    user = get_verified_founder()
     if not user:
         return {"pilot_found": False, "created": 0, "reason": "Pilot account absent"}
     candidates, counts = _candidates(user)
@@ -116,7 +117,9 @@ def discover_pilot_tasks(*, dry_run=False, run_source="manual"):
         return {"pilot_found": True, "dry_run": True, "candidates": len(candidates), "checked": counts, "created": 0}
     with transaction.atomic():
         # Serialize scans for this user across concurrent worker processes.
-        get_user_model().objects.select_for_update().get(pk=user.pk)
+        user = get_user_model().objects.select_for_update().get(pk=user.pk)
+        if not founder_authorized(user):
+            return {"pilot_found": False, "created": 0, "reason": "Pilot identity no longer authorized"}
         prior = AuditLog.objects.filter(actor=user, action=CREATED)
         existing = {str(x) for x in prior.values_list("metadata__source_key", flat=True) if x}
         auto_total = prior.filter(metadata__origin="discovery").count()

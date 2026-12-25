@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 import json
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import DatabaseError
 from django.core.validators import validate_email
 
 from rest_framework import serializers
@@ -868,6 +869,9 @@ class TicketSerializer(serializers.ModelSerializer):
                     return None
 
             return InvoiceSerializer(inv).data
+        except DatabaseError:
+            # Do not conceal a failed SQL statement inside a write transaction.
+            raise
         except Exception:
             return None
 

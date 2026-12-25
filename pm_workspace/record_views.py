@@ -259,7 +259,7 @@ def inbox_reply(request, conversation_id):
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def tenant_portal_communications(request):
-    tenant = PMTenant.objects.filter(user=request.user).order_by("-updated_at").first()
+    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED).order_by("-updated_at").first()
     if not tenant:
         return Response({"detail": "No tenant profile is connected to this account."}, status=status.HTTP_404_NOT_FOUND)
     occupancy = PMOccupancy.objects.filter(tenant=tenant, status__in=[PMOccupancy.Status.ACTIVE, PMOccupancy.Status.NOTICE_GIVEN]).select_related("property", "unit").first()

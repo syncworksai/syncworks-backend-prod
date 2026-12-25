@@ -1,3 +1,4 @@
+from django.test import TransactionTestCase
 from rest_framework.test import APITestCase
 from rest_framework.authtoken.models import Token
 from user_accounts.models import User, ServiceCategory
@@ -146,3 +147,351 @@ class TestTicketFlow(APITestCase):
         self.assertFalse(ServiceRequest.objects.filter(customer=self.customer).exists())
         self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
         self.assertFalse(TicketMessage.objects.filter(sender=self.customer).exists())
+
+
+    def test_keyed_request_replays_original_ticket_and_rejects_changed_content(self):
+        from uuid import uuid4
+        from user_accounts.models import ServiceRequest, Ticket
+        key = str(uuid4())
+        payload = {"category": self.cat.id, "title": "Synthetic retry"}
+        def submit(data, token=key):
+            return self.client.post("/api/v1/service-requests/", data, format="json", HTTP_IDEMPOTENCY_KEY=token)
+        first = submit(payload)
+        self.assertEqual(first.status_code, 201)
+        replay = submit(payload)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.data["ticket_id"], first.data["ticket_id"])
+        self.assertEqual(submit({**payload, "title": "Changed"}).status_code, 409)
+        self.assertEqual(ServiceRequest.objects.filter(customer=self.customer).count(), 1)
+        self.assertEqual(Ticket.objects.filter(customer=self.customer).count(), 1)
+        self.assertEqual(submit(payload, str(uuid4())).status_code, 201)
+
+    def test_keyed_request_is_customer_scoped_and_invalid_key_rejected(self):
+        from uuid import uuid4
+        from user_accounts.models import Ticket
+        key = str(uuid4())
+        payload = {"category": self.cat.id, "title": "Synthetic scoped retry"}
+        def submit(token):
+            return self.client.post("/api/v1/service-requests/", payload, format="json", HTTP_IDEMPOTENCY_KEY=token)
+        self.assertEqual(submit("bad-key").status_code, 400)
+        first = submit(key)
+        self.assertEqual(first.status_code, 201)
+        second_user = User.objects.create_user(username="retry-other@example.com", email="retry-other@example.com", password="SyntheticPassword123!", role=Roles.CUSTOMER)
+        token = Token.objects.create(user=second_user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        second = submit(key)
+        self.assertEqual(second.status_code, 201)
+        self.assertNotEqual(first.data["ticket_id"], second.data["ticket_id"])
+        self.assertEqual(Ticket.objects.filter(customer=second_user).count(), 1)
+
+    def test_deleted_request_does_not_recreate_on_keyed_retry(self):
+        from uuid import uuid4
+        from user_accounts.models import ServiceRequest, Ticket
+        key = str(uuid4())
+        payload = {"category": self.cat.id, "title": "Synthetic deleted request"}
+        def submit():
+            return self.client.post("/api/v1/service-requests/", payload, format="json", HTTP_IDEMPOTENCY_KEY=key)
+        self.assertEqual(submit().status_code, 201)
+        ServiceRequest.objects.filter(customer=self.customer).delete()
+        self.assertEqual(submit().status_code, 409)
+        self.assertFalse(Ticket.objects.filter(customer=self.customer).exists())
+
+
+    def test_direct_request_acceptance_persists_in_only_selected_dashboard(self):
+        from rest_framework.test import APIClient
+        from user_accounts.models import Business, Ticket
+
+        owner = User.objects.create_user(username="pilot-scope-owner", role=Roles.SBO)
+        other_owner = User.objects.create_user(username="pilot-scope-other", role=Roles.SBO)
+        default = Business.objects.create(name="Synthetic default", owner=owner, is_active=True)
+        target = Business.objects.create(name="Synthetic target", owner=owner, is_active=True)
+        unrelated = Business.objects.create(name="Synthetic unrelated", owner=other_owner, is_active=True)
+        created = self.client.post("/api/v1/service-requests/", {
+            "category": self.cat.id, "title": "Synthetic direct scope request",
+            "target_business": target.pk,
+        }, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        ticket_id = created.data["ticket_id"]
+        detail = f"/api/v1/tickets/{ticket_id}/"
+        scope = {"HTTP_X_BUSINESS_ID": str(target.pk)}
+        provider = APIClient()
+        provider.force_authenticate(owner)
+        before = provider.get("/api/v1/tickets/my/", **scope)
+        self.assertEqual(before.status_code, 200, before.data)
+        self.assertIn(ticket_id, [row["id"] for row in before.data])
+        result = provider.post(detail + "accept/", {}, format="json", **scope)
+        self.assertEqual(result.status_code, 200, result.data)
+        fresh = APIClient()
+        fresh.force_authenticate(owner)
+        after = fresh.get("/api/v1/tickets/my/", **scope)
+        self.assertEqual(after.status_code, 200, after.data)
+        ticket_row = next(row for row in after.data if row["id"] == ticket_id)
+        self.assertEqual(ticket_row["status"], Ticket.Status.ACCEPTED)
+        normal_list = fresh.get("/api/v1/tickets/?archived=false", **scope)
+        self.assertEqual(normal_list.status_code, 200, normal_list.data)
+        rows = normal_list.data.get("results", []) if isinstance(normal_list.data, dict) else normal_list.data
+        self.assertIn(ticket_id, [row["id"] for row in rows])
+        wrong = fresh.get("/api/v1/tickets/my/", HTTP_X_BUSINESS_ID=str(default.pk))
+        self.assertEqual(wrong.status_code, 200, wrong.data)
+        self.assertNotIn(ticket_id, [row["id"] for row in wrong.data])
+        for invalid in (str(unrelated.pk), "bad"):
+            # Middleware can reject malformed header values with 400
+            # before the view's explicit-scope guard returns 403.
+            expected = (400, 403) if invalid == "bad" else (403,)
+            self.assertIn(fresh.get("/api/v1/tickets/my/", HTTP_X_BUSINESS_ID=invalid).status_code, expected)
+            self.assertIn(fresh.get(detail, HTTP_X_BUSINESS_ID=invalid).status_code, expected)
+        self.assertEqual(fresh.get("/api/v1/tickets/?business_id=bad").status_code, 403)
+        outsider = APIClient()
+        outsider.force_authenticate(other_owner)
+        self.assertIn(outsider.get(detail, HTTP_X_BUSINESS_ID=str(unrelated.pk)).status_code, (403, 404))
+        customer = APIClient()
+        customer.force_authenticate(self.customer)
+        reopened = customer.get(detail)
+        self.assertEqual(reopened.status_code, 200, reopened.data)
+        self.assertEqual(reopened.data["status"], Ticket.Status.ACCEPTED)
+        ticket = Ticket.objects.get(pk=ticket_id)
+        self.assertEqual(ticket.assigned_business_id, target.pk)
+
+
+class TestConcurrentServiceRequestSubmission(TransactionTestCase):
+    """Exercise real independent PostgreSQL transactions rather than SQLite locks."""
+
+    def test_two_simultaneous_requests_share_one_ticket(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from uuid import uuid4
+        from django.db import connection, connections
+        from rest_framework.test import APIClient
+        from user_accounts.models import ServiceRequest, Ticket
+        from user_accounts.models.service_requests import ServiceRequestSubmission
+
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row locking is required")
+
+        customer = User.objects.create_user(
+            username="parallel-customer@example.com",
+            email="parallel-customer@example.com",
+            password="SyntheticPassword123!",
+            role=Roles.CUSTOMER,
+        )
+        token = Token.objects.create(user=customer)
+        category = ServiceCategory.objects.create(key="parallel-plumbing", name="Parallel plumbing")
+        key = str(uuid4())
+        barrier = Barrier(2)
+
+        def submit():
+            try:
+                client = APIClient()
+                client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+                barrier.wait(timeout=10)
+                response = client.post(
+                    "/api/v1/service-requests/",
+                    {"category": category.id, "title": "Synthetic parallel submission"},
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY=key,
+                )
+                return response.status_code, response.data.get("ticket_id")
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit) for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+
+        self.assertEqual(sorted(status for status, _ in results), [200, 201])
+        self.assertIsNotNone(results[0][1])
+        self.assertEqual(results[0][1], results[1][1])
+        self.assertEqual(ServiceRequest.objects.filter(customer=customer).count(), 1)
+        self.assertEqual(Ticket.objects.filter(customer=customer).count(), 1)
+        self.assertEqual(ServiceRequestSubmission.objects.filter(customer=customer).count(), 1)
+
+
+class TestPilotMarketplaceClaim(TransactionTestCase):
+    """One customer request, two eligible providers, one winning claim."""
+
+    def test_competing_providers_claim_one_customer_request(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from django.db import connection, connections
+        from rest_framework.test import APIClient
+        from user_accounts.models import Business, Ticket
+
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL row locking is required")
+        customer = User.objects.create_user(username="pilot-claim-customer", role=Roles.CUSTOMER)
+        category = ServiceCategory.objects.create(key="pilot-claim-service", name="Pilot claim service")
+        providers = []
+        for i in range(2):
+            owner = User.objects.create_user(username=f"pilot-claim-owner-{i}", role=Roles.SBO)
+            business = Business.objects.create(owner=owner, name=f"Pilot provider {i}", is_active=True,
+                accepts_marketplace_tickets=True, base_zip="36117", state="AL", service_radius_miles=25)
+            business.services_offered.add(category)
+            providers.append((owner, business))
+        client = APIClient()
+        client.force_authenticate(customer)
+        response = client.post("/api/v1/service-requests/", {
+            "category": category.id, "title": "Synthetic pilot claim",
+            "service_zip": "36117", "is_marketplace": True,
+        }, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        ticket_id = response.data["ticket_id"]
+        url = f"/api/v1/tickets/{ticket_id}/accept/"
+        self.assertEqual(client.post(url, {}, format="json").status_code, 403)
+        barrier = Barrier(2)
+
+        def claim(provider):
+            owner, business = provider
+            try:
+                api = APIClient()
+                api.force_authenticate(owner)
+                barrier.wait(timeout=10)
+                result = api.post(url, {}, format="json", HTTP_X_BUSINESS_ID=str(business.pk))
+                return result.status_code, business.pk
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(claim, provider) for provider in providers]
+            results = [future.result(timeout=30) for future in futures]
+        winners = [business_id for status, business_id in results if status == 200]
+        self.assertEqual(len(winners), 1, results)
+        self.assertTrue(all(status in (200, 403, 404, 409) for status, _ in results), results)
+        ticket = Ticket.objects.get(pk=ticket_id)
+        self.assertEqual(ticket.assigned_business_id, winners[0])
+        self.assertEqual(Ticket.objects.filter(customer=customer).count(), 1)
+        winner = next(pair for pair in providers if pair[1].pk == winners[0])
+        client.force_authenticate(winner[0])
+        self.assertEqual(client.post(url, {}, format="json", HTTP_X_BUSINESS_ID=str(winners[0])).status_code, 409)
+
+        # Fresh API clients model reopening the app, not cached UI state.
+        detail = f"/api/v1/tickets/{ticket_id}/"
+        for actor in (customer, winner[0]):
+            reopened = APIClient()
+            reopened.force_authenticate(actor)
+            result = reopened.get(detail)
+            self.assertEqual(result.status_code, 200, result.data)
+            self.assertEqual(result.data["status"], Ticket.Status.ACCEPTED)
+        loser = next(pair for pair in providers if pair[1].pk != winners[0])
+        outsider = APIClient()
+        outsider.force_authenticate(loser[0])
+        self.assertIn(outsider.get(detail).status_code, (403, 404))
+        for action in ("start", "complete"):
+            self.assertIn(outsider.post(detail + action + "/", {}, format="json").status_code, (403, 404))
+        for action, expected in (("start", Ticket.Status.IN_PROGRESS), ("complete", Ticket.Status.COMPLETED)):
+            result = client.post(detail + action + "/", {}, format="json", HTTP_X_BUSINESS_ID=str(winners[0]))
+            self.assertEqual(result.status_code, 200, result.data)
+            ticket.refresh_from_db()
+            self.assertEqual(ticket.status, expected)
+        reopened = APIClient()
+        reopened.force_authenticate(customer)
+        result = reopened.get(detail)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], Ticket.Status.COMPLETED)
+
+        # Continue the same synthetic job into invoicing, with no payment call.
+        from user_accounts.models import Invoice
+        invoice_payload = {"title": "Synthetic pilot invoice", "subtotal": "100.00",
+                           "tax": "0.00", "total": "100.00", "payment_method": "CARD"}
+        scope = {"HTTP_X_BUSINESS_ID": str(winners[0])}
+        created = client.post(detail + "create_invoice/", invoice_payload, format="json", **scope)
+        self.assertEqual(created.status_code, 201, created.data)
+        invoice_id = created.data["id"]
+        duplicate = client.post(detail + "create_invoice/", invoice_payload, format="json", **scope)
+        self.assertEqual(duplicate.status_code, 409, duplicate.data)
+        sent = client.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json", **scope)
+        self.assertEqual(sent.status_code, 200, sent.data)
+        invoice = Invoice.objects.get(pk=invoice_id)
+        self.assertEqual(invoice.status, Invoice.Status.SENT)
+        self.assertEqual(invoice.ticket_id, ticket_id)
+        self.assertEqual(Invoice.objects.filter(ticket_id=ticket_id).count(), 1)
+        result = reopened.get(detail)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], Ticket.Status.INVOICED)
+        self.assertEqual(result.data["latest_invoice"]["id"], invoice_id)
+        self.assertIn(outsider.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json").status_code, (403, 404))
+
+        # Simulate the signed-provider boundary without contacting Stripe.
+        from unittest.mock import patch
+        from django.test import override_settings
+        from user_accounts.models import InvoiceEvent, Notification
+        from decimal import Decimal
+        from types import SimpleNamespace
+        from rest_framework.authtoken.models import Token
+        token, _ = Token.objects.get_or_create(user=customer)
+        payer = APIClient()
+        payer.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        checkout_url = f"/api/v1/billing/invoices/{invoice_id}/checkout/"
+        session = SimpleNamespace(id="cs_test_pilot", url="https://checkout.stripe.test/pilot",
+                                  status="open", amount_total=int(invoice.total * 100), currency="usd")
+        with override_settings(STRIPE_SECRET_KEY="sk_test_pilot"):
+            with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.create", return_value=session) as create:
+                with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.retrieve", return_value=session):
+                    first = payer.post(checkout_url, {}, format="json")
+                    second = payer.post(checkout_url, {}, format="json")
+                    self.assertEqual(first.status_code, 200, first.data)
+                    self.assertEqual(second.status_code, 200, second.data)
+                    self.assertEqual(first.data["session_id"], second.data["session_id"])
+                    self.assertEqual(create.call_count, 1)
+                    self.assertTrue(create.call_args.kwargs["idempotency_key"])
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.stripe_checkout_session_id, "cs_test_pilot")
+        webhook = APIClient()
+        event_object = {"id": "cs_test_pilot", "payment_intent": "pi_test_pilot",
+                        "metadata": {"invoice_id": str(invoice_id)}, "currency": "usd",
+                        "amount_total": int(invoice.total * 100), "payment_status": "paid"}
+
+        def deliver(event_type, obj):
+            with override_settings(STRIPE_SECRET_KEY="sk_test_pilot", STRIPE_INVOICE_WEBHOOK_SECRET="whsec_test_pilot"):
+                with patch("user_accounts.viewsets.invoice_checkout.stripe.Webhook.construct_event",
+                           return_value={"type": event_type, "data": {"object": obj}}):
+                    return webhook.post("/api/v1/billing/invoices/webhook/", data=b"{}",
+                                        content_type="application/json", HTTP_STRIPE_SIGNATURE="test")
+
+        for event_type, obj in (
+            ("payment_intent.payment_failed", event_object),
+            ("checkout.session.completed", dict(event_object, amount_total=1)),
+            ("checkout.session.completed", dict(event_object, currency="eur")),
+            ("checkout.session.completed", dict(event_object, id="cs_wrong")),
+            ("checkout.session.completed", dict(event_object, payment_status="unpaid")),
+        ):
+            response = deliver(event_type, obj)
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.SENT)
+
+        # An intent may arrive before the checkout completion event.
+        invoice.stripe_payment_intent_id = ""
+        invoice.save(update_fields=["stripe_payment_intent_id"])
+        intent = {"id": "pi_test_pilot", "metadata": {"invoice_id": str(invoice_id)},
+                  "currency": "usd", "amount_received": 10000}
+        self.assertEqual(invoice.total, Decimal("100.00"))
+        session.payment_intent = "pi_test_other"
+        with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.retrieve", return_value=session):
+            response = deliver("payment_intent.succeeded", intent)
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.SENT)
+            session.payment_intent = "pi_test_pilot"
+            response = deliver("payment_intent.succeeded", dict(intent, amount_received=1))
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.SENT)
+            response = deliver("payment_intent.succeeded", intent)
+            self.assertEqual(response.status_code, 200, response.data)
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.status, Invoice.Status.PAID)
+
+        for _ in range(2):
+            response = deliver("checkout.session.completed", event_object)
+            self.assertEqual(response.status_code, 200, response.data)
+        invoice.refresh_from_db()
+        ticket.refresh_from_db()
+        self.assertEqual(invoice.status, Invoice.Status.PAID)
+        self.assertEqual(invoice.amount_paid, invoice.total)
+        self.assertEqual(ticket.status, Ticket.Status.PAID)
+        self.assertEqual(InvoiceEvent.objects.filter(invoice=invoice, event_type=InvoiceEvent.EventType.PAID).count(), 1)
+        self.assertEqual(Notification.objects.filter(recipient=customer, data__invoice_id=invoice_id,
+                                                     data__event="INVOICE_PAID").count(), 1)
+        result = reopened.get(detail)
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], Ticket.Status.PAID)

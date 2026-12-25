@@ -453,4 +453,8 @@ class PMTenantInvitationViewSet(viewsets.ReadOnlyModelViewSet):
         invite.status = PMTenantInvitation.Status.ACCEPTED
         invite.accepted_at = timezone.now()
         invite.save(update_fields=["status", "accepted_at"])
-        return Response({"detail": "Tenant account connected.", "tenant": PMTenantSerializer(tenant).data})
+        # The manager serializer also includes internal notes and invitation metadata.
+        # A resident needs only the identity of the record they just linked.
+        return Response({"detail": "Tenant account connected.", "tenant": {
+            "id": tenant.id, "status": tenant.status,
+        }})

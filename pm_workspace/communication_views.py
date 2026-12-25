@@ -198,9 +198,9 @@ def my_conversations(request):
     owner = PMPropertyOwner.objects.filter(email__iexact=request.user.email).first()
     qs = PMConversation.objects.none()
     if tenant:
-        qs = PMConversation.objects.filter(tenant=tenant)
+        qs = PMConversation.objects.filter(tenant=tenant, internal_only=False)
     elif owner:
-        qs = PMConversation.objects.filter(property_owner=owner)
+        qs = PMConversation.objects.filter(property_owner=owner, internal_only=False)
     qs = qs.select_related("tenant", "property_owner", "ledger_entry", "ledger_entry__tenant").prefetch_related("messages", "messages__sender")
     return Response([_conversation_data(item) for item in qs])
 
@@ -210,7 +210,7 @@ def my_conversations(request):
 def requester_reply(request, conversation_id):
     tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED).first()
     owner = PMPropertyOwner.objects.filter(email__iexact=request.user.email).first()
-    conversation = PMConversation.objects.filter(pk=conversation_id).first()
+    conversation = PMConversation.objects.filter(pk=conversation_id, internal_only=False).first()
     allowed = conversation and ((tenant and conversation.tenant_id == tenant.id) or (owner and conversation.property_owner_id == owner.id))
     if not allowed:
         return Response({"detail": "Conversation not found."}, status=status.HTTP_404_NOT_FOUND)

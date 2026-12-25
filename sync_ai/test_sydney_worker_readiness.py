@@ -77,7 +77,13 @@ class SydneyWorkerReadinessTests(TestCase):
             self.assertIsNone(self.snapshot()["founder_job_counts"])
 
     def test_pause_and_flags_are_observations_not_authorization(self):
-        set_paused(self.owner, True)
+        audit_before = AuditLog.objects.count()
+        with override_settings(FREELANCE_PILOT_USER_ID=""), patch.dict(
+            "os.environ", {"FREELANCE_PILOT_USER_ID": ""}
+        ):
+            with self.assertRaises(PermissionError):
+                set_paused(self.owner, True)
+        self.assertEqual(audit_before, AuditLog.objects.count())
         with override_settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)), patch.dict(
             "os.environ", {
                 "SYNC_ASSIST_PREFLIGHT_ONLY": "true",
@@ -85,6 +91,7 @@ class SydneyWorkerReadinessTests(TestCase):
                 "SYNC_ASSIST_DURABLE_SCHEDULED_ENABLED": "true",
             }
         ):
+            set_paused(self.owner, True)
             report = self.snapshot()
         self.assertTrue(report["founder_workday_paused"])
         self.assertTrue(report["preflight_only"])

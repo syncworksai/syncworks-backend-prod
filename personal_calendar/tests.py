@@ -55,6 +55,48 @@ class PersonalCalendarApiTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["count"], 1)
 
+    def test_personal_task_creation_completion_refresh_and_owner_isolation(self):
+        from rest_framework.test import APIClient
+        owner, token = self.make_user("task-owner@example.test")
+        _, outsider_token = self.make_user("task-outsider@example.test")
+        self.authenticate(token)
+        start = timezone.now()
+        payload = {
+            "title": "TEST COMPLETE", "description": "", "source": "MANUAL",
+            "start_at": start.isoformat(), "end_at": (start + timedelta(minutes=30)).isoformat(),
+            "timezone": "America/Chicago", "all_day": False,
+            "metadata": {"entity_type": "TASK", "task_status": "OPEN",
+                         "task_priority": "HIGH", "planning_area": "Finance",
+                         "task_unscheduled": True, "fixed": False},
+        }
+        response = self.client.post("/api/v1/personal-calendar/events/", payload, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        task_id = response.data["id"]
+        detail = f"/api/v1/personal-calendar/events/{task_id}/"
+        self.assertEqual(response.data["metadata"]["task_status"], "OPEN")
+        completed = self.client.patch(detail, {
+            "metadata": {**response.data["metadata"], "task_status": "DONE"}
+        }, format="json")
+        self.assertEqual(completed.status_code, 200, completed.data)
+        self.assertEqual(completed.data["metadata"]["task_status"], "DONE")
+
+        fresh = APIClient()
+        fresh.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        reopened = fresh.get("/api/v1/personal-calendar/events/", {"status": "ACTIVE", "page_size": 200})
+        self.assertEqual(reopened.status_code, 200, reopened.data)
+        row = next(row for row in reopened.data["results"] if row["id"] == task_id)
+        self.assertEqual(row["metadata"]["task_status"], "DONE")
+        self.assertEqual(row["metadata"]["planning_area"], "Finance")
+        self.assertEqual(row["metadata"]["task_priority"], "HIGH")
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=owner, pk=task_id).count(), 1)
+        task = PersonalCalendarEvent.objects.get(pk=task_id)
+        self.assertEqual(task.audit_entries.count(), 2)
+
+        outsider = APIClient()
+        outsider.credentials(HTTP_AUTHORIZATION=f"Token {outsider_token.key}")
+        self.assertEqual(outsider.get(detail).status_code, 404)
+        self.assertEqual(outsider.patch(detail, {"metadata": {"task_status": "OPEN"}}, format="json").status_code, 404)
+
     def test_events_are_strictly_owner_scoped(self):
         first_user, _ = self.make_user("first@example.com")
         _, second_token = self.make_user("second@example.com")
