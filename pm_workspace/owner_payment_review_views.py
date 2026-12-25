@@ -20,10 +20,13 @@ def owner_payment_review(request,tenant_id):
     receipts_by_month={}
     for receipt in ledger:
         category=receipt.category.strip().upper().replace(" ","_")
-        if category=="SECURITY_DEPOSIT":
-            continue
+        if category=="RENT_HOUSING" or (category=="RENT" and receipt.payment_method=="HOUSING_AUTHORITY"):
+            bucket="housing"
+        elif category in ("RENT","RENT_TENANT") and receipt.payment_method!="HOUSING_AUTHORITY":
+            bucket="tenant"
+        else:
+            continue  # utility, late fees, deposits and other receipts are not rent
         month=receipt.entry_date.strftime("%Y-%m")
-        bucket="housing" if category=="RENT_HOUSING" or receipt.payment_method=="HOUSING_AUTHORITY" else "tenant"
         amounts=receipts_by_month.setdefault(month,{"tenant":Decimal("0"),"housing":Decimal("0")})
         amounts[bucket]+=receipt.amount
     reversed_refs={row.reference for row in all_rows if row.entry_type=="CHARGE"}
@@ -42,11 +45,14 @@ def owner_payment_review(request,tenant_id):
     fees=sum((x.amount if x.entry_type in ("CHARGE","ADJUSTMENT") else -x.amount
               for x in tenant.ledger_entries.filter(workspace=ws,category="LATE_FEE")
               if x.entry_type in ("CHARGE","ADJUSTMENT","CREDIT")),Decimal("0"))
+    posted_rent=sum((row.amount if row.entry_type in ("CHARGE","ADJUSTMENT") else -row.amount
+                     for row in all_rows if row.category in ("RENT","RENT_TENANT")
+                     and row.payment_method!="HOUSING_AUTHORITY"),Decimal("0"))
     packet=PMDocumentPacket.objects.filter(
         workspace=ws,tenant=tenant,
         packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW").order_by("-id").first()
     if not packet:
-        return Response({"report":None,"posted_by_month":posted_by_month,"temporary_credit_by_month":temporary_credit_by_month,"existing_late_fees":str(fees),"posted_housing_unpaid":allocation["housing_unpaid"],"detail":"No owner-reported undated payments are pending review."})
+        return Response({"report":None,"posted_by_month":posted_by_month,"temporary_credit_by_month":temporary_credit_by_month,"existing_late_fees":str(fees),"posted_rent_balance":str(posted_rent),"posted_housing_unpaid":allocation["housing_unpaid"],"detail":"No owner-reported undated payments are pending review."})
     source=dict(packet.field_data or {})
     months=[]
     for row in source.get("monthly_payment_summary",[]):
@@ -73,6 +79,8 @@ def owner_payment_review(request,tenant_id):
         "posted_tenant_balance":str(posted_balance),
         "pending_uncredited_amount":str(uncredited),
         "provisional_tenant_balance_if_verified":str(posted_balance-uncredited),
+        "posted_rent_balance":str(posted_rent),
+        "provisional_rent_balance_if_verified":str(posted_rent-uncredited),
         "existing_late_fees":str(fees),
         "potential_additional_late_fees_unposted":source.get("max_additional_late_fees_to_review","0.00"),
         "housing_separate":source.get("mha_unreceived_from_march_to_september","0.00"),

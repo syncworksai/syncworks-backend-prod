@@ -1102,14 +1102,15 @@ class PMTenantVerticalSliceTests(APITestCase):
     def test_review_monthly_posted_amounts_include_legacy_rent_and_exclude_escrow(self):
         self.client.force_authenticate(self.owner)
         for category,amount,method in [("RENT","704","CASH"),("RENT_TENANT","500","CASH"),
-                                       ("RENT_HOUSING","280","HOUSING_AUTHORITY"),("SECURITY_DEPOSIT","1485","CASH")]:
+                                       ("RENT_HOUSING","280","HOUSING_AUTHORITY"),("RENT","77","HOUSING_AUTHORITY"),
+                                       ("SECURITY_DEPOSIT","1485","CASH"),("UTILITY","30","CASH"),("LATE_FEE","50","CASH")]:
             PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
                 entry_date="2026-12-11",entry_type="PAYMENT",category=category,amount=Decimal(amount),
                 payment_method=method)
         url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/owner-payment-review/"
         res=self.client.get(url,**self.owner_headers())
         self.assertEqual(res.status_code,200,res.data)
-        self.assertEqual(res.data["posted_by_month"]["2026-12"],{"tenant":"1204.00","housing":"280.00"})
+        self.assertEqual(res.data["posted_by_month"]["2026-12"],{"tenant":"1204.00","housing":"357.00"})
 
     def test_tagged_temporary_credit_is_not_a_receipt_or_double_subtracted(self):
         lease=self.create_active_lease()
