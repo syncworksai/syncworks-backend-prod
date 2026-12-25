@@ -12,35 +12,43 @@ def owner_payment_review(request,tenant_id):
     ws=_workspace(request)
     tenant=PMTenant.objects.filter(workspace=ws,pk=tenant_id).first()
     if not tenant:return Response({"detail":"Tenant not found."},status=404)
+    ledger=list(tenant.ledger_entries.filter(workspace=ws,entry_type="PAYMENT").order_by("entry_date","id"))
+    receipts_by_month={}
+    for receipt in ledger:
+        category=receipt.category.strip().upper().replace(" ","_")
+        if category=="SECURITY_DEPOSIT":
+            continue
+        month=receipt.entry_date.strftime("%Y-%m")
+        bucket="housing" if category=="RENT_HOUSING" or receipt.payment_method=="HOUSING_AUTHORITY" else "tenant"
+        amounts=receipts_by_month.setdefault(month,{"tenant":Decimal("0"),"housing":Decimal("0")})
+        amounts[bucket]+=receipt.amount
+    posted_by_month={month:{key:str(value) for key,value in amounts.items()}
+                     for month,amounts in receipts_by_month.items()}
+    fees=sum((x.amount if x.entry_type in ("CHARGE","ADJUSTMENT") else -x.amount
+              for x in tenant.ledger_entries.filter(workspace=ws,category="LATE_FEE")
+              if x.entry_type in ("CHARGE","ADJUSTMENT","CREDIT")),Decimal("0"))
     packet=PMDocumentPacket.objects.filter(
         workspace=ws,tenant=tenant,
         packet_type="ROXANA_2026_OWNER_REPORTED_PAYMENT_REVIEW").order_by("-id").first()
     if not packet:
-        return Response({"report":None,"detail":"No owner-reported undated payments are pending review."})
+        return Response({"report":None,"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"detail":"No owner-reported undated payments are pending review."})
     source=dict(packet.field_data or {})
-    ledger=list(tenant.ledger_entries.filter(entry_type="PAYMENT").order_by("entry_date","id"))
     months=[]
     for row in source.get("monthly_payment_summary",[]):
         item=dict(row)
         month=item.get("month","")
-        posted=sum((x.amount for x in ledger
-                    if x.entry_date.strftime("%Y-%m")==month
-                    and x.category!="RENT_HOUSING"
-                    and x.payment_method!="HOUSING_AUTHORITY"),Decimal("0"))
+        posted=receipts_by_month.get(month,{}).get("tenant",Decimal("0"))
         item["tenant_paid_already_posted"]=str(posted)
         item["tenant_payment_not_yet_posted"]=str(max(Decimal("0"),
             Decimal(str(item.get("reported_tenant_paid") or "0"))-posted)) if month!="2026-02" else "0.00"
         months.append(item)
     after=[x for x in months if x.get("month")!="2026-02"]
     pending=sum((Decimal(x["tenant_payment_not_yet_posted"]) for x in after),Decimal("0"))
-    fees=sum((x.amount if x.entry_type in ("CHARGE","ADJUSTMENT") else -x.amount
-              for x in tenant.ledger_entries.filter(category="LATE_FEE")
-              if x.entry_type in ("CHARGE","ADJUSTMENT","CREDIT")),Decimal("0"))
     posted_balance=sum((x.amount if x.entry_type in ("CHARGE","ADJUSTMENT") else -x.amount
-        for x in tenant.ledger_entries.exclude(category="RENT_HOUSING")
+        for x in tenant.ledger_entries.filter(workspace=ws).exclude(category="RENT_HOUSING")
          if x.category.strip().upper().replace(" ","_")!="SECURITY_DEPOSIT"
          and x.payment_method!="HOUSING_AUTHORITY"),Decimal("0"))
-    return Response({"report":{
+    return Response({"posted_by_month":posted_by_month,"existing_late_fees":str(fees),"report":{
         "months":months,"reported_by_owner":True,
         "pending_tenant_receipts_without_dated_transactions":str(pending),
         "posted_tenant_balance":str(posted_balance),

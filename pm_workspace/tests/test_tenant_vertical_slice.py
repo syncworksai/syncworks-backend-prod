@@ -1085,6 +1085,32 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(got.data["schedule"]["months"][1]["source_status"],"REQUIRES_VERIFICATION")
         self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),0)
 
+    def test_monthly_schedule_keeps_partial_abatement_out_of_tenant_share(self):
+        self.client.force_authenticate(self.owner)
+        url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/simple-schedule/"
+        payload={"source_note":"Verified gross assistance, partial agency abatement",
+                 "months":[{"month":"2026-11","rent":"1485","mha":"377","abated":"377"},
+                           {"month":"2026-12","rent":"1485","mha":"377","abated":"97"}]}
+        res=self.client.patch(url,payload,format="json",**self.owner_headers())
+        self.assertEqual(res.status_code,200,res.data)
+        self.assertEqual([x["tenant"] for x in res.data["schedule"]["months"]],["1108.00","1108.00"])
+        self.assertEqual(res.data["schedule"]["months"][1]["abated"],"97.00")
+        payload["months"][1]["abated"]="378"
+        self.assertEqual(self.client.patch(url,payload,format="json",**self.owner_headers()).status_code,400)
+        self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),0)
+
+    def test_review_monthly_posted_amounts_include_legacy_rent_and_exclude_escrow(self):
+        self.client.force_authenticate(self.owner)
+        for category,amount,method in [("RENT","704","CASH"),("RENT_TENANT","500","CASH"),
+                                       ("RENT_HOUSING","280","HOUSING_AUTHORITY"),("SECURITY_DEPOSIT","1485","CASH")]:
+            PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+                entry_date="2026-12-11",entry_type="PAYMENT",category=category,amount=Decimal(amount),
+                payment_method=method)
+        url=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/owner-payment-review/"
+        res=self.client.get(url,**self.owner_headers())
+        self.assertEqual(res.status_code,200,res.data)
+        self.assertEqual(res.data["posted_by_month"]["2026-12"],{"tenant":"1204.00","housing":"280.00"})
+
     def test_duplicate_manual_rent_charge_for_may_is_rejected_clearly(self):
         self.client.force_authenticate(self.owner)
         PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
