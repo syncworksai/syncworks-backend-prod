@@ -108,3 +108,40 @@ class BusinessOnboardingFoundationTests(TestCase):
         business.refresh_from_db()
         self.assertTrue(business.accepts_marketplace_tickets)
         self.assertEqual(business.base_zip, "36117")
+
+
+class BusinessCreationMarketplaceConsentTests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.owner = User.objects.create_user(username="consent-owner", email="consent-owner@example.test", password="TestOnlyPassword123!")
+        self.other = User.objects.create_user(username="consent-other", email="consent-other@example.test", password="TestOnlyPassword123!")
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.url = "/api/v1/businesses/"
+
+    def test_create_omitted_or_explicit_false_is_not_enrolled(self):
+        for i, extra in enumerate(({}, {"accepts_marketplace_tickets": False})):
+            response = self.client.post(self.url, {"name": f"Synthetic private company {i}", **extra}, format="json")
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertFalse(response.data["accepts_marketplace_tickets"])
+            business = Business.objects.get(pk=response.data["id"])
+            self.assertEqual(business.owner_id, self.owner.pk)
+            self.assertFalse(business.accepts_marketplace_tickets)
+
+    def test_explicit_true_and_existing_patch_preserve_choice(self):
+        response = self.client.post(self.url, {"name": "Synthetic opted-in company", "accepts_marketplace_tickets": True}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        pk = response.data["id"]
+        self.assertTrue(Business.objects.get(pk=pk).accepts_marketplace_tickets)
+        detail = f"{self.url}{pk}/"
+        response = self.client.patch(detail, {"name": "Synthetic updated name"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(Business.objects.get(pk=pk).accepts_marketplace_tickets)
+        self.client.force_authenticate(self.other)
+        response = self.client.patch(detail, {"accepts_marketplace_tickets": False}, format="json")
+        self.assertIn(response.status_code, [403, 404])
+        self.assertTrue(Business.objects.get(pk=pk).accepts_marketplace_tickets)
+        self.client.force_authenticate(self.owner)
+        response = self.client.patch(detail, {"accepts_marketplace_tickets": False}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(Business.objects.get(pk=pk).accepts_marketplace_tickets)
