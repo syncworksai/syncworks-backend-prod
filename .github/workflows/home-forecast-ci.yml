@@ -1,0 +1,29 @@
+name: Free Home Forecast CI
+on:
+  pull_request:
+    paths:
+      - 'user_accounts/views/home_forecast.py'
+      - 'user_accounts/identity_urls.py'
+      - 'user_accounts/tests/test_home_forecast.py'
+      - '.github/workflows/home-forecast-ci.yml'
+  workflow_dispatch:
+jobs:
+  synthetic-forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DB_ENGINE: sqlite
+      DJANGO_DEBUG: 'true'
+      DJANGO_SECRET_KEY: 'synthetic-forecast-only-not-for-production'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Django checks
+        run: python manage.py check
+      - name: Synthetic scope, free-provider cache, failure and privacy tests (no network calls)
+        run: python manage.py test user_accounts.tests.test_home_forecast --verbosity 2
