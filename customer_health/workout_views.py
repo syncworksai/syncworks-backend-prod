@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.db import transaction
 from django.utils import timezone
@@ -40,6 +46,111 @@ def _session_identity(session: dict) -> str:
     ).strip()
 
 
+def _manual_number(value):
+    raw = str(value if value is not None else "").strip()
+    if not re.fullmatch(r"\d{1,4}(?:\.\d{1,3})?", raw):
+        raise ValueError("Enter the actual load as a number.")
+    try:
+        number = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError("Invalid load.") from exc
+    if not 0 <= number <= 2000:
+        raise ValueError("Load is outside the supported range.")
+    return number.normalize().to_eng_string() if number == 0 or number < 1 else format(number.normalize(), "f")
+
+
+def _manual_signature(day, exercises, *, loose=False):
+    ordered = []
+    for exercise in exercises:
+        name = " ".join(str(exercise.get("name") or "").casefold().split())
+        sets = []
+        for row in exercise.get("set_logs", []):
+            reps = str(row.get("actual_reps") if row.get("actual_reps") is not None else row.get("reps", "")).strip()
+            weight = _manual_number(row.get("actual_weight", row.get("weight")))
+            unit = str(row.get("weight_unit") or "").lower().replace("lbs", "lb")
+            if not name or not re.fullmatch(r"[1-9]\d{0,2}", reps):
+                raise ValueError("Missing actual set data.")
+            values = [int(reps), weight, unit]
+            if not loose:
+                values.extend([str(row.get("reps_basis") or "total"), str(row.get("weight_basis") or "unspecified")])
+            sets.append(values)
+        if not sets:
+            raise ValueError("Missing actual set data.")
+        ordered.append([name, sets])
+    return sha256(json.dumps([day, sorted(ordered, key=lambda item: item[0])], separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _build_manual_workout(payload, profile):
+    if not isinstance(payload, dict):
+        raise ValueError("A reviewed workout is required.")
+    day = str(payload.get("date") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        raise ValueError("Enter the actual workout date.")
+    selected_date = date.fromisoformat(day)
+    snapshot = profile.snapshot_json if isinstance(profile.snapshot_json, dict) else {}
+    try:
+        zone = ZoneInfo(str((profile.profile_json or {}).get("timezone") or snapshot.get("timezone") or "America/Chicago"))
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("America/Chicago")
+    if selected_date > timezone.now().astimezone(zone).date():
+        raise ValueError("The workout date cannot be in the future.")
+    rows = payload.get("exercises")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 40:
+        raise ValueError("Enter at least one exercise and no more than 40.")
+    duration = payload.get("duration_minutes")
+    if duration in ("", None):
+        duration = None
+    elif not isinstance(duration, (int, str)) or isinstance(duration, bool) or not str(duration).isdigit() or not 1 <= int(duration) <= 720:
+        raise ValueError("Enter actual elapsed minutes, or leave duration unknown.")
+    else:
+        duration = int(duration)
+    notes = str(payload.get("notes") or "").strip()
+    if len(notes) > 2000:
+        raise ValueError("Notes are too long.")
+    exercises = []
+    total_sets = 0
+    for index, exercise in enumerate(rows):
+        if not isinstance(exercise, dict):
+            raise ValueError("Invalid exercise.")
+        name = " ".join(str(exercise.get("name") or "").split())
+        sets = exercise.get("sets")
+        if not name or len(name) > 120 or not isinstance(sets, list) or not 1 <= len(sets) <= 30:
+            raise ValueError("Every exercise needs a name and actual sets.")
+        logs = []
+        for ordinal, row in enumerate(sets):
+            if not isinstance(row, dict):
+                raise ValueError("Invalid actual set.")
+            reps = str(row.get("reps") or "").strip()
+            if not re.fullmatch(r"[1-9]\d{0,2}", reps) or not 1 <= int(reps) <= 100:
+                raise ValueError("Enter actual reps from 1 to 100.")
+            weight = _manual_number(row.get("weight"))
+            unit = str(row.get("unit") or "").strip().lower()
+            basis = str(row.get("weight_basis") or "").strip()
+            reps_basis = str(row.get("reps_basis") or "").strip()
+            if basis not in {"total","per_hand","per_side","bodyweight","unspecified"} or reps_basis not in {"total","each_side"}:
+                raise ValueError("Confirm repetition and load conventions.")
+            if basis == "bodyweight":
+                if Decimal(weight) != 0 or unit not in {"","lb","kg"}:
+                    raise ValueError("Bodyweight must have zero external load.")
+                unit = ""
+            elif Decimal(weight) < 0 or unit not in {"lb","kg"}:
+                raise ValueError("Confirm pounds or kilograms.")
+            logs.append({"id": f"manual-{index+1}-set-{ordinal+1}","set_type":"working","actual_reps":reps,"reps":reps,"actual_weight":weight,"weight":weight,
+                        "weight_unit":unit,"weight_basis":basis,"reps_basis":reps_basis,
+                        "set_duration_seconds":None,"manual_reported":True})
+        total_sets += len(logs)
+        exercises.append({"id":f"manual-exercise-{index+1}","name":name,"completed":True,"skipped":False,"set_logs":logs})
+    if total_sets > 100:
+        raise ValueError("A manual workout is limited to 100 sets.")
+    digest = _manual_signature(day, exercises)
+    return {"id":f"manual-{day}-{digest[:24]}","manual_fingerprint":digest,"workout_name":"Logged workout",
+            "status":"completed","source":"manual_history","manual_entry":True,"ymd":day,"actual_completion_date":day,
+            "completed_at":day,"finished_at":day,"completion_time_unknown":True,
+            "duration_known":duration is not None,"total_seconds":duration*60 if duration is not None else None,
+            "active_seconds":None,"rest_seconds":None,"idle_seconds":None,"completed_sets":total_sets,
+            "scheduled_instance_completed":False,"completion_notes":notes,"exercises":exercises}
+
+
 class HealthWorkoutSessionsView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -58,6 +169,10 @@ class HealthWorkoutSessionsView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        if "manual_history" in request.data:
+            if set(request.data.keys()) != {"manual_history"}:
+                return Response({"detail":"Manual history must be a separate action."}, status=400)
+            return self._save_manual_history(request)
         session = _clean_session(request.data.get("session"))
         if not session:
             return Response(
@@ -112,6 +227,49 @@ class HealthWorkoutSessionsView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+    def _save_manual_history(self, request):
+        # Transaction on post() holds this owner-only row lock. Never touch the
+        # dedicated active-workout snapshot or schedule when backfilling history.
+        profile = _profile_for_user(request.user, lock=True)
+        try:
+            session = _build_manual_workout(request.data["manual_history"], profile)
+        except (ValueError, TypeError):
+            return Response({"detail":"Invalid historical date, actual set count, unit, convention or duration. Review your entry."}, status=400)
+        history = list(profile.history_json or [])
+        if session["id"] in (profile.snapshot_json or {}).get(DELETED_WORKOUT_KEY, []):
+            return Response({"detail":"This matching historical workout was deleted. Review your history first."}, status=409)
+        loose = _manual_signature(session["ymd"],session["exercises"],loose=True)
+        active = (profile.snapshot_json or {}).get(ACTIVE_WORKOUT_KEY) or {}
+        active_session = active.get("session") if isinstance(active, dict) else None
+        if isinstance(active_session, dict):
+            active_day = str(active_session.get("actual_completion_date") or active_session.get("ymd") or active_session.get("started_at") or "")[:10]
+            if active_day == session["ymd"] and any(isinstance(e,dict) and e.get("set_logs") for e in active_session.get("exercises") or []):
+                return Response({"detail":"An active workout already has recorded sets for that date. Review it first; it has not been changed."}, status=409)
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            existing = row.get("session") if isinstance(row.get("session"), dict) else row
+            if _session_identity(existing) == session["id"] and existing.get("manual_fingerprint") == session["manual_fingerprint"]:
+                try:
+                    same = _manual_signature(session["ymd"],existing.get("exercises") or []) == session["manual_fingerprint"]
+                except (ValueError,TypeError,AttributeError):
+                    same = False
+                if not same:
+                    return Response({"detail":"The matching workout was edited. Review the existing entry."}, status=409)
+                return Response({"saved":True,"replayed":True,"session":existing,"count":len(history),"updated_at":profile.updated_at})
+            if str(existing.get("actual_completion_date") or existing.get("ymd") or existing.get("finished_at") or existing.get("completed_at") or "")[:10] != session["ymd"]:
+                continue
+            try:
+                if _manual_signature(session["ymd"],existing.get("exercises") or [],loose=True) == loose:
+                    return Response({"detail":"A matching workout is already in history. Review it before adding another."}, status=409)
+            except (ValueError, TypeError, AttributeError):
+                continue
+        session["server_saved_at"] = timezone.now().isoformat()
+        profile.history_json = [session, *history][:MAX_WORKOUT_HISTORY]
+        profile.save(update_fields=["history_json", "updated_at"])
+        return Response({"saved":True,"replayed":False,"session":session,"count":len(profile.history_json),"updated_at":profile.updated_at})
 
 
     @transaction.atomic
