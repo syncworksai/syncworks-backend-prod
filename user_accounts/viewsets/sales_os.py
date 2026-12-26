@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from django.db.models import Count, Q
+from django.db.models import Count, F, Q
 from django.utils import timezone
 from rest_framework import permissions, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from user_accounts.models.sales_os import (
@@ -332,6 +332,39 @@ class ProspectViewSet(viewsets.ModelViewSet):
         return qs.filter(
             Q(pipeline__created_by=user) | Q(pipeline__members__user=user, pipeline__members__is_active=True)
         ).distinct()
+
+    @action(detail=False, methods=["get"], url_path="business-preview")
+    def business_preview(self, request):
+        # Leads Only is an owned-business preview, not the global Sales OS
+        # directory (whose ordinary and platform access rules are distinct).
+        from user_accounts.models import Business
+        raw = str(request.query_params.get("business_id") or "")
+        if not raw.isascii() or not raw.isdigit() or len(raw) > 18 or int(raw) <= 0:
+            raise ValidationError({"business_id": "Select a valid owned business."})
+        business_id = int(raw)
+        user = request.user
+        if not Business.objects.filter(pk=business_id, owner=user, is_active=True).exists():
+            raise PermissionDenied("Select an active business you own.")
+        pipelines = SalesPipeline.objects.filter(business_id=business_id).filter(
+            Q(created_by=user) | Q(members__user=user, members__is_active=True)
+        ).values("id").distinct()
+        qs = Prospect.objects.filter(pipeline_id__in=pipelines)
+        counts = qs.aggregate(
+            total=Count("id"),
+            new=Count("id", filter=Q(status=Prospect.STATUS_OPEN, stage__name__iexact="new", stage__pipeline_id=F("pipeline_id"))),
+            won=Count("id", filter=Q(status=Prospect.STATUS_WON)),
+        )
+        counts["other"] = counts["total"] - counts["new"] - counts["won"]
+        rows = []
+        for item in qs.select_related("stage").order_by("-updated_at", "-id")[:100]:
+            rows.append({
+                "id": item.id,
+                "title": item.display_name,
+                "status": item.status,
+                "stage_name": item.stage.name if item.stage_id and item.stage.pipeline_id == item.pipeline_id else "",
+                "notes": str(item.notes or "")[:2000],
+            })
+        return Response({"business_id": business_id, "counts": counts, "rows": rows})
 
     def perform_create(self, serializer):
         instance = serializer.save(created_by=self.request.user)
