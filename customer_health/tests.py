@@ -611,6 +611,12 @@ class HealthRealtimeVoiceBrokerTests(TransactionTestCase):
         with self.assertRaises(UsageDenied):
             observe_terminal_receipt(self.other,claim_id=claim_id,provider=adapter)
         self.assertEqual(adapter.receipts,0)
+        from unittest.mock import patch
+        from .realtime_voice_broker import TerminalReceipt
+        with patch.object(adapter, 'read_terminal_receipt', return_value=TerminalReceipt('conv_wrong',tuple(self.provider[k] for k in ('agent_id','branch_id','version_id')),'done',90,100000)):
+            with self.assertRaises(UsageDenied):
+                observe_terminal_receipt(self.user,claim_id=claim_id,provider=adapter)
+        self.assertFalse(AuditLog.objects.filter(actor=self.user,action=TERMINAL_ACTION).exists())
         # Receipt remains accessible even when the athlete finishes workout.
         self.profile.snapshot_json={}
         self.profile.save(update_fields=["snapshot_json"])
@@ -624,7 +630,7 @@ class HealthRealtimeVoiceBrokerTests(TransactionTestCase):
         self.profile.refresh_from_db()
         self.assertEqual(self.profile.history_json,[])
 
-    def test_ambiguous_mint_and_mismatched_receipts_fail_closed(self):
+    def test_ambiguous_mint_retains_claim_and_fails_closed(self):
         from .usage_budget import UsageDenied
         from .models import HealthUsageReservation
         from .realtime_voice_broker import observe_terminal_receipt,ISSUE_ACTION,BIND_ACTION,TERMINAL_ACTION
