@@ -97,6 +97,38 @@ class PersonalCalendarApiTests(APITestCase):
         self.assertEqual(outsider.get(detail).status_code, 404)
         self.assertEqual(outsider.patch(detail, {"metadata": {"task_status": "OPEN"}}, format="json").status_code, 404)
 
+    def test_personal_projects_and_tasks_are_private_to_each_account(self):
+        from rest_framework.test import APIClient
+        owner, token = self.make_user("project-owner@example.test")
+        other, other_token = self.make_user("project-other@example.test")
+        self.authenticate(token)
+        start = timezone.now()
+        payload = self.event_payload(start_at=start.isoformat(), end_at=(start + timedelta(minutes=30)).isoformat())
+        payload.update(title="Synthetic home project", metadata={"entity_type": "PROJECT", "project_type": "HOME", "project_status": "ACTIVE", "task_unscheduled": True})
+        url = "/api/v1/personal-calendar/events/"
+        created = self.client.post(url,payload,format="json")
+        self.assertEqual(created.status_code,201,created.data)
+        pid=created.data["id"]
+        task_payload={**payload,"title":"Synthetic project task","metadata":{"entity_type":"TASK","project_id":str(pid),"task_status":"OPEN","task_unscheduled":True}}
+        task=self.client.post(url,task_payload,format="json")
+        self.assertEqual(task.status_code,201,task.data)
+        tid=task.data["id"]
+        fresh=APIClient()
+        fresh.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        rows=fresh.get(url,{"page_size":200}).data["results"]
+        self.assertEqual({r["id"] for r in rows},{pid,tid})
+        done=fresh.patch(f"{url}{tid}/",{"metadata":{**task.data["metadata"],"task_status":"DONE"}},format="json")
+        self.assertEqual(done.status_code,200,done.data)
+        self.assertEqual(done.data["metadata"]["task_status"],"DONE")
+        outsider=APIClient()
+        outsider.credentials(HTTP_AUTHORIZATION=f"Token {other_token.key}")
+        self.assertEqual(outsider.get(url).data["count"],0)
+        for rec_id in (pid,tid):
+            self.assertEqual(outsider.get(f"{url}{rec_id}/").status_code,404)
+            self.assertEqual(outsider.patch(f"{url}{rec_id}/",{"title":"Not allowed"},format="json").status_code,404)
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=owner,pk__in=(pid,tid)).count(),2)
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=other).count(),0)
+
     def test_events_are_strictly_owner_scoped(self):
         first_user, _ = self.make_user("first@example.com")
         _, second_token = self.make_user("second@example.com")
