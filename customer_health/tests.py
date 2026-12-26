@@ -539,3 +539,104 @@ class HealthRealtimeVoicePilotTests(TestCase):
         with self.assertRaises(UsageDenied):
             self.claim()
         self.assertEqual(HealthUsageReservation.objects.count(),1)
+
+
+from django.test import TransactionTestCase
+
+
+class HealthRealtimeVoiceBrokerTests(TransactionTestCase):
+    # Existing synthetic private account/active workout and provider pin fixture.
+    setUp = HealthRealtimeVoicePilotTests.setUp
+
+    def adapter(self, *, fail_mint=False):
+        from .realtime_voice_broker import EphemeralCredential, TerminalReceipt
+        snapshot=self.provider
+        class Adapter:
+            reads=0
+            mints=0
+            receipts=0
+            observed=None
+            def read_config(self,pin):
+                self.reads+=1
+                return snapshot
+            def mint_credential(self,pin):
+                self.mints+=1
+                if fail_mint:
+                    raise RuntimeError("unknown provider attempt")
+                return EphemeralCredential("conv_synthetic","synthetic-ephemeral-secret")
+            def read_terminal_receipt(self,cid,pin):
+                self.receipts+=1
+                self.observed=(cid,pin)
+                return TerminalReceipt(cid,pin,"done",90,100000)
+        return Adapter()
+
+    def issue(self,adapter,**changes):
+        from uuid import uuid4
+        from .realtime_voice_pilot import CONSENT_VERSION
+        from .realtime_voice_broker import issue_private_credential
+        values={"owner":self.user,"session_id":"active-test","request_id":str(uuid4()),
+                "consent_version":CONSENT_VERSION,"provider":adapter}
+        values.update(changes)
+        return issue_private_credential(**values)
+
+    def test_disabled_or_cross_owner_never_even_reads_provider(self):
+        from .usage_budget import UsageDenied
+        from .models import HealthUsageReservation
+        adapter=self.adapter()
+        with override_settings(HEALTH_REALTIME_PROVIDER_CONTRACT_VERIFIED=False):
+            with self.assertRaises(UsageDenied):
+                self.issue(adapter)
+        with self.assertRaises(UsageDenied):
+            self.issue(adapter,owner=self.other)
+        self.assertEqual(adapter.reads,0)
+        self.assertEqual(adapter.mints,0)
+        self.assertFalse(HealthUsageReservation.objects.exists())
+
+    def test_synthetic_issue_stop_receipt_bound_to_exact_claim_and_never_releases_budget(self):
+        from .realtime_voice_broker import observe_terminal_receipt,ISSUE_ACTION,BIND_ACTION,TERMINAL_ACTION
+        from .usage_budget import UsageDenied
+        from .models import HealthUsagePeriod,HealthUsageReservation
+        from user_accounts.models import AuditLog
+        adapter=self.adapter()
+        claim_id,credential=self.issue(adapter)
+        self.assertEqual(adapter.mints,1)
+        self.assertEqual(credential.conversation_id,"conv_synthetic")
+        self.assertNotIn("synthetic-ephemeral-secret",repr(credential))
+        rows=AuditLog.objects.filter(actor=self.user,action__in=[ISSUE_ACTION,BIND_ACTION])
+        self.assertEqual(rows.count(),2)
+        self.assertNotIn("synthetic-ephemeral-secret",str(list(rows.values_list("metadata",flat=True))))
+        with self.assertRaises(UsageDenied):
+            self.issue(adapter)
+        self.assertEqual(adapter.mints,1)
+        with self.assertRaises(UsageDenied):
+            observe_terminal_receipt(self.other,claim_id=claim_id,provider=adapter)
+        self.assertEqual(adapter.receipts,0)
+        # Receipt remains accessible even when the athlete finishes workout.
+        self.profile.snapshot_json={}
+        self.profile.save(update_fields=["snapshot_json"])
+        for _ in range(2):
+            self.assertEqual(observe_terminal_receipt(self.user,claim_id=claim_id,provider=adapter),
+                             {"state":"terminal_observed","budget_released":False})
+        self.assertEqual(adapter.observed[0],"conv_synthetic")
+        self.assertEqual(AuditLog.objects.filter(actor=self.user,action=TERMINAL_ACTION).count(),1)
+        self.assertEqual(HealthUsagePeriod.objects.get(user=self.user).speech_micros,200000)
+        self.assertIsNone(HealthUsageReservation.objects.get().settled_micros)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.history_json,[])
+
+    def test_ambiguous_mint_and_mismatched_receipts_fail_closed(self):
+        from .usage_budget import UsageDenied
+        from .models import HealthUsageReservation
+        from .realtime_voice_broker import observe_terminal_receipt,ISSUE_ACTION,BIND_ACTION,TERMINAL_ACTION
+        from user_accounts.models import AuditLog
+        adapter=self.adapter(fail_mint=True)
+        with self.assertRaises(UsageDenied):
+            self.issue(adapter)
+        self.assertEqual(adapter.mints,1)
+        self.assertEqual(AuditLog.objects.filter(actor=self.user,action=ISSUE_ACTION).count(),1)
+        self.assertFalse(AuditLog.objects.filter(actor=self.user,action=BIND_ACTION).exists())
+        with self.assertRaises(UsageDenied):
+            self.issue(adapter)
+        self.assertEqual(adapter.mints,1)
+        self.assertIsNone(HealthUsageReservation.objects.get().settled_micros)
+        self.assertFalse(AuditLog.objects.filter(actor=self.user,action=TERMINAL_ACTION).exists())
