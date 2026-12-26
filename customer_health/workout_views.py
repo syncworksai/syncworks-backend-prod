@@ -372,6 +372,35 @@ class HealthActiveWorkoutView(APIView):
         snapshot = dict(profile.snapshot_json or {})
         expected_id = str(request.query_params.get("session_id") or "").strip()
         active = snapshot.get(ACTIVE_WORKOUT_KEY)
+        if request.query_params.get("discard_empty") == "true":
+            # This distinct action never removes history or a workout with a
+            # recorded set. Lock and tombstone the matching empty draft before
+            # responding so another stale checkpoint cannot resurrect it.
+            if not expected_id:
+                return Response({"detail": "Workout session id is required."}, status=400)
+            deleted = list(snapshot.get(DELETED_WORKOUT_KEY) or [])
+            if any(isinstance(row, dict) and _session_identity(row) == expected_id
+                   for row in (profile.history_json or [])):
+                return Response({"detail": "Workout is in History; no record was changed."}, status=409)
+            if not isinstance(active, dict) or not isinstance(active.get("session"), dict):
+                if expected_id in deleted:
+                    return Response({"cleared": True, "discarded_session_id": expected_id, "empty_only": True})
+                return Response({"detail": "Matching active workout not found."}, status=404)
+            draft = active["session"]
+            if _session_identity(draft) != expected_id:
+                return Response({"detail": "A different workout is active.", "code": "active_workout_conflict"}, status=409)
+            exercises = draft.get("exercises")
+            if (draft.get("status") != "active" or draft.get("source") != "user_led_workout" or
+                    not isinstance(exercises, list) or not exercises or draft.get("set_logs") or
+                    any(not isinstance(row, dict) or row.get("set_logs") != [] for row in exercises)):
+                return Response({"detail": "Only an empty Open Workout draft can be discarded here. Finish or review recorded sets instead.", "code": "workout_not_empty"}, status=409)
+            if expected_id not in deleted:
+                deleted.append(expected_id)
+            snapshot[DELETED_WORKOUT_KEY] = deleted
+            snapshot.pop(ACTIVE_WORKOUT_KEY, None)
+            profile.snapshot_json = snapshot
+            profile.save(update_fields=["snapshot_json", "updated_at"])
+            return Response({"cleared": True, "discarded_session_id": expected_id, "empty_only": True})
         if expected_id and isinstance(active, dict) and isinstance(active.get("session"), dict) and _session_identity(active["session"]) != expected_id:
             return Response({"detail": "A different workout is active.", "code": "active_workout_conflict"}, status=status.HTTP_409_CONFLICT)
         existed = ACTIVE_WORKOUT_KEY in snapshot

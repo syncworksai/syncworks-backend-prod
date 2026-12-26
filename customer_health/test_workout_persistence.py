@@ -263,3 +263,46 @@ class HealthWorkoutPersistenceTests(TestCase):
         ok=self.client.post("/api/v1/customer-health/workout-sessions/",payload,format="json")
         self.assertEqual(ok.status_code,200)
         self.assertEqual(CustomerHealthProfile.objects.get(user=other).history_json,[{"id":"private"}])
+
+    def test_discard_exact_empty_open_workout_only_and_prevent_resurrection(self):
+        active_url = "/api/v1/customer-health/workout-sessions/active/"
+        history_url = "/api/v1/customer-health/workout-sessions/"
+        draft = {"id":"empty-open", "status":"active", "source":"user_led_workout",
+                 "pending_set_logging":True, "exercises":[{"id":"exercise", "set_logs":[]}]}
+        self.assertEqual(self.client.put(active_url, {"session":draft}, format="json").status_code, 200)
+        self.assertEqual(self.client.delete(active_url+"?discard_empty=true").status_code, 400)
+        self.assertEqual(self.client.delete(active_url+"?discard_empty=true&session_id=other").status_code, 409)
+        self.assertEqual(self.client.get(active_url).data["active_workout"]["session"]["id"], "empty-open")
+        with_set = {**draft, "exercises":[{"id":"exercise", "set_logs":[{"actual_reps":10}]}]}
+        self.assertEqual(self.client.put(active_url, {"session":with_set}, format="json").status_code, 200)
+        self.assertEqual(self.client.delete(active_url+"?discard_empty=true&session_id=empty-open").status_code, 409)
+        self.assertEqual(self.client.get(active_url).data["active_workout"]["session"]["exercises"][0]["set_logs"], [{"actual_reps":10}])
+        # A different synthetic empty draft makes the positive test independent
+        # of the protected recorded-set draft.
+        self.client.delete(active_url+"?session_id=empty-open")
+        draft = {**draft, "id":"empty-confirmed"}
+        self.assertEqual(self.client.put(active_url, {"session":draft}, format="json").status_code, 200)
+        receipt = self.client.delete(active_url+"?discard_empty=true&session_id=empty-confirmed")
+        self.assertEqual(receipt.status_code, 200)
+        self.assertEqual(receipt.data, {"cleared":True,"discarded_session_id":"empty-confirmed","empty_only":True})
+        self.assertIsNone(self.client.get(active_url).data["active_workout"])
+        self.assertEqual(self.client.put(active_url, {"session":draft}, format="json").status_code, 409)
+        self.assertEqual(self.client.delete(active_url+"?discard_empty=true&session_id=empty-confirmed").status_code, 200)
+        self.assertEqual(CustomerHealthProfile.objects.get(user=self.user).history_json or [], [])
+        self.assertEqual(self.client.post(history_url, {"session":{**draft,"status":"completed"}}, format="json").status_code, 409)
+
+    def test_empty_discard_cannot_target_another_account_or_saved_history(self):
+        active_url = "/api/v1/customer-health/workout-sessions/active/"
+        user = get_user_model().objects.create_user(username="other-discard",email="other-discard@example.com",password="testpass123")
+        other = APIClient()
+        other.credentials(HTTP_AUTHORIZATION="Token "+Token.objects.create(user=user).key)
+        draft = {"id":"owner-only","status":"active","source":"user_led_workout",
+                 "exercises":[{"id":"exercise","set_logs":[]}]}
+        self.assertEqual(self.client.put(active_url,{"session":draft},format="json").status_code,200)
+        self.assertEqual(other.delete(active_url+"?discard_empty=true&session_id=owner-only").status_code,404)
+        self.assertEqual(self.client.get(active_url).data["active_workout"]["session"]["id"],"owner-only")
+        profile=CustomerHealthProfile.objects.get(user=self.user)
+        profile.history_json=[{**draft,"status":"completed"}]
+        profile.save(update_fields=["history_json"])
+        self.assertEqual(self.client.delete(active_url+"?discard_empty=true&session_id=owner-only").status_code,409)
+        self.assertEqual(CustomerHealthProfile.objects.get(user=self.user).history_json[0]["id"],"owner-only")
