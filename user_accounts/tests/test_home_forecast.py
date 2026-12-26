@@ -1,0 +1,135 @@
+from datetime import timedelta
+from unittest.mock import Mock, patch
+
+from django.contrib.auth import get_user_model
+from django.utils import timezone
+from rest_framework.test import APITestCase
+
+from user_accounts.models import CustomerSettings, PersonalIdentity, UserLocation
+from user_accounts.views import home_forecast as nws
+
+
+URL = "/api/v1/identity/home-forecast/"
+
+
+def response(value, code=200):
+    item = Mock(status_code=code)
+    item.json.return_value = value
+    return item
+
+
+class HomeForecastTests(APITestCase):
+    def setUp(self):
+        with nws._lock:
+            nws._cache.clear()
+            nws._inflight.clear()
+            nws._provider_times.clear()
+            nws._provider_backoff_until = 0
+        User = get_user_model()
+        self.owner = User.objects.create_user(username="forecast-test-a", email="forecast-a@example.com", password="safe-password-123")
+        self.other = User.objects.create_user(username="forecast-test-b", email="forecast-b@example.com", password="safe-password-123")
+        PersonalIdentity.objects.filter(user__in=[self.owner, self.other]).delete()
+
+    def home(self, user, country="US", latitude="38.912345", longitude="-77.012345"):
+        PersonalIdentity.objects.update_or_create(user=user, defaults={"use_current_for_weather": True})
+        return UserLocation.objects.create(user=user, kind=UserLocation.Kind.HOME, address_line1="Synthetic address only",
+                                           country=country, latitude=latitude, longitude=longitude)
+
+    def forecast_response(self, probability=40):
+        now = timezone.now()
+        return response({"properties": {"updated": now.isoformat(), "periods": [
+            {"name": "Today", "startTime": (now-timedelta(minutes=1)).isoformat(),
+             "endTime": (now+timedelta(hours=4)).isoformat(), "temperature": 62, "temperatureUnit": "F",
+             "shortForecast": "Partly Cloudy", "probabilityOfPrecipitation": {"value": probability}}
+        ]}})
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_authenticated_saved_home_only_and_shared_public_cache(self, get):
+        self.home(self.owner)
+        self.home(self.other, latitude="38.923459", longitude="-77.031234")
+        get.side_effect = [
+            response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80, "forecast": "https://unexpected.invalid/private"}}),
+            self.forecast_response(),
+        ]
+        self.client.force_authenticate(self.owner)
+        first = self.client.get(URL, {"latitude": "0", "longitude": "0"})
+        self.assertEqual(first.status_code, 200)
+        self.assertTrue(first.data["available"])
+        self.assertEqual(first.data["source"], "NWS")
+        self.assertEqual(first.data["kind"], "FORECAST")
+        self.assertEqual(first.data["forecast"]["temp_f"], 62)
+        self.assertEqual(first.data["forecast"]["precipitation_probability"], 40)
+        self.assertNotIn("latitude", str(first.data))
+        self.assertNotIn("Synthetic address", str(first.data))
+        self.assertEqual(get.call_args_list[0].args[0], "https://api.weather.gov/points/38.9,-77.0")
+        self.assertEqual(get.call_args_list[1].args[0], "https://api.weather.gov/gridpoints/LWX/90,80/forecast")
+        for call in get.call_args_list:
+            self.assertEqual(call.kwargs["allow_redirects"], False)
+            self.assertEqual(call.kwargs["timeout"], (2, 4))
+            self.assertNotIn("Authorization", call.kwargs["headers"])
+            self.assertIn("SyncWorks", call.kwargs["headers"]["User-Agent"])
+        self.client.force_authenticate(self.other)
+        other = self.client.get(URL)
+        self.assertEqual(other.data, first.data)
+        self.assertEqual(get.call_count, 2)
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_no_provisioning_or_provider_read_for_missing_disabled_foreign_or_no_coordinates(self, get):
+        self.client.force_authenticate(self.owner)
+        self.assertEqual(self.client.get(URL).data["reason"], "DISPLAY_DISABLED")
+        self.assertFalse(PersonalIdentity.objects.filter(user=self.owner).exists())
+        self.home(self.other)
+        PersonalIdentity.objects.create(user=self.owner)
+        self.assertEqual(self.client.get(URL).data["reason"], "SAVED_HOME_REQUIRED")
+        home = self.home(self.owner, country="CA")
+        self.assertEqual(self.client.get(URL).data["reason"], "US_ONLY")
+        home.country = "US"
+        home.latitude = None
+        home.save(update_fields=["country", "latitude"])
+        self.assertEqual(self.client.get(URL).data["reason"], "SAVED_COORDINATES_REQUIRED")
+        home.latitude = "38.912345"
+        home.save(update_fields=["latitude"])
+        PersonalIdentity.objects.filter(user=self.owner).update(use_current_for_weather=False)
+        self.assertEqual(self.client.get(URL).data["reason"], "DISPLAY_DISABLED")
+        PersonalIdentity.objects.filter(user=self.owner).update(use_current_for_weather=True)
+        CustomerSettings.objects.update_or_create(user=self.owner, defaults={"finance_profile": {"sync_assistant": {"live": {"weather_enabled": False}}}})
+        self.assertEqual(self.client.get(URL).data["reason"], "DISPLAY_DISABLED")
+        get.assert_not_called()
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_invalid_grid_and_rate_limit_fail_closed_without_paid_fallback(self, get):
+        self.home(self.owner)
+        self.client.force_authenticate(self.owner)
+        get.return_value = response({"properties": {"gridId": "../", "gridX": 90, "gridY": 80}})
+        self.assertEqual(self.client.get(URL).data, {"available": False, "reason": "FORECAST_UNAVAILABLE"})
+        self.assertEqual(self.client.get(URL).data["reason"], "FORECAST_UNAVAILABLE")
+        self.assertEqual(get.call_count, 1)
+        with nws._lock:
+            nws._cache.clear()
+        get.return_value = response({}, code=429)
+        self.assertEqual(self.client.get(URL).data["reason"], "FORECAST_UNAVAILABLE")
+        self.assertEqual(get.call_count, 2)
+        self.home(self.other, latitude="40.1", longitude="-74.1")
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(URL).data["reason"], "FORECAST_UNAVAILABLE")
+        self.assertEqual(get.call_count, 2)
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_missing_probability_is_not_zero(self, get):
+        self.home(self.owner)
+        self.client.force_authenticate(self.owner)
+        get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(None)]
+        self.assertIsNone(self.client.get(URL).data["forecast"]["precipitation_probability"])
+
+    def test_cache_bounded_and_inflight_deduped(self):
+        with nws._lock:
+            nws._inflight.add(("point", 1, 2))
+        with self.assertRaises(nws.ForecastUnavailable):
+            nws._cached(("point", 1, 2), 10, lambda: self.fail("duplicate loader"))
+        for i in range(nws.MAX_CACHE + 12):
+            nws._cached(("public", i), 60, lambda: {"value": i})
+        self.assertEqual(len(nws._cache), nws.MAX_CACHE)
+
+    def test_anonymous_denied(self):
+        self.client.force_authenticate(None)
+        self.assertIn(self.client.get(URL).status_code, (401, 403))
