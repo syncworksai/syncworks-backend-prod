@@ -19,7 +19,7 @@ def _time_value(value) -> str:
     return "18:00"
 
 
-def sync_health_plan_to_calendar(profile) -> None:
+def sync_health_plan_to_calendar(profile, *, only_ids=None) -> None:
     snapshot = profile.snapshot_json if isinstance(profile.snapshot_json, dict) else {}
     plan = snapshot.get("week_plan") if isinstance(snapshot.get("week_plan"), list) else []
     profile_data = profile.profile_json if isinstance(profile.profile_json, dict) else {}
@@ -35,6 +35,8 @@ def sync_health_plan_to_calendar(profile) -> None:
         if not isinstance(item, dict) or not item.get("ymd") or not (item.get("workout_name") or item.get("name")):
             continue
         health_id = str(item.get("id") or f"{item.get('ymd')}-{index}")[:255]
+        if only_ids is not None and health_id not in only_ids:
+            continue
         if str(item.get("status") or "").strip().lower() in {"skipped", "rescheduled", "cancelled", "canceled"}:
             continue
         try:
@@ -71,11 +73,12 @@ def sync_health_plan_to_calendar(profile) -> None:
         )
         active_ids.append(health_id)
 
-    PersonalCalendarEvent.objects.filter(
-        owner=profile.user,
-        source=PersonalCalendarEvent.Source.HEALTH,
-        external_calendar_id="health-plan",
-    ).exclude(external_event_id__in=active_ids).update(status=PersonalCalendarEvent.Status.ARCHIVED)
+    if only_ids is None:
+        PersonalCalendarEvent.objects.filter(
+            owner=profile.user,
+            source=PersonalCalendarEvent.Source.HEALTH,
+            external_calendar_id="health-plan",
+        ).exclude(external_event_id__in=active_ids).update(status=PersonalCalendarEvent.Status.ARCHIVED)
 
 
 def sync_nutrition_plan_to_calendar(profile) -> list[str]:

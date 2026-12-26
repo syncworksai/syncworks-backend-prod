@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+from datetime import date, datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
 import requests
@@ -491,11 +494,109 @@ class CustomerHealthMeView(APIView):
         serializer = CustomerHealthProfileSerializer(profile)
         return Response(serializer.data)
 
+    def _approve_workout_plan(self, request, profile, approval):
+        # This action is only an append of the exact reviewed rows. The caller
+        # cannot replace a snapshot, reserve another account, or change existing events.
+        if not isinstance(approval, dict):
+            return Response({"detail": "A reviewed workout plan is required."}, status=400)
+        plan_id = str(approval.get("plan_id") or "").strip()
+        rows = approval.get("workouts")
+        if not plan_id or len(plan_id) > 160 or not isinstance(rows, list) or not 1 <= len(rows) <= 7:
+            return Response({"detail": "Invalid workout plan approval."}, status=400)
+        approved = []
+        ids, dates = set(), set()
+        for row in rows:
+            if not isinstance(row, dict):
+                return Response({"detail": "Invalid workout."}, status=400)
+            row_id = str(row.get("id") or "").strip()
+            day = str(row.get("ymd") or "")
+            clock = str(row.get("time") or "")
+            name = str(row.get("workout_name") or "").strip()
+            exercises = row.get("exercises")
+            try:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", clock):
+                    raise ValueError()
+                date.fromisoformat(day)
+                duration = int(row.get("duration_minutes"))
+                if not 10 <= duration <= 180:
+                    raise ValueError()
+            except (TypeError, ValueError):
+                return Response({"detail": "Every reviewed workout needs a valid date, time and duration."}, status=400)
+            if (not row_id or len(row_id) > 180 or row_id in ids or day in dates or not name or len(name) > 180
+                or not isinstance(exercises, list) or not 1 <= len(exercises) <= 20
+                or any(not isinstance(e, dict) or not str(e.get("name") or "").strip() or len(str(e.get("name"))) > 180 for e in exercises)):
+                return Response({"detail": "Workouts must be unique and contain valid exercises."}, status=400)
+            ids.add(row_id)
+            dates.add(day)
+            # Approval stores a plan only, not completed sets, health results or calendar IDs.
+            valid_exercises = []
+            for e in exercises:
+                clean = {k: val for k, val in e.items() if k in {"id", "name", "catalog_id", "equipment", "primary_muscles", "secondary_muscles", "movement_pattern", "sets", "reps", "planned_sets", "planned_reps", "rest_seconds", "notes", "previous_actual", "weight_unit", "weight_basis", "category", "tracking_type"}}
+                clean["set_logs"] = []
+                clean["completed"] = False
+                clean["skipped"] = False
+                valid_exercises.append(clean)
+            clean_row = {k: val for k, val in row.items() if k in {"day_label", "focus", "location", "workout_location_name", "training_location", "note", "title"}}
+            clean_row.update(id=row_id, workout_id=row_id, workout_name=name, ymd=day, time=clock,
+                             duration_minutes=duration, status="Planned", source="coach_chat",
+                             coach_plan_approval_id=plan_id, exercises=valid_exercises)
+            approved.append(clean_row)
+
+        snapshot = dict(profile.snapshot_json or {})
+        existing = snapshot.get("week_plan", [])
+        if not isinstance(existing, list):
+            return Response({"detail": "Review the existing planner first."}, status=409)
+        by_id = {str(row.get("id")): row for row in existing if isinstance(row, dict) and row.get("id")}
+        matches = [by_id[row_id] for row_id in ids if row_id in by_id]
+        replay = bool(matches)
+        if replay:
+            if len(matches) != len(ids) or any(row.get("coach_plan_approval_id") != plan_id for row in matches):
+                return Response({"detail": "This plan conflicts with an existing workout; nothing was changed."}, status=409)
+            # The previously approved rows may now have been edited by the user; do not rewrite them.
+            if any(any(by_id[row["id"]].get(k) != row.get(k) for k in ("ymd","time","workout_name","duration_minutes")) for row in approved):
+                return Response({"detail":"The approved workout changed; review your planner."},status=409)
+        elif any(isinstance(row, dict) and row.get("ymd") in dates and (row.get("workout_name") or row.get("name")) for row in existing):
+            return Response({"detail": "A workout already exists on a reviewed date; no changes were made."}, status=409)
+        else:
+            # Do not schedule an elapsed slot; use the same timezone as Health calendar sync.
+            try:
+                zone = ZoneInfo(str((profile.profile_json or {}).get("timezone") or snapshot.get("timezone") or "America/Chicago"))
+            except (ZoneInfoNotFoundError, ValueError):
+                zone = ZoneInfo("America/Chicago")
+            if any(datetime.fromisoformat(f"{row['ymd']}T{row['time']}:00").replace(tzinfo=zone) <= timezone.now() for row in approved):
+                return Response({"detail":"A reviewed time already passed; generate a new proposal."},status=409)
+            # Defend against orphaned existing calendar events with the same ID.
+            if PersonalCalendarEvent.objects.filter(owner=request.user, source=PersonalCalendarEvent.Source.HEALTH,
+                    external_calendar_id="health-plan", external_event_id__in=ids).exists():
+                return Response({"detail": "An existing calendar event uses one of these workout ids."}, status=409)
+            snapshot["week_plan"] = sorted([*existing, *approved], key=lambda row: (str(row.get("ymd", "")), str(row.get("time", ""))) if isinstance(row, dict) else ("", ""))
+            saved_proposal = snapshot.get("coach_plan_proposal")
+            if isinstance(saved_proposal, dict) and saved_proposal.get("id") == plan_id:
+                snapshot["coach_plan_proposal"] = {**saved_proposal, "status": "approved_pending_verification"}
+            profile.snapshot_json = snapshot
+            profile.save(update_fields=["snapshot_json", "updated_at"])
+            # Only create these newly approved internal events. No other schedule or nutrition changes.
+            sync_health_plan_to_calendar(profile, only_ids=ids)
+        events = list(PersonalCalendarEvent.objects.filter(
+            owner=request.user, source=PersonalCalendarEvent.Source.HEALTH,
+            external_calendar_id="health-plan", status=PersonalCalendarEvent.Status.ACTIVE,
+            external_event_id__in=ids,
+        ).values("id", "external_event_id", "title", "start_at", "end_at"))
+        verified = {event["external_event_id"] for event in events}
+        receipt = {"saved": True, "approval_id": plan_id, "replayed": replay,
+                   "expected_workout_ids": sorted(ids), "verified_workout_ids": sorted(verified),
+                   "missing_workout_ids": sorted(ids - verified), "calendar_events": events, "calendar_verified": ids == verified}
+        return Response({**CustomerHealthProfileSerializer(profile).data, "execution_receipt": receipt})
+
     def patch(self, request):
         with transaction.atomic():
             profile = self.get_object(request)
             profile = CustomerHealthProfile.objects.select_for_update().get(pk=profile.pk)
             payload = request.data.copy()
+            if "approve_workout_plan" in payload:
+                if set(payload.keys()) != {"approve_workout_plan"}:
+                    return Response({"detail": "Workout approval must be a separate action."}, status=400)
+                return self._approve_workout_plan(request, profile, payload["approve_workout_plan"])
             if "profile_json" in payload:
                 incoming = payload["profile_json"]
                 if not isinstance(incoming, dict):
@@ -520,6 +621,27 @@ class CustomerHealthMeView(APIView):
                     incoming_snapshot["_active_workout"] = stored_snapshot["_active_workout"]
                 if "_deleted_workout_ids" in stored_snapshot:
                     incoming_snapshot["_deleted_workout_ids"] = stored_snapshot["_deleted_workout_ids"]
+                # Delayed profile autosaves cannot drop newly approved workout rows.
+                old_plan = stored_snapshot.get("week_plan", [])
+                approved_rows = {str(row.get("id")): row for row in old_plan if isinstance(row, dict) and row.get("coach_plan_approval_id") and row.get("id")} if isinstance(old_plan, list) else {}
+                if approved_rows:
+                    next_plan = incoming_snapshot.get("week_plan", [])
+                    if not isinstance(next_plan, list):
+                        return Response({"detail": "Review the existing workout planner before updating it."}, status=409)
+                    seen = set()
+                    protected = []
+                    for row in next_plan:
+                        row_id = str(row.get("id")) if isinstance(row, dict) else ""
+                        stored_row = approved_rows.get(row_id)
+                        if stored_row:
+                            if row_id in seen:
+                                continue
+                            seen.add(row_id)
+                            if row.get("coach_plan_approval_id") != stored_row.get("coach_plan_approval_id"):
+                                row = stored_row
+                        protected.append(row)
+                    protected.extend(row for row_id, row in approved_rows.items() if row_id not in seen)
+                    incoming_snapshot["week_plan"] = protected
                 payload["snapshot_json"] = incoming_snapshot
             if "history_json" in payload:
                 incoming_history = payload["history_json"]
