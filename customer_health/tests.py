@@ -259,6 +259,50 @@ class CustomerHealthProfileTests(TestCase):
         self.assertEqual(response.data["code"], "health_ai_upgrade_required")
         provider.assert_not_called()
 
+    def test_approved_workout_append_is_atomic_and_does_not_touch_existing_calendar(self):
+        from personal_calendar.models import PersonalCalendarEvent
+        from .calendar_sync import sync_health_plan_to_calendar
+        old = {"id":"old","ymd":"2027-01-04","time":"09:00","workout_name":"Existing workout","status":"Planned","exercises":[{"name":"Row"}]}
+        profile = CustomerHealthProfile.objects.create(user=self.user, snapshot_json={"week_plan":[old],"_active_workout":{"session":{"id":"active"}}})
+        sync_health_plan_to_calendar(profile)
+        event = PersonalCalendarEvent.objects.get(owner=self.user,external_event_id="old")
+        event.title = "Manually retained title"
+        event.save(update_fields=["title"])
+        new = {"id":"approved-a","ymd":"2027-01-05","time":"09:00","duration_minutes":30,"workout_name":"Reviewed strength","exercises":[{"id":"e","name":"Row","sets":2,"reps":"8-10","set_logs":[{"actual_reps":999}],"completed":True}]}
+        payload={"approve_workout_plan":{"plan_id":"reviewed-a","workouts":[new]}}
+        response=self.client.patch("/api/v1/customer-health/me/",payload,format="json")
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.data["execution_receipt"]["verified_workout_ids"],["approved-a"])
+        profile.refresh_from_db()
+        self.assertEqual(profile.snapshot_json["_active_workout"]["session"]["id"],"active")
+        self.assertEqual(profile.snapshot_json["week_plan"][0],old)
+        self.assertEqual(profile.snapshot_json["week_plan"][1]["exercises"][0]["set_logs"],[])
+        event.refresh_from_db()
+        self.assertEqual(event.title,"Manually retained title")
+        replay=self.client.patch("/api/v1/customer-health/me/",payload,format="json")
+        self.assertTrue(replay.data["execution_receipt"]["replayed"])
+        conflict=self.client.patch("/api/v1/customer-health/me/",{"approve_workout_plan":{"plan_id":"reviewed-b","workouts":[{**new,"id":"conflict"}]}},format="json")
+        self.assertEqual(conflict.status_code,409)
+        # An already queued generic autosave lacking the new row cannot remove it.
+        stale=self.client.patch("/api/v1/customer-health/me/",{"snapshot_json":{"week_plan":[old]}},format="json")
+        self.assertEqual(stale.status_code,200)
+        profile.refresh_from_db()
+        self.assertEqual({r["id"] for r in profile.snapshot_json["week_plan"]},{"old","approved-a"})
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=self.user, external_event_id="approved-a",status="ACTIVE").count(),1)
+    def test_approved_workout_scope_and_conflict_fail_closed(self):
+        from personal_calendar.models import PersonalCalendarEvent
+        other=get_user_model().objects.create_user(username="other-plan-user",email="other-plan@example.com")
+        CustomerHealthProfile.objects.create(user=other,snapshot_json={"week_plan":[{"id":"other-plan","ymd":"2027-01-05","workout_name":"Private"}]})
+        row={"id":"new-local","ymd":"2027-01-05","time":"09:00","duration_minutes":30,"workout_name":"My workout","exercises":[{"name":"Row"}]}
+        bad=self.client.patch("/api/v1/customer-health/me/",{"approve_workout_plan":{"plan_id":"a","workouts":[{**row,"time":"not-a-time"}]}},format="json")
+        self.assertEqual(bad.status_code,400)
+        anon=APIClient().patch("/api/v1/customer-health/me/",{"approve_workout_plan":{"plan_id":"a","workouts":[row]}},format="json")
+        self.assertEqual(anon.status_code,401)
+        good=self.client.patch("/api/v1/customer-health/me/",{"approve_workout_plan":{"plan_id":"a","workouts":[row]}},format="json")
+        self.assertEqual(good.status_code,200)
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=other).count(),0)
+        self.assertEqual(CustomerHealthProfile.objects.get(user=other).snapshot_json["week_plan"][0]["id"],"other-plan")
+
 
 class HealthUsageBudgetTests(TestCase):
     def setUp(self):
