@@ -371,6 +371,61 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertIsNone(self.tenant.user)
 
 
+    def test_stale_invite_cannot_claim_tenant_after_contact_change(self):
+        self.client.force_authenticate(self.owner)
+        invited = self.client.post(
+            f"/api/v1/pm-hub/tenants/{self.tenant.id}/send-invite/",
+            {"mode": PMTenantInvitation.Mode.TENANT_ONBOARDING},
+            format="json", **self.owner_headers(),
+        )
+        self.assertEqual(invited.status_code, 201, invited.data)
+        invite = PMTenantInvitation.objects.get(pk=invited.data["id"])
+        # Simulate a legacy/manual correction that did not revoke an old code.
+        self.tenant.email = "corrected@example.com"
+        self.tenant.save(update_fields=["email"])
+        self.client.force_authenticate(self.tenant_user)
+        denied = self.client.post(
+            "/api/v1/pm-hub/tenant-invitations/accept/",
+            {"code": invite.code, "first_name": "Must not overwrite"}, format="json",
+        )
+        self.assertEqual(denied.status_code, 409, denied.data)
+        self.tenant.refresh_from_db()
+        invite.refresh_from_db()
+        self.assertIsNone(self.tenant.user_id)
+        self.assertEqual(self.tenant.first_name, "Taylor")
+        self.assertEqual(invite.status, PMTenantInvitation.Status.PENDING)
+        self.assertEqual(self.client.get("/api/v1/pm-hub/billing/my-account/").status_code, 404)
+
+    def test_invite_cannot_transfer_tenant_records_to_another_account(self):
+        self.create_active_lease()
+        self.connect_tenant()
+        replacement = User.objects.create_user(
+            username="replacement-synthetic", email="replacement@example.com", password="safe-password-123",
+        )
+        self.tenant.refresh_from_db()
+        self.tenant.email = replacement.email
+        self.tenant.save(update_fields=["email"])
+        self.client.force_authenticate(self.owner)
+        invited = self.client.post(
+            f"/api/v1/pm-hub/tenants/{self.tenant.id}/send-invite/",
+            {"mode": PMTenantInvitation.Mode.TENANT_ONBOARDING},
+            format="json", **self.owner_headers(),
+        )
+        self.assertEqual(invited.status_code, 201, invited.data)
+        invite = PMTenantInvitation.objects.get(pk=invited.data["id"])
+        self.client.force_authenticate(replacement)
+        denied = self.client.post(
+            "/api/v1/pm-hub/tenant-invitations/accept/",
+            {"code": invite.code, "first_name": "Must not overwrite"}, format="json",
+        )
+        self.assertEqual(denied.status_code, 409, denied.data)
+        self.tenant.refresh_from_db()
+        invite.refresh_from_db()
+        self.assertEqual(self.tenant.user_id, self.tenant_user.pk)
+        self.assertEqual(self.tenant.first_name, "Taylor")
+        self.assertEqual(invite.status, PMTenantInvitation.Status.PENDING)
+        self.assertEqual(self.client.get("/api/v1/pm-hub/billing/my-account/").status_code, 404)
+
     def test_monthly_section8_reconciliation_preserves_history_and_is_idempotent(self):
         lease = self.create_active_lease()
         lease.section8 = True
