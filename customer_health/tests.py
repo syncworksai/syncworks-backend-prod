@@ -392,3 +392,150 @@ class HealthUsageBudgetTests(TestCase):
     def test_provider_preflight_migration_disabled(self):
         from .provider_budget import preflight
         self.assertIsNone(preflight(self.user, "speech", model="test", text="hello"))
+
+
+class HealthRealtimeVoicePilotTests(TestCase):
+    def setUp(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        self.user = get_user_model().objects.create_user(
+            username="live-coach-owner", email="jacoblord7@outlook.com",
+            email_verified=True,
+        )
+        self.other = get_user_model().objects.create_user(
+            username="live-coach-other", email="other@example.com",
+            email_verified=True,
+        )
+        self.settings = override_settings(
+            FREELANCE_PILOT_USER_ID=str(self.user.pk),
+            HEALTH_REALTIME_PILOT_ENABLED=True,
+            HEALTH_REALTIME_PROVIDER_CONTRACT_VERIFIED=True,
+            HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+            HEALTH_REALTIME_AGENT_ID="agent_mock",
+            HEALTH_REALTIME_BRANCH_ID="agtbrch_mock",
+            HEALTH_REALTIME_VERSION_ID="agtvrsn_mock",
+            HEALTH_REALTIME_MAX_SESSION_MICROS=200000,
+        )
+        self.settings.enable()
+        self.addCleanup(self.settings.disable)
+        self.now = timezone.now()
+        self.period = {"period_start": self.now-timedelta(days=1), "period_end": self.now+timedelta(days=29)}
+        self.profile = CustomerHealthProfile.objects.create(user=self.user, profile_json={
+            "health_ai_period_verified": True,
+            "health_ai_period_start": self.period["period_start"].isoformat(),
+            "health_ai_period_end": self.period["period_end"].isoformat(),
+        }, snapshot_json={"_active_workout":{"session":{"id":"active-test","status":"active"}}})
+        self.provider = {
+            "agent_id":"agent_mock", "branch_id":"agtbrch_mock", "version_id":"agtvrsn_mock",
+            "config":{
+                "platform_settings.auth":{"enable_auth":True},
+                "platform_settings.privacy":{"record_voice":False,"zero_retention_mode":True},
+                "platform_settings.call_limits":{"agent_concurrency_limit":1,"daily_limit":2,"bursting_enabled":False},
+                "conversation_config.conversation":{"max_duration_seconds":180,"file_input":{"enabled":False},
+                    "persistent_sessions":{"enabled":False},"monitoring_enabled":False},
+                "conversation_config.agent.prompt":{"tools":[],"tool_ids":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":{}}},
+            },
+        }
+
+    def claim(self, **changes):
+        from uuid import uuid4
+        from .realtime_voice_pilot import CONSENT_VERSION, prepare_private_voice_claim
+        values = dict(owner=self.user, session_id="active-test", request_id=str(uuid4()),
+                      consent_version=CONSENT_VERSION, provider_snapshot=self.provider)
+        values.update(changes)
+        return prepare_private_voice_claim(**values)
+
+    def test_readiness_is_authenticated_read_only_and_never_issues_token(self):
+        from .models import HealthUsageReservation
+        from user_accounts.models import AuditLog
+        from .realtime_voice_pilot import CLAIM_ACTION
+        url="/api/v1/customer-health/voice/live-readiness/"
+        client=APIClient()
+        self.assertEqual(client.get(url).status_code, 401)
+        client.force_authenticate(user=self.user)
+        response=client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.data["available"])
+        self.assertEqual(response.data["status"],"private_pilot_not_activated")
+        self.assertNotIn("token",response.data)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertEqual(client.post(url,{},format="json").status_code,405)
+        client.force_authenticate(user=self.other)
+        self.assertEqual(client.get(url).data["status"],"not_available")
+        self.assertFalse(CustomerHealthProfile.objects.filter(user=self.other).exists())
+        self.assertFalse(HealthUsageReservation.objects.exists())
+        self.assertFalse(AuditLog.objects.filter(action=CLAIM_ACTION).exists())
+
+    def test_disabled_unverified_and_cross_owner_requests_never_reserve(self):
+        from .usage_budget import UsageDenied
+        from .models import HealthUsageReservation
+        for key in ("HEALTH_REALTIME_PILOT_ENABLED","HEALTH_REALTIME_PROVIDER_CONTRACT_VERIFIED","HEALTH_PROVIDER_BUDGET_ENFORCEMENT"):
+            with override_settings(**{key:False}):
+                with self.assertRaises(UsageDenied):
+                    self.claim()
+        for changes in ({"owner":self.other},{"session_id":"stale"},{"consent_version":"old"},{"request_id":"replay"}):
+            with self.assertRaises(UsageDenied):
+                self.claim(**changes)
+        self.assertFalse(HealthUsageReservation.objects.exists())
+
+    def test_current_unsafe_provider_profile_and_version_drift_denied(self):
+        from copy import deepcopy
+        from .usage_budget import UsageDenied
+        from .models import HealthUsageReservation
+        cases=[
+            ("platform_settings.auth","enable_auth",False),
+            ("platform_settings.privacy","record_voice",True),
+            ("platform_settings.privacy","zero_retention_mode",False),
+            ("platform_settings.call_limits","agent_concurrency_limit",-1),
+            ("platform_settings.call_limits","daily_limit",100000),
+            ("conversation_config.conversation","max_duration_seconds",600),
+            ("conversation_config.conversation","file_input",{"enabled":True}),
+            ("conversation_config.agent.prompt","tools",[{"type":"webhook"}]),
+        ]
+        for scope,key,value in cases:
+            config=deepcopy(self.provider)
+            config["config"][scope][key]=value
+            with self.subTest(scope=scope,key=key):
+                with self.assertRaises(UsageDenied):
+                    self.claim(provider_snapshot=config)
+        with self.assertRaises(UsageDenied):
+            self.claim(provider_snapshot={**self.provider,"version_id":"agtvrsn_other"})
+        self.assertFalse(HealthUsageReservation.objects.exists())
+
+    def test_reservation_shares_existing_cap_and_ambiguous_claim_blocks_replay(self):
+        from .models import HealthUsageReservation, HealthUsagePeriod
+        from .usage_budget import reserve_usage, UsageDenied
+        from uuid import uuid4
+        from user_accounts.models import AuditLog
+        from .realtime_voice_pilot import CLAIM_ACTION
+        reserve_usage(user=self.user,request_id=uuid4(),channel="ai",maximum_micros=1800000,**self.period)
+        key=str(uuid4())
+        result=self.claim(request_id=key)
+        self.assertEqual(result["state"],"reserved_not_connected")
+        self.assertNotIn("token",result)
+        self.assertEqual(HealthUsagePeriod.objects.get(user=self.user).speech_micros,200000)
+        self.assertEqual(HealthUsageReservation.objects.count(),2)
+        with self.assertRaises(UsageDenied):
+            self.claim(request_id=key)
+        with self.assertRaises(UsageDenied):
+            self.claim()
+        self.assertEqual(AuditLog.objects.filter(actor=self.user,action=CLAIM_ACTION).count(),1)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.snapshot_json["_active_workout"]["session"]["id"],"active-test")
+        self.assertEqual(self.profile.history_json,[])
+
+    def test_missing_period_and_combined_spending_cap_fail_closed(self):
+        from .usage_budget import reserve_usage, UsageDenied
+        from .models import HealthUsageReservation
+        from uuid import uuid4
+        original=self.profile.profile_json
+        self.profile.profile_json={}
+        self.profile.save(update_fields=["profile_json"])
+        with self.assertRaises(UsageDenied):
+            self.claim()
+        self.profile.profile_json=original
+        self.profile.save(update_fields=["profile_json"])
+        reserve_usage(user=self.user,request_id=uuid4(),channel="ai",maximum_micros=1800001,**self.period)
+        with self.assertRaises(UsageDenied):
+            self.claim()
+        self.assertEqual(HealthUsageReservation.objects.count(),1)
