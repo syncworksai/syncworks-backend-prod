@@ -145,3 +145,37 @@ class BusinessCreationMarketplaceConsentTests(TestCase):
         response = self.client.patch(detail, {"accepts_marketplace_tickets": False}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertFalse(Business.objects.get(pk=pk).accepts_marketplace_tickets)
+
+
+class BusinessLeadPreviewScopeTests(TestCase):
+    def test_preview_is_owned_business_and_pipeline_scoped_even_for_platform_admin(self):
+        from user_accounts.models.sales_os import SalesPipeline, Prospect, ProspectStage
+        User = get_user_model()
+        owner = User.objects.create_user(username="lead-preview-owner", email="lead-preview-owner@example.test", password="TestOnlyPassword123!", is_superuser=True)
+        other = User.objects.create_user(username="lead-preview-other", email="lead-preview-other@example.test", password="TestOnlyPassword123!")
+        business = Business.objects.create(owner=owner, name="Synthetic selected")
+        second = Business.objects.create(owner=owner, name="Synthetic other business")
+        foreign = Business.objects.create(owner=other, name="Synthetic foreign")
+        main = SalesPipeline.objects.create(business=business, name="Own", created_by=owner)
+        stage = ProspectStage.objects.create(pipeline=main, name="New")
+        first = Prospect.objects.create(pipeline=main, name="First", stage=stage, status=Prospect.STATUS_OPEN)
+        won = Prospect.objects.create(pipeline=main, name="Won", status=Prospect.STATUS_WON)
+        other_row = Prospect.objects.create(pipeline=main, name="Other", status=Prospect.STATUS_LOST)
+        for associated, creator in ((second, owner), (foreign, other), (None, owner), (business, other)):
+            pipeline = SalesPipeline.objects.create(business=associated, name="Excluded", created_by=creator)
+            Prospect.objects.create(pipeline=pipeline, name="Must not appear")
+        client = APIClient()
+        client.force_authenticate(owner)
+        url = "/api/v1/sales/prospects/business-preview/"
+        self.assertEqual(client.get(url).status_code, 400)
+        denied = client.get(url, {"business_id": foreign.pk})
+        self.assertEqual(denied.status_code, 403, denied.data)
+        result = client.get(url, {"business_id": business.pk})
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["business_id"], business.pk)
+        self.assertEqual(result.data["counts"], {"total":3,"new":1,"other":1,"won":1})
+        self.assertEqual({r["id"] for r in result.data["rows"]}, {first.pk, won.pk, other_row.pk})
+        self.assertEqual(Prospect.objects.count(), 7)
+        self.assertEqual(client.post(url, {"business_id": business.pk}, format="json").status_code, 405)
+        client.force_authenticate(other)
+        self.assertEqual(client.get(url, {"business_id": business.pk}).status_code, 403)
