@@ -18,6 +18,7 @@ from .voice_views import (
     HealthVoiceSpeakView,
 )
 from .forge_voice_views import ForgeVoiceSpeakView
+from .realtime_voice_pilot import HealthRealtimeVoiceReadinessView
 from .workout_progression import HealthWorkoutProgressionView
 from .workout_views import (
     HealthActiveWorkoutView,
@@ -73,6 +74,7 @@ urlpatterns = [
         NutritionAnalyzeView.as_view(),
         name="nutrition-analyze",
     ),
+    path("voice/live-readiness/", HealthRealtimeVoiceReadinessView.as_view(), name="voice-live-readiness"),
     path(
         "voice/options/",
         HealthVoiceOptionsView.as_view(),
