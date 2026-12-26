@@ -70,7 +70,7 @@ def _manual_signature(day, exercises, *, loose=False):
             unit = str(row.get("weight_unit") or "").lower().replace("lbs", "lb")
             if not name or not re.fullmatch(r"[1-9]\d{0,2}", reps):
                 raise ValueError("Missing actual set data.")
-            values = [int(reps), weight, unit]
+            values = [int(reps), weight, unit, str(row.get("set_type") or "working")]
             if not loose:
                 values.extend([str(row.get("reps_basis") or "total"), str(row.get("weight_basis") or "unspecified")])
             sets.append(values)
@@ -127,6 +127,9 @@ def _build_manual_workout(payload, profile):
             unit = str(row.get("unit") or "").strip().lower()
             basis = str(row.get("weight_basis") or "").strip()
             reps_basis = str(row.get("reps_basis") or "").strip()
+            set_type = str(row.get("set_type") or "").strip()
+            if set_type not in {"working","warmup"}:
+                raise ValueError("Confirm whether each set was working or warm-up.")
             if basis not in {"total","per_hand","per_side","bodyweight","unspecified"} or reps_basis not in {"total","each_side"}:
                 raise ValueError("Confirm repetition and load conventions.")
             if basis == "bodyweight":
@@ -135,7 +138,7 @@ def _build_manual_workout(payload, profile):
                 unit = ""
             elif Decimal(weight) < 0 or unit not in {"lb","kg"}:
                 raise ValueError("Confirm pounds or kilograms.")
-            logs.append({"id": f"manual-{index+1}-set-{ordinal+1}","set_type":"working","actual_reps":reps,"reps":reps,"actual_weight":weight,"weight":weight,
+            logs.append({"id": f"manual-{index+1}-set-{ordinal+1}","set_type":set_type,"actual_reps":reps,"reps":reps,"actual_weight":weight,"weight":weight,
                         "weight_unit":unit,"weight_basis":basis,"reps_basis":reps_basis,
                         "set_duration_seconds":None,"manual_reported":True})
         total_sets += len(logs)
@@ -148,6 +151,8 @@ def _build_manual_workout(payload, profile):
             "completed_at":day,"finished_at":day,"completion_time_unknown":True,
             "duration_known":duration is not None,"total_seconds":duration*60 if duration is not None else None,
             "active_seconds":None,"rest_seconds":None,"idle_seconds":None,"completed_sets":total_sets,
+            "working_sets":sum(row["set_type"]=="working" for e in exercises for row in e["set_logs"]),
+            "warmup_sets":sum(row["set_type"]=="warmup" for e in exercises for row in e["set_logs"]),
             "scheduled_instance_completed":False,"completion_notes":notes,"exercises":exercises}
 
 

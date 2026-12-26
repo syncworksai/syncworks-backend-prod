@@ -226,7 +226,7 @@ class HealthWorkoutPersistenceTests(TestCase):
         from django.utils import timezone
         day=(timezone.localdate()-timedelta(days=1)).isoformat()
         profile=CustomerHealthProfile.objects.create(user=self.user,snapshot_json={"_active_workout":{"session":{"id":"pending-active"}},"week_plan":[{"id":"planned","ymd":day,"status":"Planned","workout_name":"Scheduled"}]})
-        payload={"manual_history":{"date":day,"duration_minutes":None,"notes":"Owner reported", "exercises":[{"name":"Synthetic cable exercise","sets":[{"reps":10,"weight":"40","unit":"lb","reps_basis":"each_side","weight_basis":"unspecified"},{"reps":8,"weight":"45","unit":"lb","reps_basis":"each_side","weight_basis":"unspecified"}]}]}}
+        payload={"manual_history":{"date":day,"duration_minutes":None,"notes":"Owner reported", "exercises":[{"name":"Synthetic cable exercise","sets":[{"reps":10,"weight":"40","unit":"lb","reps_basis":"each_side","weight_basis":"unspecified","set_type":"warmup"},{"reps":8,"weight":"45","unit":"lb","reps_basis":"each_side","weight_basis":"unspecified","set_type":"working"}]}]}}
         first=self.client.post("/api/v1/customer-health/workout-sessions/",payload,format="json")
         self.assertEqual(first.status_code,200)
         record=first.data["session"]
@@ -237,6 +237,8 @@ class HealthWorkoutPersistenceTests(TestCase):
         self.assertTrue(record["completion_time_unknown"])
         self.assertEqual(record["exercises"][0]["set_logs"][0]["actual_reps"],"10")
         self.assertEqual(record["exercises"][0]["set_logs"][0]["reps_basis"],"each_side")
+        self.assertEqual(record["working_sets"],1)
+        self.assertEqual(record["warmup_sets"],1)
         self.assertFalse(record["scheduled_instance_completed"])
         self.assertIsNone(record["exercises"][0]["set_logs"][0]["set_duration_seconds"])
         again=self.client.post("/api/v1/customer-health/workout-sessions/",payload,format="json")
@@ -252,7 +254,7 @@ class HealthWorkoutPersistenceTests(TestCase):
         day=(timezone.localdate()-timedelta(days=1)).isoformat()
         other=get_user_model().objects.create_user(username="other-manual-workout",email="manual-other@example.com")
         CustomerHealthProfile.objects.create(user=other,history_json=[{"id":"private"}])
-        payload={"manual_history":{"date":day,"duration_minutes":None,"exercises":[{"name":"Synthetic exercise","sets":[{"reps":9,"weight":"50","unit":"", "reps_basis":"total","weight_basis":"total"}]}]}}
+        payload={"manual_history":{"date":day,"duration_minutes":None,"exercises":[{"name":"Synthetic exercise","sets":[{"reps":9,"weight":"50","unit":"", "reps_basis":"total","weight_basis":"total","set_type":"working"}]}]}}
         response=self.client.post("/api/v1/customer-health/workout-sessions/",payload,format="json")
         self.assertEqual(response.status_code,400)
         payload["manual_history"]["exercises"][0]["sets"][0]["unit"]="kg"
