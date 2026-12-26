@@ -312,6 +312,9 @@ class BusinessSerializer(serializers.ModelSerializer):
         return attrs
 
     def create(self, validated_data):
+        # New API-created companies receive marketplace requests only after an
+        # explicit opt-in. Do not alter existing records or apply a PATCH default.
+        validated_data.setdefault("accepts_marketplace_tickets", False)
         services = validated_data.pop("services_offered", [])
         business = super().create(validated_data)
 
