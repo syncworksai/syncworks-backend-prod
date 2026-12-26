@@ -442,6 +442,13 @@ class PMTenantInvitationViewSet(viewsets.ReadOnlyModelViewSet):
         if request.user.email.lower() != invite.sent_to_email.lower():
             return Response({"detail": "Sign in with the invited email address."}, status=status.HTTP_403_FORBIDDEN)
         tenant = invite.tenant
+        # A pending link is not authority to take over an already-connected
+        # resident account or claim a record after its contact email changed.
+        # The invite and its related tenant are row-locked by the query above.
+        if tenant.email.strip().lower() != invite.sent_to_email.strip().lower():
+            return Response({"detail": "The tenant contact changed. Ask your property manager for a new invitation."}, status=status.HTTP_409_CONFLICT)
+        if tenant.user_id is not None and tenant.user_id != request.user.id:
+            return Response({"detail": "This tenant record is linked to a different account. Ask your property manager to review the connection."}, status=status.HTTP_409_CONFLICT)
         if invite.mode == PMTenantInvitation.Mode.TENANT_ONBOARDING:
             for field in ("first_name", "last_name", "phone"):
                 value = request.data.get(field)
