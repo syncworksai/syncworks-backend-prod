@@ -248,3 +248,22 @@ class FounderOutreachTests(TestCase):
         self.assertEqual(Notification.objects.filter(title="Connected with "+self.first.name, recipient=self.member).count(), 1)
         self.assertEqual(AuditLog.objects.filter(action="business.customer_connection_claimed", actor=self.member).count(), 1)
         self.assertEqual(self.client.post(url, {"token": invitation_token(conflict, contact)}, format="json").status_code, 409)
+
+    def test_business_owner_can_request_review_but_cannot_self_verify_or_review_other_business(self):
+        url = f"/api/v1/identity/businesses/{self.second.pk}/trust/"
+        self.client.force_authenticate(self.other)
+        status = self.client.get(url)
+        self.assertEqual(status.status_code, 200)
+        self.assertFalse(status.data["can_submit_review"])
+        self.assertFalse(BusinessVerification.objects.filter(business=self.second).exists())
+        self.assertEqual(self.client.patch(url, {"action": "SUBMIT"}, format="json").status_code, 403)
+        self.client.force_authenticate(self.owner)
+        self.assertTrue(self.client.get(url).data["can_submit_review"])
+        self.assertEqual(self.client.patch(url, {"action":"VERIFY"}, format="json").status_code, 400)
+        submitted = self.client.patch(url, {"action":"SUBMIT", "email_verified": True, "identity_verified": True}, format="json")
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        verification = BusinessVerification.objects.get(business=self.second)
+        self.assertEqual(verification.status, "IN_REVIEW")
+        self.assertFalse(verification.email_verified)
+        self.assertFalse(verification.identity_verified)
+        self.assertEqual(Notification.objects.count(), 0)
