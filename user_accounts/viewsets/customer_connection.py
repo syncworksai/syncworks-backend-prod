@@ -97,22 +97,35 @@ class CustomerConnectionClaimView(APIView):
         # Connect only this contact's tickets, never other customers at the business.
         linked = list(Ticket.objects.filter(
             business_customer=customer,assigned_business_id=customer.business_id
-        ).select_for_update())
+        ).select_for_update().order_by("pk"))
+        # If the invitation ticket is already attached to a different account,
+        # do not claim the remainder or expose that ticket through the receipt.
+        target = next((item for item in linked if item.pk == ticket.pk), None)
+        if not target or (target.customer_visible and target.customer_id != request.user.id):
+            return Response({"detail":"This service request is already connected to another account."},status=409)
+        newly_connected = 0
+        already_connected = 0
         from user_accounts.services.personal_calendar_sync import sync_ticket_to_personal_calendar
         for item in linked:
-            if item.customer_visible and item.customer_id != request.user.id:
+            if item.customer_visible:
+                if item.customer_id == request.user.id:
+                    already_connected += 1
                 continue
             item.customer = request.user
             item.customer_visible = True
             item.customer_status_label = "Connected to verified SyncWorks customer"
             item.save(update_fields=["customer","customer_visible","customer_status_label"])
             sync_ticket_to_personal_calendar(item)
-        Notification.objects.create(
-            recipient=request.user,type=Notification.TYPE_TICKET,
-            title=f"Connected with {customer.business.name}",
-            body=f"Your service requests with {customer.business.name} are available in SyncWorks.",
-            data={"source":"TICKET","business_id":customer.business_id,
-                  "ticket_id":ticket.pk,"target_path":"/customer"},
-        )
+            newly_connected += 1
+        if newly_connected:
+            AuditLog.objects.create(actor=request.user,action="business.customer_connection_claimed",metadata={"business_id":customer.business_id,"customer_id":customer.pk,"ticket_id":ticket.pk,"newly_connected":newly_connected})
+            Notification.objects.create(
+                recipient=request.user,type=Notification.TYPE_TICKET,
+                title=f"Connected with {customer.business.name}",
+                body=f"Your service requests with {customer.business.name} are available in SyncWorks.",
+                data={"source":"TICKET","business_id":customer.business_id,
+                      "ticket_id":ticket.pk,"target_path":"/customer"},
+            )
         return Response({"connected":True,"business_name":customer.business.name,
-                         "ticket_id":ticket.pk,"connected_tickets":len(linked)})
+                         "ticket_id":ticket.pk,"connected_tickets":newly_connected+already_connected,
+                         "newly_connected_tickets":newly_connected,"already_connected_tickets":already_connected})
