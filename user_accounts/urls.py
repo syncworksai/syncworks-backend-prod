@@ -47,6 +47,7 @@ from user_accounts.viewsets.platform_admin import PlatformKPIAPIView
 from user_accounts.viewsets.notifications import MeNewsReelViewSet, NotificationViewSet
 from user_accounts.viewsets.platform_broadcasts import (
     PlatformBroadcastAPIView,
+    PlatformBroadcastAudienceAPIView,
     PlatformNewsReelAdminViewSet,
 )
 
@@ -599,6 +600,7 @@ urlpatterns = [
     path("platform/metrics/summary/", PlatformMetricsSummaryAPIView.as_view(), name="platform-metrics-summary"),
     path("platform/metrics/alerts/", PlatformMetricsAlertsAPIView.as_view(), name="platform-metrics-alerts"),
     path("platform/broadcasts/", PlatformBroadcastAPIView.as_view(), name="platform-broadcasts"),
+    path("platform/broadcasts/audience/", PlatformBroadcastAudienceAPIView.as_view(), name="platform-broadcast-audience"),
     path(
         "platform/developer-agent/run/",
         PlatformDeveloperAgentRunAPIView.as_view(),
