@@ -4,6 +4,10 @@ on:
     paths:
       - 'user_accounts/migrations/**'
       - 'user_accounts/tests/test_ticket_flow.py'
+      - 'user_accounts/tests/test_founder_outreach.py'
+      - 'user_accounts/viewsets/platform_broadcasts.py'
+      - 'user_accounts/viewsets/platform_console.py'
+      - 'user_accounts/urls.py'
       - 'user_accounts/tests/test_business_marketplace_beta_acceptance.py'
       - 'sync_ai/test_invoice_experience.py'
       - 'sync_ai/test_invoice_customer_loop.py'
@@ -33,6 +37,7 @@ jobs:
           python manage.py test \
             user_accounts.tests.test_business_marketplace_beta_acceptance \
             user_accounts.tests.test_ticket_flow \
+            user_accounts.tests.test_founder_outreach \
             sync_ai.test_invoice_experience \
             sync_ai.test_invoice_customer_loop \
             sync_ai.test_stripe_event_ledger --verbosity 2
