@@ -646,3 +646,60 @@ class HealthRealtimeVoiceBrokerTests(TransactionTestCase):
         self.assertEqual(adapter.mints,1)
         self.assertIsNone(HealthUsageReservation.objects.get().settled_micros)
         self.assertFalse(AuditLog.objects.filter(actor=self.user,action=TERMINAL_ACTION).exists())
+
+
+class HealthRealtimeTerminalWebhookTests(TransactionTestCase):
+    setUp = HealthRealtimeVoicePilotTests.setUp
+
+    def sign(self,body,*,age=0,secret="synthetic-webhook-secret-32-characters-only"):
+        import time,hashlib,hmac
+        t=str(int(time.time())-age)
+        return "t="+t+",v0="+hmac.new(secret.encode(),t.encode()+b"."+body,hashlib.sha256).hexdigest()
+
+    def body(self,**changes):
+        import json
+        value={"type":"post_call_transcription","data":{
+            "conversation_id":"conv_synthetic","agent_id":"agent_mock","branch_id":"agtbrch_mock","version_id":"agtvrsn_mock",
+            "status":"done","metadata":{"call_duration_secs":90,"cost_fiat":0.1},
+        }}
+        value["data"].update(changes)
+        return json.dumps(value).encode()
+
+    def post(self,body,signature):
+        return APIClient().post("/api/v1/customer-health/voice/live-terminal/",body,
+            content_type="application/json",HTTP_ELEVENLABS_SIGNATURE=signature)
+
+    def test_callback_disabled_or_rejects_unsigned_stale_and_unbound(self):
+        from user_accounts.models import AuditLog
+        from .realtime_voice_broker import TERMINAL_ACTION
+        body=self.body()
+        with override_settings(HEALTH_REALTIME_WEBHOOK_SECRET=""):
+            self.assertEqual(self.post(body,self.sign(body)).status_code,503)
+        with override_settings(HEALTH_REALTIME_WEBHOOK_SECRET="synthetic-webhook-secret-32-characters-only"):
+            self.assertEqual(self.post(body,"bad").status_code,403)
+            self.assertEqual(self.post(body,self.sign(body,age=400)).status_code,403)
+            self.assertEqual(self.post(body,self.sign(body)).status_code,400)
+        self.assertFalse(AuditLog.objects.filter(action=TERMINAL_ACTION).exists())
+
+    @override_settings(HEALTH_REALTIME_WEBHOOK_SECRET="synthetic-webhook-secret-32-characters-only")
+    def test_signed_bound_receipt_is_idempotent_and_rejects_transcript_or_drift(self):
+        from .realtime_voice_broker import TERMINAL_ACTION
+        from .models import HealthUsageReservation
+        from user_accounts.models import AuditLog
+        adapter=HealthRealtimeVoiceBrokerTests.adapter(self)
+        claim_id,_=HealthRealtimeVoiceBrokerTests.issue(self,adapter)
+        for body in (self.body(transcript=[{"message":"private"}]),self.body(version_id="agtvrsn_wrong"),self.body(metadata={"call_duration_secs":181,"cost_fiat":0.1})):
+            self.assertEqual(self.post(body,self.sign(body)).status_code,400)
+        self.assertFalse(AuditLog.objects.filter(action=TERMINAL_ACTION).exists())
+        body=self.body()
+        for _ in range(2):
+            response=self.post(body,self.sign(body))
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json(),{"state":"terminal_observed","budget_released":False})
+        row=AuditLog.objects.get(action=TERMINAL_ACTION)
+        self.assertEqual(row.metadata["claim_id"],claim_id)
+        self.assertEqual(row.metadata["actual_micros"],100000)
+        self.assertFalse(row.metadata["budget_released"])
+        self.assertIsNone(HealthUsageReservation.objects.get().settled_micros)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.history_json,[])
