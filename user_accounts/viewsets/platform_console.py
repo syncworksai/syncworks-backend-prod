@@ -117,43 +117,13 @@ class PlatformBusinessesViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="message-owner")
     def message_owner(self, request, pk=None):
-        """
-        POST /platform/businesses/:id/message-owner/
-        { "title": "...", "body": "..." }
-        Creates a Notification to ALL active members (best-effort).
-        """
-        biz = self.get_object()
-        title = (request.data.get("title") or "").strip()
-        body = (request.data.get("body") or "").strip()
-
-        if not title or not body:
-            return Response({"detail": "title and body are required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        member_users: list[int] = []
-        try:
-            member_users = list(biz.members.filter(is_active=True).values_list("user_id", flat=True))
-        except Exception:
-            member_users = []
-
-        if not member_users:
-            return Response({"detail": "No active members found for this business."}, status=status.HTTP_400_BAD_REQUEST)
-
-        Notification.objects.bulk_create(
-            [
-                Notification(
-                    recipient_id=uid,
-                    actor=request.user,
-                    type=Notification.TYPE_SYSTEM,
-                    title=title,
-                    body=body,
-                    data={"business_id": biz.id},
-                )
-                for uid in member_users
-            ],
-            batch_size=500,
+        # Legacy route sent to all active members despite its owner label.
+        # Never let a stale client bypass the reviewed, owner-scoped composer.
+        self.get_object()
+        return Response(
+            {"detail": "Use the founder Communications composer to preview and confirm this business owner."},
+            status=status.HTTP_409_CONFLICT,
         )
-
-        return Response({"detail": "Message sent.", "recipients": len(member_users)}, status=status.HTTP_201_CREATED)
 
 
 class PlatformDeveloperAgentRunAPIView(APIView):
