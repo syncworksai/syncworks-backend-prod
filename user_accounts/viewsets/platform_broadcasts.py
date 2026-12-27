@@ -188,7 +188,7 @@ def _resolve(content):
             user = row if users else row.owner
             recipients[user.pk] = {"id": user.pk, "email": user.email}
     # A changed recipient or changed business eligibility forces a new preview.
-    fingerprint = _digest([target_ids, eligible_targets, sorted(recipients)])
+    fingerprint = _digest([target_ids, eligible_targets, [recipients[key] for key in sorted(recipients)]])
     return {
         "target_count": total, "recipient_count": len(recipients),
         "excluded_count": len(excluded), "duplicate_owner_count": len(eligible_targets) - len(recipients),
