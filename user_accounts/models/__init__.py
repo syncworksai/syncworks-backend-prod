@@ -17,6 +17,7 @@ from .user import User, EmailVerificationChallenge
 from .profiles import CustomerProfile, SmallBusinessOwnerProfile, SubcontractorProfile
 from .identity import PersonalIdentity, UserLocation, BusinessVerification
 from .audit import AuditLog
+from .user_classification import PlatformBusinessOutreachClassification, PlatformUserClassification
 from .sync_assist_jobs import SyncAssistJob
 from .freelance_synthetic_job import FreelanceSyntheticJob
 from .notifications import Notification, PlatformNewsItem

@@ -48,6 +48,7 @@ from user_accounts.viewsets.notifications import MeNewsReelViewSet, Notification
 from user_accounts.viewsets.platform_broadcasts import (
     PlatformBroadcastAPIView,
     PlatformBroadcastAudienceAPIView,
+    PlatformOutreachClassificationAPIView,
     PlatformNewsReelAdminViewSet,
 )
 
@@ -601,6 +602,7 @@ urlpatterns = [
     path("platform/metrics/alerts/", PlatformMetricsAlertsAPIView.as_view(), name="platform-metrics-alerts"),
     path("platform/broadcasts/", PlatformBroadcastAPIView.as_view(), name="platform-broadcasts"),
     path("platform/broadcasts/audience/", PlatformBroadcastAudienceAPIView.as_view(), name="platform-broadcast-audience"),
+    path("platform/broadcasts/classification/<str:audience>/<int:target_id>/", PlatformOutreachClassificationAPIView.as_view(), name="platform-outreach-classification"),
     path(
         "platform/developer-agent/run/",
         PlatformDeveloperAgentRunAPIView.as_view(),
