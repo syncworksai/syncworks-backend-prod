@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.db.models import Count, Exists, OuterRef, Q
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
@@ -21,6 +23,7 @@ from user_accounts.models import (
     AuditLog, Business, CommunicationPreference, Notification, PlatformNewsItem,
 )
 from user_accounts.permissions import IsGodMode
+from user_accounts.models.user_classification import PlatformUserClassification, PlatformBusinessOutreachClassification
 from user_accounts.services.business_verification import effective_review_status
 from user_accounts.serializers.notifications import PlatformNewsItemSerializer
 
@@ -44,7 +47,7 @@ def _personal_optout(user_id):
 
 
 def _users():
-    return User.objects.annotate(
+    return User.objects.select_related("platform_classification").annotate(
         inbox_disabled=Exists(_personal_optout(OuterRef("pk"))),
         owned_count=Count("owned_businesses", distinct=True),
         member_count=Count("business_memberships", filter=Q(business_memberships__is_active=True, business_memberships__business__is_active=True), distinct=True),
@@ -52,7 +55,7 @@ def _users():
 
 
 def _businesses():
-    return Business.objects.select_related("owner", "verification", "billing_profile").annotate(
+    return Business.objects.select_related("owner", "owner__platform_classification", "outreach_classification", "verification", "billing_profile").annotate(
         owner_inbox_disabled=Exists(_personal_optout(OuterRef("owner_id"))),
         business_inbox_disabled=Exists(CommunicationPreference.objects.filter(
             user_id=OuterRef("owner_id"), business_id=OuterRef("pk"),
@@ -60,6 +63,22 @@ def _businesses():
         )),
         member_count=Count("members", filter=Q(members__is_active=True, members__user__is_active=True), distinct=True),
         customer_count=Count("business_customers", filter=Q(business_customers__exclude_from_kpis=False), distinct=True),
+    )
+
+
+def _classification(row, business=False):
+    record = getattr(row, "outreach_classification" if business else "platform_classification", None)
+    return {
+        "classification": record.kind if record else "UNCLASSIFIED",
+        "classification_revision": record.classified_at.isoformat() if record and record.classified_at else None,
+        "classification_reviewed": bool(record and record.classified_by_id and record.classified_at and record.note.strip()),
+    }
+
+
+def _classified_for_outreach(row, business=False):
+    review = _classification(row, business)
+    return review["classification_reviewed"] and review["classification"] in (
+        ("REAL_BUSINESS", "PILOT") if business else ("REAL_USER", "BETA_TESTER")
     )
 
 
@@ -72,6 +91,8 @@ def _user_reason(user):
         return "Account email not verified"
     if user.inbox_disabled:
         return "Internal inbox disabled"
+    if not _classified_for_outreach(user):
+        return "Account not reviewed for operational outreach"
     return ""
 
 
@@ -88,12 +109,17 @@ def _business_reason(business):
         return "Owner account email not verified"
     if business.owner_inbox_disabled or business.business_inbox_disabled:
         return "Owner internal inbox disabled"
+    if not _classified_for_outreach(business.owner):
+        return "Owner not reviewed for operational outreach"
+    if not _classified_for_outreach(business, True):
+        return "Business not reviewed for operational outreach"
     return ""
 
 
 def _user_row(user):
     reason = _user_reason(user)
     return {
+        **_classification(user),
         "id": user.pk, "name": user.get_full_name() or user.email or user.username,
         "email": user.email, "role": user.role, "active": user.is_active,
         "email_verified": user.email_verified, "test_account": user.is_test_account,
@@ -109,6 +135,7 @@ def _business_row(business):
     verification = getattr(business, "verification", None)
     billing = getattr(business, "billing_profile", None)
     return {
+        **_classification(business, True),
         "id": business.pk, "name": business.name, "active": business.is_active,
         "demo": business.is_demo, "business_email": business.business_email,
         "owner_id": business.owner_id, "owner_email": business.owner.email,
@@ -156,12 +183,53 @@ class PlatformBroadcastAudienceAPIView(APIView):
                          "next_page": page + 1 if start + PAGE_SIZE < count else None, "results": rows})
 
 
+class PlatformOutreachClassificationAPIView(APIView):
+    permission_classes = [IsAuthenticated, IsGodMode]
+
+    def post(self, request, audience, target_id):
+        if audience not in ("USERS", "BUSINESSES") or not isinstance(request.data, Mapping):
+            raise ValidationError({"detail": "Choose a single registered user or business."})
+        business = audience == "BUSINESSES"
+        model = PlatformBusinessOutreachClassification if business else PlatformUserClassification
+        kind = request.data.get("classification")
+        note = request.data.get("note")
+        expected = request.data.get("expected_revision")
+        expected_kind = request.data.get("expected_classification")
+        if kind not in model.Kind.values or expected_kind not in model.Kind.values or not isinstance(note, str) or not 15 <= len(note.strip()) <= 1000 or "expected_revision" not in request.data:
+            raise ValidationError({"detail": "Choose a classification and provide specific review evidence (15–1000 characters)."})
+        if request.data.get("confirm") is not True:
+            raise ValidationError({"detail": "Explicitly confirm this classification."})
+        with transaction.atomic():
+            actor = User.objects.select_for_update().get(pk=request.user.pk)
+            from user_accounts.services.god_mode import is_god_mode
+            if not is_god_mode(actor):
+                return Response({"detail": "Not allowed."}, status=403)
+            target = get_object_or_404((Business if business else User).objects.select_for_update(), pk=target_id)
+            before = _classification(target, business)
+            if expected != before["classification_revision"] or expected_kind != before["classification"]:
+                return Response({"detail": "Classification changed. Refresh and review again."}, status=409)
+            key = "business" if business else "user"
+            record, _ = model.objects.get_or_create(**{key: target})
+            record.kind = kind
+            record.note = note.strip()
+            record.classified_by = actor
+            record.classified_at = timezone.now()
+            record.save(update_fields=["kind", "note", "classified_by", "classified_at"] + ([] if business else ["updated_at"]))
+            AuditLog.objects.create(actor=actor, action="FOUNDER_OUTREACH_CLASSIFICATION", metadata={
+                "audience": audience, "target_id": target.pk, "previous": before["classification"],
+                "classification": kind, "evidence": note.strip(),
+            })
+            return Response({"classification": kind, "classification_revision": record.classified_at.isoformat(), "classification_reviewed": True})
+
+
 def _request_content(data):
     audience = data.get("audience")
     selection = data.get("selection")
     ids = data.get("ids")
     if audience not in ("USERS", "BUSINESSES") or selection not in ("ALL", "SELECTED"):
         raise ValidationError({"detail": "Explicit audience and selection are required."})
+    if data.get("purpose") != "OPERATIONAL":
+        raise ValidationError({"detail": "Operational notices only. Marketing outreach is not enabled."})
     if not isinstance(ids, list) or len(ids) > 1000 or any(type(value) is not int or value < 1 for value in ids):
         raise ValidationError({"detail": "Invalid target IDs."})
     ids = sorted(set(ids))
@@ -173,7 +241,7 @@ def _request_content(data):
     title, body = title.strip(), body.strip()
     if not title or len(title) > 180 or not body or len(body) > 5000:
         raise ValidationError({"detail": "Title must be 1–180 characters; message 1–5000."})
-    return {"audience": audience, "selection": selection, "ids": ids, "title": title, "body": body}
+    return {"audience": audience, "selection": selection, "ids": ids, "title": title, "body": body, "purpose": "OPERATIONAL"}
 
 
 def _resolve(content):
@@ -269,7 +337,7 @@ class PlatformBroadcastAPIView(APIView):
                 "audience": content["audience"], "selection": content["selection"], "selected_ids": content["ids"],
                 "recipient_count": result["recipient_count"], "target_count": result["target_count"],
                 "excluded_count": result["excluded_count"], "recipient_fingerprint": result["fingerprint"],
-                "channel": "INTERNAL_INBOX",
+                "channel": "INTERNAL_INBOX", "purpose": content["purpose"],
             })
         return Response({"sent": True, "already_sent": False, "recipients": result["recipient_count"],
                          "campaign_id": campaign}, status=status.HTTP_201_CREATED)

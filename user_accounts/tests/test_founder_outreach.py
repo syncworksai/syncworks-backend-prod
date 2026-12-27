@@ -1,5 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.utils import timezone
+from user_accounts.models.user_classification import PlatformUserClassification, PlatformBusinessOutreachClassification
 from rest_framework.test import APIClient
 
 from user_accounts.models import AuditLog, Business, BusinessCustomer, BusinessMember, BusinessVerification, CommunicationPreference, Notification, Ticket
@@ -30,6 +32,10 @@ class FounderOutreachTests(TestCase):
         self.disabled = Business.objects.create(name="Disabled owner inbox", owner=self.optout)
         BusinessMember.objects.create(business=self.first, user=self.member, role="TECHNICIAN")
         BusinessVerification.objects.create(business=self.first, email_verified=True, status="IN_REVIEW")
+        for user in User.objects.all():
+            PlatformUserClassification.objects.create(user=user, kind="REAL_USER", note="Synthetic verified fixture", classified_by=self.founder, classified_at=timezone.now())
+        for business in Business.objects.all():
+            PlatformBusinessOutreachClassification.objects.create(business=business, kind="REAL_BUSINESS", note="Synthetic business fixture", classified_by=self.founder, classified_at=timezone.now())
         self.client = APIClient()
         self.client.force_authenticate(self.founder)
 
@@ -39,7 +45,7 @@ class FounderOutreachTests(TestCase):
 
     def payload(self, audience="USERS", ids=None, selection="SELECTED"):
         return {"audience": audience, "selection": selection, "ids": ids or [],
-                "title": "Synthetic service update", "body": "Isolated test only."}
+                "title": "Synthetic service update", "body": "Isolated test only.", "purpose": "OPERATIONAL"}
 
     def preview(self, data):
         response = self.client.post(URL, {**data, "operation": "PREVIEW"}, format="json")
@@ -267,3 +273,51 @@ class FounderOutreachTests(TestCase):
         self.assertFalse(verification.email_verified)
         self.assertFalse(verification.identity_verified)
         self.assertEqual(Notification.objects.count(), 0)
+
+    def test_classification_endpoint_is_explicit_versioned_and_audited(self):
+        url = URL + f"classification/USERS/{self.owner.pk}/"
+        old = self.owner.platform_classification
+        payload = {"classification": "INTERNAL", "expected_classification": old.kind,
+                   "expected_revision": old.classified_at.isoformat(), "note": "Synthetic owner is internal", "confirm": True}
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 403)
+        self.client.force_authenticate(self.founder)
+        self.assertEqual(self.client.post(url, {**payload, "confirm": False}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(url, {**payload, "note": "short"}, format="json").status_code, 400)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 200)
+        self.assertEqual(self.client.post(url, payload, format="json").status_code, 409)
+        old.refresh_from_db()
+        self.assertEqual(old.kind, "INTERNAL")
+        self.owner.refresh_from_db()
+        self.assertTrue(self.owner.is_active)
+        self.assertFalse(self.owner.is_test_account)
+        self.assertEqual(self.first.owner_id, self.owner.pk)
+        self.assertEqual(AuditLog.objects.filter(action="FOUNDER_OUTREACH_CLASSIFICATION", actor=self.founder).count(), 1)
+        self.assertEqual(self.preview(self.payload(ids=[self.owner.pk]))["recipient_count"], 0)
+        self.assertEqual(Notification.objects.count(), 0)
+
+    def test_unreviewed_and_noncustomer_labels_fail_closed_for_all_and_selected(self):
+        PlatformUserClassification.objects.filter(user=self.owner).delete()
+        for kind in ("TEST_ACCOUNT", "INTERNAL", "DEMO", "SUSPENDED", "BILLING_RESTRICTED", "UNCLASSIFIED"):
+            PlatformUserClassification.objects.filter(user=self.other).update(kind=kind)
+            receipt = self.preview(self.payload(ids=[self.owner.pk, self.other.pk]))
+            self.assertEqual(receipt["recipient_count"], 0)
+            all_receipt = self.preview(self.payload(selection="ALL"))
+            self.assertNotIn(self.owner.pk, [row["id"] for row in all_receipt["recipient_sample"]])
+            self.assertNotIn(self.other.pk, [row["id"] for row in all_receipt["recipient_sample"]])
+        data = self.payload(ids=[self.owner.pk])
+        self.assertEqual(self.client.post(URL,{**data, "purpose":"MARKETING", "operation":"PREVIEW"},format="json").status_code,400)
+
+    def test_business_classification_is_separate_from_kpi_and_demo_flags(self):
+        PlatformBusinessOutreachClassification.objects.filter(business=self.first).delete()
+        data = self.payload("BUSINESSES", [self.first.pk])
+        self.assertEqual(self.preview(data)["recipient_count"], 0)
+        url = URL + f"classification/BUSINESSES/{self.first.pk}/"
+        response = self.client.post(url, {"classification":"PILOT","expected_classification":"UNCLASSIFIED",
+            "expected_revision":None,"note":"Synthetic pilot confirmed by founder","confirm":True},format="json")
+        self.assertEqual(response.status_code,200,response.data)
+        self.first.refresh_from_db()
+        self.assertFalse(self.first.is_demo)
+        self.assertEqual(self.first.owner_id,self.owner.pk)
+        self.assertEqual(self.preview(data)["recipient_count"],1)
+        self.assertEqual(Notification.objects.count(),0)
