@@ -21,6 +21,7 @@ from user_accounts.models import (
     AuditLog, Business, CommunicationPreference, Notification, PlatformNewsItem,
 )
 from user_accounts.permissions import IsGodMode
+from user_accounts.services.business_verification import effective_review_status
 from user_accounts.serializers.notifications import PlatformNewsItemSerializer
 
 User = get_user_model()
@@ -113,7 +114,9 @@ def _business_row(business):
         "owner_id": business.owner_id, "owner_email": business.owner.email,
         "owner_email_verified": business.owner.email_verified,
         "business_email_verified": bool(verification and verification.email_verified),
-        "verification_status": verification.status if verification else "UNVERIFIED",
+        "verification_status": effective_review_status(business, verification),
+        "recorded_verification_status": verification.status if verification else "UNVERIFIED",
+        "business_email_review_method": "MANUAL_REVIEW" if verification and verification.email_verified else "NOT_REVIEWED",
         "active_members_count": business.member_count, "customer_records_count": business.customer_count,
         "marketplace_opt_in": business.accepts_marketplace_tickets,
         "billing_profile": None if not billing else {"stripe_setup_complete": billing.stripe_setup_complete,
