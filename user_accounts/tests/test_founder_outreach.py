@@ -1,0 +1,173 @@
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from user_accounts.models import AuditLog, Business, BusinessMember, BusinessVerification, CommunicationPreference, Notification
+from user_accounts.services.god_mode import FOUNDER_GOD_MODE_EMAIL
+
+User = get_user_model()
+URL = "/api/v1/platform/broadcasts/"
+DIRECTORY = URL + "audience/"
+
+
+class FounderOutreachTests(TestCase):
+    def setUp(self):
+        self.founder = self.user("founder", email=FOUNDER_GOD_MODE_EMAIL)
+        self.owner = self.user("owner")
+        self.other = self.user("other")
+        self.member = self.user("member")
+        self.optout = self.user("optout")
+        self.inactive = self.user("inactive", is_active=False)
+        self.unverified = self.user("unverified", email_verified=False)
+        self.test_account = self.user("test-account", is_test_account=True)
+        self.admin = self.user("ordinary-admin", is_platform_admin=True, is_superuser=True)
+        CommunicationPreference.objects.create(user=self.optout, scope="PERSONAL", internal_inbox_enabled=False)
+        self.first = Business.objects.create(name="Sample North", owner=self.owner, business_email="office@example.test")
+        self.second = Business.objects.create(name="Sample South", owner=self.owner)
+        self.third = Business.objects.create(name="Separate Company", owner=self.other)
+        self.demo = Business.objects.create(name="Demo Company", owner=self.other, is_demo=True)
+        self.disabled = Business.objects.create(name="Disabled owner inbox", owner=self.optout)
+        BusinessMember.objects.create(business=self.first, user=self.member, role="TECHNICIAN")
+        BusinessVerification.objects.create(business=self.first, email_verified=True, status="IN_REVIEW")
+        self.client = APIClient()
+        self.client.force_authenticate(self.founder)
+
+    def user(self, username, email=None, **kwargs):
+        kwargs.setdefault("email_verified", True)
+        return User.objects.create_user(username=username, email=email or f"{username}@example.test", password="SyntheticPassword123!", **kwargs)
+
+    def payload(self, audience="USERS", ids=None, selection="SELECTED"):
+        return {"audience": audience, "selection": selection, "ids": ids or [],
+                "title": "Synthetic service update", "body": "Isolated test only."}
+
+    def preview(self, data):
+        response = self.client.post(URL, {**data, "operation": "PREVIEW"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(response.data["sent"])
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertFalse(AuditLog.objects.filter(action="FOUNDER_INBOX_BROADCAST").exists())
+        return response.data
+
+    def send(self, data, token, **extra):
+        return self.client.post(URL, {**data, "operation": "SEND", "preview_token": token, "confirm": True, **extra}, format="json")
+
+    def test_founder_only_directory_and_send_permissions_including_admin_flags(self):
+        for actor in [self.member, self.admin]:
+            self.client.force_authenticate(actor)
+            self.assertEqual(self.client.get(DIRECTORY + "?audience=USERS").status_code, 403)
+            self.assertEqual(self.client.post(URL, {**self.payload(ids=[self.owner.pk]), "operation": "PREVIEW"}, format="json").status_code, 403)
+            self.assertEqual(self.client.post(URL, {"title": "Old", "body": "Direct"}, format="json").status_code, 403)
+        self.client.force_authenticate(None)
+        self.assertIn(self.client.get(DIRECTORY + "?audience=BUSINESSES").status_code, (401, 403))
+        self.assertEqual(Notification.objects.count(), 0)
+
+    def test_real_directory_counts_and_distinct_contact_verification(self):
+        users = self.client.get(DIRECTORY + "?audience=USERS")
+        self.assertEqual(users.status_code, 200, users.data)
+        self.assertEqual(users.data["total"], User.objects.count())
+        lookup = {row["id"]: row for row in users.data["results"]}
+        self.assertEqual(lookup[self.owner.pk]["owned_businesses_count"], 2)
+        self.assertEqual(lookup[self.member.pk]["active_memberships_count"], 1)
+        self.assertFalse(lookup[self.optout.pk]["eligible"])
+        self.assertFalse(lookup[self.unverified.pk]["email_verified"])
+        self.assertNotIn("phone", lookup[self.owner.pk])
+        rows = self.client.get(DIRECTORY + "?audience=BUSINESSES&q=Sample")
+        self.assertEqual(rows.status_code, 200, rows.data)
+        self.assertEqual(rows.data["total"], Business.objects.count())
+        self.assertEqual(rows.data["count"], 2)
+        lookup = {row["id"]: row for row in rows.data["results"]}
+        self.assertEqual(lookup[self.first.pk]["active_members_count"], 1)
+        self.assertTrue(lookup[self.first.pk]["business_email_verified"])
+        self.assertTrue(lookup[self.second.pk]["owner_email_verified"])
+        self.assertFalse(lookup[self.second.pk]["business_email_verified"])
+
+    def test_one_reviewed_send_and_retry_are_exact_and_audited(self):
+        data = self.payload(ids=[self.owner.pk])
+        receipt = self.preview(data)
+        self.assertEqual(receipt["recipient_count"], 1)
+        self.assertEqual(self.send(data, receipt["preview_token"], confirm=False).status_code, 400)
+        result = self.send(data, receipt["preview_token"])
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assertEqual(result.data["recipients"], 1)
+        self.assertEqual(list(Notification.objects.values_list("recipient_id", flat=True)), [self.owner.pk])
+        audit = AuditLog.objects.get(action="FOUNDER_INBOX_BROADCAST")
+        self.assertEqual(audit.actor_id, self.founder.pk)
+        self.assertEqual(audit.metadata["campaign_id"], result.data["campaign_id"])
+        retry = self.send(data, receipt["preview_token"])
+        self.assertEqual(retry.status_code, 200)
+        self.assertTrue(retry.data["already_sent"])
+        self.assertEqual(Notification.objects.count(), 1)
+
+    def test_business_selection_dedupes_owners_never_sends_to_member_or_optout(self):
+        data = self.payload("BUSINESSES", [self.first.pk, self.second.pk, self.disabled.pk, self.first.pk])
+        receipt = self.preview(data)
+        self.assertEqual(receipt["target_count"], 3)
+        self.assertEqual(receipt["recipient_count"], 1)
+        self.assertEqual(receipt["duplicate_owner_count"], 1)
+        self.assertEqual(receipt["excluded_count"], 1)
+        result = self.send(data, receipt["preview_token"])
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(list(Notification.objects.values_list("recipient_id", flat=True)), [self.owner.pk])
+        self.assertFalse(Notification.objects.filter(recipient=self.member).exists())
+
+    def test_all_eligible_business_owners_respects_per_business_preference(self):
+        CommunicationPreference.objects.create(user=self.owner, business=self.first, scope="BUSINESS", internal_inbox_enabled=False)
+        data = self.payload("BUSINESSES", selection="ALL")
+        receipt = self.preview(data)
+        self.assertEqual(receipt["target_count"], 5)
+        self.assertEqual(receipt["recipient_count"], 2)
+        self.assertEqual(receipt["excluded_count"], 3)
+        self.assertEqual(self.send(data, receipt["preview_token"]).status_code, 201)
+        self.assertEqual(set(Notification.objects.values_list("recipient_id", flat=True)), {self.owner.pk, self.other.pk})
+
+    def test_all_users_excludes_optouts_unverified_inactive_and_test_accounts(self):
+        data = self.payload(selection="ALL")
+        receipt = self.preview(data)
+        self.assertEqual(receipt["excluded_count"], 4)
+        self.assertEqual(receipt["recipient_count"], User.objects.count() - 4)
+        self.assertEqual(self.send(data, receipt["preview_token"]).status_code, 201)
+        recipients = set(Notification.objects.values_list("recipient_id", flat=True))
+        self.assertFalse(recipients & {self.optout.pk, self.inactive.pk, self.unverified.pk, self.test_account.pk})
+
+    def test_preview_rejects_changed_content_or_recipient_eligibility(self):
+        data = self.payload(ids=[self.owner.pk, self.other.pk])
+        receipt = self.preview(data)
+        self.assertEqual(self.send({**data, "body": "Changed"}, receipt["preview_token"]).status_code, 400)
+        CommunicationPreference.objects.create(user=self.owner, scope="PERSONAL", internal_inbox_enabled=False)
+        self.assertEqual(self.send(data, receipt["preview_token"]).status_code, 409)
+        self.assertEqual(Notification.objects.count(), 0)
+
+    def test_invalid_selections_and_legacy_direct_owner_send_fail_closed(self):
+        for data in [
+            {"title": "Legacy", "body": "Legacy", "send_to": "ALL"},
+            {**self.payload(ids=[self.owner.pk]), "operation": "SEND", "confirm": True},
+            {**self.payload(ids=[self.owner.pk], selection="ALL"), "operation": "PREVIEW"},
+            {**self.payload(ids=[999999]), "operation": "PREVIEW"},
+            {**self.payload(ids=[True]), "operation": "PREVIEW"},
+            {**self.payload("WRONG", [self.owner.pk]), "operation": "PREVIEW"},
+        ]:
+            self.assertEqual(self.client.post(URL, data, format="json").status_code, 400, data)
+        old = self.client.post(f"/api/v1/platform/businesses/{self.first.pk}/message-owner/", {"title":"Old","body":"No"}, format="json")
+        self.assertEqual(old.status_code, 409)
+        self.assertEqual(Notification.objects.count(), 0)
+
+    def test_business_onboarded_with_owner_membership_and_no_cross_account_access(self):
+        self.client.force_authenticate(self.member)
+        created = self.client.post("/api/v1/businesses/", {"name": "Onboarding example", "business_email": "separate@example.test"}, format="json")
+        self.assertEqual(created.status_code, 201, created.data)
+        pk = created.data["id"]
+        self.assertTrue(BusinessMember.objects.filter(business_id=pk, user=self.member, role="OWNER", is_active=True).exists())
+        self.assertEqual(Business.objects.get(pk=pk).owner_id, self.member.pk)
+        self.assertEqual(self.client.get(f"/api/v1/businesses/{self.third.pk}/").status_code, 404)
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(f"/api/v1/businesses/{pk}/").status_code, 404)
+        self.client.force_authenticate(self.founder)
+        directory = self.client.get(DIRECTORY + "?audience=BUSINESSES&q=Onboarding")
+        self.assertEqual(directory.status_code, 200, directory.data)
+        row = directory.data["results"][0]
+        self.assertEqual(row["id"], pk)
+        self.assertEqual(row["owner_id"], self.member.pk)
+        self.assertEqual(row["active_members_count"], 1)
+        self.assertFalse(row["business_email_verified"])
+        self.assertTrue(row["owner_email_verified"])
+        self.assertEqual(Notification.objects.count(), 0)
