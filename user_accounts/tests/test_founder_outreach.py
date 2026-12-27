@@ -2,7 +2,8 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from user_accounts.models import AuditLog, Business, BusinessMember, BusinessVerification, CommunicationPreference, Notification
+from user_accounts.models import AuditLog, Business, BusinessCustomer, BusinessMember, BusinessVerification, CommunicationPreference, Notification, Ticket
+from user_accounts.viewsets.customer_connection import invitation_token
 from user_accounts.services.god_mode import FOUNDER_GOD_MODE_EMAIL
 
 User = get_user_model()
@@ -214,3 +215,36 @@ class FounderOutreachTests(TestCase):
         self.assertEqual(row["verification_status"], "REVIEW_REQUIRED")
         self.assertEqual(row["business_email_review_method"], "NOT_REVIEWED")
         self.assertEqual(BusinessVerification.objects.get(business=self.third).status, "VERIFIED")
+
+    def test_customer_connection_requires_matching_verified_email_and_is_idempotent(self):
+        contact = BusinessCustomer.objects.create(business=self.first, name="Customer contact", email=self.member.email)
+        ticket = Ticket.objects.create(assigned_business=self.first, customer=self.owner, customer_visible=False, business_customer=contact, work_title="Synthetic visit")
+        sibling = Ticket.objects.create(assigned_business=self.first, customer=self.owner, customer_visible=False, business_customer=contact, work_title="Synthetic second visit")
+        conflict = Ticket.objects.create(assigned_business=self.first, customer=self.other, customer_visible=True, business_customer=contact, work_title="Already attached elsewhere")
+        other_contact = BusinessCustomer.objects.create(business=self.third, name="Same email, separate business", email=self.member.email)
+        foreign = Ticket.objects.create(assigned_business=self.third, customer=self.other, customer_visible=False, business_customer=other_contact)
+        url = "/api/v1/customer/connection/claim/"
+        signed = invitation_token(ticket, contact)
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.post(url, {"token": signed}, format="json").status_code, 403)
+        self.member.email_verified = False
+        self.member.save(update_fields=["email_verified"])
+        self.client.force_authenticate(self.member)
+        self.assertEqual(self.client.post(url, {"token": signed}, format="json").status_code, 403)
+        self.member.mark_email_verified()
+        connected = self.client.post(url, {"token": signed}, format="json")
+        self.assertEqual(connected.status_code, 200, connected.data)
+        self.assertEqual(connected.data["connected_tickets"], 2)
+        self.assertEqual(connected.data["newly_connected_tickets"], 2)
+        ticket.refresh_from_db(); sibling.refresh_from_db(); foreign.refresh_from_db(); conflict.refresh_from_db()
+        self.assertEqual(ticket.customer_id, self.member.pk)
+        self.assertEqual(sibling.customer_id, self.member.pk)
+        self.assertFalse(foreign.customer_visible)
+        self.assertEqual(conflict.customer_id, self.other.pk)
+        replay = self.client.post(url, {"token": signed}, format="json")
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["newly_connected_tickets"], 0)
+        self.assertEqual(replay.data["already_connected_tickets"], 2)
+        self.assertEqual(Notification.objects.filter(title="Connected with "+self.first.name, recipient=self.member).count(), 1)
+        self.assertEqual(AuditLog.objects.filter(action="business.customer_connection_claimed", actor=self.member).count(), 1)
+        self.assertEqual(self.client.post(url, {"token": invitation_token(conflict, contact)}, format="json").status_code, 409)
