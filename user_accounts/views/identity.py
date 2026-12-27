@@ -10,6 +10,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from user_accounts.services.god_mode import is_god_mode
+from user_accounts.services.business_verification import effective_review_status
 from user_accounts.models import (
     Business,
     BusinessMember,
@@ -317,7 +319,7 @@ class CurrentLocationContextAPIView(APIView):
 
 
 def _can_manage_business(user, business: Business) -> bool:
-    if business.owner_id == user.id or getattr(user, "is_platform_admin", False) or getattr(user, "is_superuser", False):
+    if business.owner_id == user.id or is_god_mode(user):
         return True
     return BusinessMember.objects.filter(business=business, user=user, is_active=True, can_manage_settings=True).exists()
 
@@ -334,13 +336,14 @@ def _trust_payload(business: Business, verification: BusinessVerification) -> di
             "phone": business.phone,
         },
         "verification": {
-            "status": verification.status,
+            "status": effective_review_status(business, verification),
+            "business_email_review_method": "MANUAL_REVIEW" if verification.email_verified else "NOT_REVIEWED",
             "checks": checks,
             "verified_count": verified_count,
             "total_checks": len(checks),
             "submitted_at": verification.submitted_at.isoformat() if verification.submitted_at else None,
             "verified_at": verification.verified_at.isoformat() if verification.verified_at else None,
-            "disclaimer": "Verification confirms only the checks shown. It is not a guarantee or endorsement of service quality.",
+            "disclaimer": "Business checks reflect manual review, not email challenge verification or a service quality guarantee.",
         },
         "self_reported": {
             "licensed": bool(business.is_licensed),
@@ -358,7 +361,7 @@ class BusinessTrustAPIView(APIView):
         business = Business.objects.filter(id=business_id, is_active=True).first()
         if not business:
             return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
-        verification, _ = BusinessVerification.objects.get_or_create(business=business)
+        verification = BusinessVerification.objects.filter(business=business).first() or BusinessVerification(business=business)
         return Response(_trust_payload(business, verification))
 
     @transaction.atomic
@@ -373,8 +376,10 @@ class BusinessTrustAPIView(APIView):
         if action == "SUBMIT":
             verification.status = BusinessVerification.Status.IN_REVIEW
             verification.submitted_at = timezone.now()
-            verification.save(update_fields=["status", "submitted_at", "updated_at"])
-        elif action == "RESET" and (getattr(request.user, "is_platform_admin", False) or getattr(request.user, "is_superuser", False)):
+            verification.verified_at = None
+            verification.save(update_fields=["status", "submitted_at", "verified_at", "updated_at"])
+        elif action == "RESET" and is_god_mode(request.user):
             verification.status = BusinessVerification.Status.UNVERIFIED
-            verification.save(update_fields=["status", "updated_at"])
+            verification.verified_at = None
+            verification.save(update_fields=["status", "verified_at", "updated_at"])
         return Response(_trust_payload(business, verification))
