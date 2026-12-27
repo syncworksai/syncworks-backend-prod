@@ -78,6 +78,9 @@ class UserJarvisCheckoutView(APIView):
         # Historical tiers are not current offers. Keep this legacy endpoint
         # fail-closed until the canonical Sydney subscription and settlement
         # contract is independently verified. Do not create Stripe objects.
+        plan = str(request.data.get("plan") or "").upper()
+        if plan not in {*PRICE_ENV, "SYDNEY_PREMIUM"}:
+            return Response({"detail":"Choose a paid assistant plan."}, status=400)
         return Response({"detail":"Sydney Premium checkout is pending verification."}, status=503)
 
 
