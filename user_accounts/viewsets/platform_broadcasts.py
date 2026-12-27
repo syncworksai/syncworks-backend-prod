@@ -50,7 +50,7 @@ def _users():
 
 
 def _businesses():
-    return Business.objects.select_related("owner", "verification").annotate(
+    return Business.objects.select_related("owner", "verification", "billing_profile").annotate(
         owner_inbox_disabled=Exists(_personal_optout(OuterRef("owner_id"))),
         business_inbox_disabled=Exists(CommunicationPreference.objects.filter(
             user_id=OuterRef("owner_id"), business_id=OuterRef("pk"),
@@ -95,6 +95,8 @@ def _user_row(user):
         "id": user.pk, "name": user.get_full_name() or user.email or user.username,
         "email": user.email, "role": user.role, "active": user.is_active,
         "email_verified": user.email_verified, "test_account": user.is_test_account,
+        "is_platform_admin": user.is_platform_admin, "is_staff": user.is_staff, "is_superuser": user.is_superuser,
+        "date_joined": user.date_joined, "last_login": user.last_login,
         "owned_businesses_count": user.owned_count, "active_memberships_count": user.member_count,
         "eligible": not reason, "exclusion_reason": reason,
     }
@@ -103,6 +105,7 @@ def _user_row(user):
 def _business_row(business):
     reason = _business_reason(business)
     verification = getattr(business, "verification", None)
+    billing = getattr(business, "billing_profile", None)
     return {
         "id": business.pk, "name": business.name, "active": business.is_active,
         "demo": business.is_demo, "business_email": business.business_email,
@@ -112,6 +115,9 @@ def _business_row(business):
         "verification_status": verification.status if verification else "UNVERIFIED",
         "active_members_count": business.member_count, "customer_records_count": business.customer_count,
         "marketplace_opt_in": business.accepts_marketplace_tickets,
+        "billing_profile": None if not billing else {"stripe_setup_complete": billing.stripe_setup_complete,
+            "is_locked": billing.is_locked, "lock_reason": billing.lock_reason, "next_due_date": billing.next_due_date,
+            "grace_until": billing.grace_until, "subscription_status": billing.subscription_status},
         "eligible": not reason, "exclusion_reason": reason,
     }
 
