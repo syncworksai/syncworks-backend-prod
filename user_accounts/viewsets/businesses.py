@@ -215,8 +215,9 @@ class BusinessViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_update(self, serializer):
-        business = self.get_object()
+        business = Business.objects.select_for_update().get(pk=self.get_object().pk)
         _require_business_manage_access(self.request.user, business)
+        serializer.instance = business
         prior = {field: getattr(business, field) for field in ("business_email", "owner_name", "name", "phone")}
         updated = serializer.save()
         changed = [field for field, value in prior.items() if getattr(updated, field) != value]
