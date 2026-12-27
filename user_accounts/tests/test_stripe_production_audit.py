@@ -119,3 +119,27 @@ class TestSubscriptionCancelFlow(APITestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+
+class TestApprovedSubscriptionPriceMapping(APITestCase):
+    @override_settings(STRIPE_PRICE_ID_FINANCE="price_synthetic", STRIPE_PRODUCT_ID_FINANCE="prod_synthetic", STRIPE_IS_LIVE_MODE=False)
+    @patch("user_accounts.viewsets.subscriptions.stripe.Price.retrieve")
+    def test_exact_price_and_product_required(self, retrieve):
+        from user_accounts.viewsets.subscriptions import _resolve_price_id_for_module
+        good={"id":"price_synthetic","active":True,"livemode":False,"product":{"id":"prod_synthetic","active":True,"livemode":False},"currency":"usd","unit_amount":999,"billing_scheme":"per_unit","recurring":{"interval":"month","interval_count":1,"usage_type":"licensed"}}
+        retrieve.return_value=good
+        self.assertEqual(_resolve_price_id_for_module("FINANCE"),"price_synthetic")
+        for changed in [{"unit_amount":99},{"currency":"eur"},{"livemode":True},{"active":False},{"product":{"id":"prod_wrong","active":True,"livemode":False}},{"recurring":{"interval":"year","interval_count":1,"usage_type":"licensed"}}]:
+            retrieve.return_value={**good,**changed}
+            with self.assertRaises(ValueError):
+                _resolve_price_id_for_module("FINANCE")
+
+    @override_settings(STRIPE_MODULE_CHECKOUT_ENABLED=False)
+    @patch("user_accounts.viewsets.subscriptions.stripe.checkout.Session.create")
+    @patch("user_accounts.viewsets.subscriptions.stripe.Customer.create")
+    def test_unreleased_checkout_has_no_external_calls(self, create_customer, create_session):
+        user=User.objects.create_user(username="synthetic-checkout@test.com",email="synthetic-checkout@test.com",password="Password123!",role="CUSTOMER")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=user).key}")
+        result=self.client.post("/api/v1/billing/subscription/subscribe/",{"modules":["FINANCE"]},format="json")
+        self.assertEqual(result.status_code,503)
+        create_customer.assert_not_called()
+        create_session.assert_not_called()

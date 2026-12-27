@@ -6,6 +6,7 @@ from datetime import datetime, timezone as dt_timezone
 from typing import Any
 from urllib.parse import urlencode
 
+import os
 import stripe
 from django.conf import settings
 from django.utils import timezone
@@ -93,14 +94,15 @@ class ModuleDef:
     label: str
     env_product: str
     env_price: str
+    cents: int
 
 
 MODULES: dict[str, ModuleDef] = {
-    "SBO": ModuleDef("SBO", "SBO", "STRIPE_PRODUCT_ID_SBO", "STRIPE_PRICE_ID_SBO"),
-    "PM": ModuleDef("PM", "PM", "STRIPE_PRODUCT_ID_PM", "STRIPE_PRICE_ID_PM"),
-    "SALESOS": ModuleDef("SALESOS", "Sales OS", "STRIPE_PRODUCT_ID_SALESOS", "STRIPE_PRICE_ID_SALESOS"),
-    "FINANCE": ModuleDef("FINANCE", "Finance", "STRIPE_PRODUCT_ID_FINANCE", "STRIPE_PRICE_ID_FINANCE"),
-    "FITNESS": ModuleDef("FITNESS", "Fitness", "STRIPE_PRODUCT_ID_FITNESS", "STRIPE_PRICE_ID_FITNESS"),
+    "SBO": ModuleDef("SBO", "SBO", "STRIPE_PRODUCT_ID_SBO", "STRIPE_PRICE_ID_SBO", 1999),
+    "PM": ModuleDef("PM", "PM", "STRIPE_PRODUCT_ID_PM", "STRIPE_PRICE_ID_PM", 4999),
+    "SALESOS": ModuleDef("SALESOS", "Sales OS", "STRIPE_PRODUCT_ID_SALESOS", "STRIPE_PRICE_ID_SALESOS", 999),
+    "FINANCE": ModuleDef("FINANCE", "Finance", "STRIPE_PRODUCT_ID_FINANCE", "STRIPE_PRICE_ID_FINANCE", 999),
+    "FITNESS": ModuleDef("FITNESS", "Fitness", "STRIPE_PRODUCT_ID_FITNESS", "STRIPE_PRICE_ID_FITNESS", 999),
 }
 
 
@@ -111,39 +113,27 @@ def _norm_module_key(raw: str) -> str:
     return s
 
 
-def _stripe_price_for_product(product_id: str) -> str:
-    """
-    Checkout subscription requires a PRICE id, not a product id.
-    This finds the first active monthly recurring price for the product.
-    """
-    prices = stripe.Price.list(product=product_id, active=True, limit=100)
-    for p in prices.get("data", []):
-        rec = p.get("recurring")
-        if not rec:
-            continue
-        if rec.get("interval") != "month":
-            continue
-        if int(rec.get("interval_count") or 1) != 1:
-            continue
-        return str(p.get("id"))
-
-    raise ValueError(f"No active monthly recurring price found for product {product_id}")
-
-
 def _resolve_price_id_for_module(module_key: str) -> str:
+    """No arbitrary first-price fallback; verify explicit product and price."""
     md = MODULES.get(module_key)
     if not md:
-        raise ValueError(f"Unknown module: {module_key}")
-
-    price_id = getattr(settings, md.env_price, "") or ""
-    if price_id:
-        return price_id
-
-    product_id = getattr(settings, md.env_product, "") or ""
-    if not product_id:
-        raise ValueError(f"{md.env_product} not configured for module {module_key}")
-
-    return _stripe_price_for_product(product_id)
+        raise ValueError("Module checkout unavailable.")
+    price_id = str(getattr(settings, md.env_price, "") or os.getenv(md.env_price, "")).strip()
+    product_id = str(getattr(settings, md.env_product, "") or os.getenv(md.env_product, "")).strip()
+    if not price_id.startswith("price_") or not product_id.startswith("prod_"):
+        raise ValueError("Price mapping unavailable.")
+    price = stripe.Price.retrieve(price_id, expand=["product"])
+    product = price.get("product") or {}
+    recurring = price.get("recurring") or {}
+    mode = getattr(settings, "STRIPE_IS_LIVE_MODE", False)
+    if not (price.get("id") == price_id and price.get("active") is True and
+            price.get("livemode") is mode and isinstance(product, dict) and
+            product.get("id") == product_id and product.get("active") is True and product.get("livemode") is mode and
+            price.get("currency") == "usd" and price.get("unit_amount") == md.cents and
+            recurring.get("interval") == "month" and recurring.get("interval_count") == 1 and
+            price.get("billing_scheme") == "per_unit" and recurring.get("usage_type") == "licensed"):
+        raise ValueError("Configured price does not match approved terms.")
+    return price_id
 
 
 def _setup_path_for_modules(modules: list[str]) -> str:
@@ -222,6 +212,11 @@ class CreateSubscriptionCheckoutSessionAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        # Commercial subscriptions are held until account mapping, trial eligibility,
+        # entitlement settlement and checkout acceptance are independently verified.
+        # No preflight request creates a Stripe customer or checkout.
+        if getattr(settings, "STRIPE_MODULE_CHECKOUT_ENABLED", False) is not True:
+            return Response({"detail":"Commercial module checkout is not available yet."}, status=503)
         if not getattr(settings, "STRIPE_SECRET_KEY", ""):
             return Response({"detail": "Stripe not configured (STRIPE_SECRET_KEY)."}, status=500)
         if not getattr(settings, "PLATFORM_BASE_URL", ""):
@@ -241,7 +236,7 @@ class CreateSubscriptionCheckoutSessionAPIView(APIView):
             modules_in = [single]
 
         if not modules_in:
-            modules_in = ["SBO"]
+            return Response({"detail":"Choose an available module."}, status=400)
 
         seen = set()
         modules: list[str] = []
@@ -256,8 +251,8 @@ class CreateSubscriptionCheckoutSessionAPIView(APIView):
             for mk in modules:
                 price_id = _resolve_price_id_for_module(mk)
                 line_items.append({"price": price_id, "quantity": 1})
-        except Exception as e:
-            return Response({"detail": "Failed resolving Stripe prices.", "error": str(e)}, status=500)
+        except Exception:
+            return Response({"detail": "Approved module price could not be verified. No checkout created."}, status=503)
 
         user_profile, _ = UserBillingProfile.objects.get_or_create(user=request.user)
 

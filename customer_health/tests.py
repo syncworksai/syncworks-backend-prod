@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
@@ -703,3 +703,46 @@ class HealthRealtimeTerminalWebhookTests(TransactionTestCase):
         self.assertIsNone(HealthUsageReservation.objects.get().settled_micros)
         self.profile.refresh_from_db()
         self.assertEqual(self.profile.history_json,[])
+
+
+class HealthSingleUseSignedUrlContractTests(SimpleTestCase):
+    pin=("agent_mock","agtbrch_mock","agtvrsn_mock")
+    url="wss://api.elevenlabs.io/v1/convai/conversation?agent_id=agent_mock&conversation_signature=mock_secret"
+    
+    def test_exact_single_use_request_has_no_io(self):
+        from .realtime_signed_url_contract import signed_url_request,SIGNED_URL_ADMISSION_SECONDS
+        endpoint, params=signed_url_request(self.pin)
+        self.assertEqual(endpoint,"https://api.elevenlabs.io/v1/convai/conversation/get-signed-url")
+        self.assertEqual(params,{"agent_id":"agent_mock","branch_id":"agtbrch_mock",
+            "version_id":"agtvrsn_mock","include_conversation_id":"true",
+            "environment":"production","debug_events_request":"false"})
+        self.assertEqual(SIGNED_URL_ADMISSION_SECONDS,900)
+
+    def test_bound_metadata_returns_ephemeral_credential(self):
+        from .realtime_signed_url_contract import validate_single_use_signed_url
+        for payload in ({"signed_url":self.url,"conversation_id":"conv_mock"},
+                        {"signed_url":self.url+"&conversation_id=conv_mock"}):
+            result=validate_single_use_signed_url(payload,self.pin)
+            self.assertEqual(result.conversation_id,"conv_mock")
+            self.assertNotIn("mock_secret",repr(result))
+            self.assertTrue(result.token.startswith("wss://api.elevenlabs.io/"))
+
+    def test_rejects_unsafe_ambiguous_or_unbound_credentials(self):
+        from .realtime_signed_url_contract import validate_single_use_signed_url
+        from .usage_budget import UsageDenied
+        for url,cid in (
+            (self.url,None),
+            (self.url+"&conversation_id=conv_other","conv_mock"),
+            (self.url+"&conversation_signature=duplicate","conv_mock"),
+            (self.url.replace("api.elevenlabs.io","api.elevenlabs.io.evil.test"),"conv_mock"),
+            (self.url.replace("wss:","https:"),"conv_mock"),
+            (self.url.replace("agent_mock","agent_wrong"),"conv_mock"),
+            (self.url+"&branch_id=agtbrch_wrong","conv_mock"),
+            (self.url+"&version_id=agtvrsn_wrong","conv_mock"),
+            (self.url+"&debug_events_request=true","conv_mock"),
+            (self.url+"#private","conv_mock"),
+            (self.url,"not_conversation_id"),
+        ):
+            with self.subTest(url=url.replace("mock_secret","[redacted]")):
+                with self.assertRaises(UsageDenied):
+                    validate_single_use_signed_url({"signed_url":url,"conversation_id":cid},self.pin)
