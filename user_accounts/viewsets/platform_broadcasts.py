@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Mapping
 
 from django.contrib.auth import get_user_model
 from django.core import signing
@@ -212,6 +213,8 @@ class PlatformBroadcastAPIView(APIView):
     permission_classes = [IsAuthenticated, IsGodMode]
 
     def post(self, request):
+        if not isinstance(request.data, Mapping):
+            raise ValidationError({"detail": "Expected a message object."})
         operation = request.data.get("operation")
         if operation not in ("PREVIEW", "SEND"):
             raise ValidationError({"detail": "Preview recipients before explicitly confirming a send."})
@@ -229,7 +232,7 @@ class PlatformBroadcastAPIView(APIView):
         if request.data.get("confirm") is not True:
             raise ValidationError({"detail": "Explicit confirmation is required."})
         token = request.data.get("preview_token")
-        if not isinstance(token, str):
+        if not isinstance(token, str) or len(token) > 4096:
             raise ValidationError({"detail": "A current recipient preview is required."})
         try:
             signed = signing.loads(token, salt=PREVIEW_SALT, max_age=PREVIEW_MAX_AGE_SECONDS)
