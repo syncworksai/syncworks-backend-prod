@@ -1,0 +1,26 @@
+name: Sydney assistant commercial boundary
+on:
+  pull_request:
+    paths:
+      - 'sync_ai/jarvis_product.py'
+      - 'sync_ai/jarvis_product_views.py'
+      - 'sync_ai/test_jarvis_profile_billing_boundary.py'
+      - '.github/workflows/sydney-commercial-boundary.yml'
+  workflow_dispatch:
+jobs:
+  assistant-billing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      DB_ENGINE: sqlite
+      DJANGO_DEBUG: 'true'
+      DJANGO_SECRET_KEY: 'synthetic-only'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py test sync_ai.test_jarvis_profile_billing_boundary --verbosity 2

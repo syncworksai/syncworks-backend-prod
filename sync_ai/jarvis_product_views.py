@@ -75,33 +75,13 @@ class UserJarvisCheckoutView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        # Historical tiers are not current offers. Keep this legacy endpoint
+        # fail-closed until the canonical Sydney subscription and settlement
+        # contract is independently verified. Do not create Stripe objects.
         plan = str(request.data.get("plan") or "").upper()
-        if plan not in PRICE_ENV:
-            return Response({"detail": "Choose a paid SYNC Assistant plan."}, status=400)
-        secret = _stripe_secret()
-        price_id = (os.getenv(PRICE_ENV[plan]) or "").strip()
-        if not secret or not price_id:
-            return Response({"detail": "SYNC Assistant billing is not configured yet."}, status=503)
-        stripe.api_key = secret
-        billing, _ = UserBillingProfile.objects.get_or_create(user=request.user)
-        frontend = _frontend()
-        metadata = {"user_id": str(request.user.id), "jarvis_plan": plan, "sync_product": "ASSISTANT", "price_id": price_id}
-        args = {
-            "mode": "subscription",
-            "line_items": [{"price": price_id, "quantity": 1}],
-            "success_url": f"{frontend}/upgrade?product=assistant&checkout=success",
-            "cancel_url": f"{frontend}/upgrade?product=assistant&checkout=cancelled",
-            "client_reference_id": str(request.user.id),
-            "metadata": metadata,
-            "subscription_data": {"metadata": metadata},
-            "allow_promotion_codes": True,
-        }
-        if billing.stripe_customer_id:
-            args["customer"] = billing.stripe_customer_id
-        else:
-            args["customer_email"] = request.user.email
-        session = stripe.checkout.Session.create(**args)
-        return Response({"url": session.url})
+        if plan not in {*PRICE_ENV, "SYDNEY_PREMIUM"}:
+            return Response({"detail":"Choose a paid assistant plan."}, status=400)
+        return Response({"detail":"Sydney Premium checkout is pending verification."}, status=503)
 
 
 class UserSyncAssistantLiveCheckoutView(APIView):
@@ -118,7 +98,7 @@ class UserSyncAssistantLiveCheckoutView(APIView):
                 "test_access": is_test_access(request.user),
                 "profile": product_payload(request.user),
             })
-        return Response({"detail": "Weather, traffic, news and sports intelligence are included with Personal, Family or Executive SYNC Assistant plans."}, status=403)
+        return Response({"detail": "Advanced assistant intelligence requires verified existing access; new Sydney Premium checkout is pending verification."}, status=403)
 
 
 class UserJarvisPortalView(APIView):

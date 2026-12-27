@@ -19,3 +19,17 @@ class ProfileBillingBoundaryTests(TestCase):
             response = UserJarvisProfileView().patch(request)
         self.assertEqual(response.status_code, 200)
         save.assert_called_once_with(request.user, request.data)
+
+    def test_retired_checkout_is_fail_closed(self):
+        from sync_ai.jarvis_product_views import UserJarvisCheckoutView
+        for plan in ("PERSONAL", "FAMILY", "EXECUTIVE", "SYDNEY_PREMIUM"):
+            request = SimpleNamespace(data={"plan": plan}, user=object())
+            with patch("sync_ai.jarvis_product_views.stripe.checkout.Session.create") as create:
+                response = UserJarvisCheckoutView().post(request)
+                self.assertEqual(response.status_code, 503)
+                create.assert_not_called()
+
+    def test_current_display_catalog_does_not_grant_entitlements(self):
+        from sync_ai.jarvis_product import PLANS
+        self.assertEqual([(p["id"],p["price"]) for p in PLANS], [("BASIC",0),("SYDNEY_PREMIUM",19.99)])
+        self.assertTrue(all(p["checkout_available"] is False for p in PLANS))
