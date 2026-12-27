@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 
 from django.conf import settings
-from django.db import transaction
 from django.db.models import Q
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -13,7 +12,7 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from user_accounts.models import AuditLog, Business, BusinessMember, BusinessVerification
+from user_accounts.models import Business, BusinessMember
 from user_accounts.serializers.business import BusinessSerializer, BusinessMemberSerializer
 from user_accounts.serializers.employees import (
     EmployeeInviteAcceptSerializer,
@@ -193,7 +192,6 @@ class BusinessViewSet(viewsets.ModelViewSet):
             .order_by("-created_at")
         )
 
-    @transaction.atomic
     def perform_create(self, serializer):
         business = serializer.save(owner=self.request.user)
         owner_role = _owner_role_value()
@@ -213,30 +211,10 @@ class BusinessViewSet(viewsets.ModelViewSet):
 
             membership.save()
 
-    @transaction.atomic
     def perform_update(self, serializer):
-        business = Business.objects.select_for_update().get(pk=self.get_object().pk)
+        business = self.get_object()
         _require_business_manage_access(self.request.user, business)
-        serializer.instance = business
-        prior = {field: getattr(business, field) for field in ("business_email", "owner_name", "name", "phone")}
-        updated = serializer.save()
-        changed = [field for field, value in prior.items() if getattr(updated, field) != value]
-        if changed:
-            verification = BusinessVerification.objects.select_for_update().filter(business=updated).first()
-            if verification:
-                if "business_email" in changed:
-                    verification.email_verified = False
-                if "owner_name" in changed:
-                    verification.identity_verified = False
-                if "name" in changed:
-                    verification.business_details_verified = False
-                if "phone" in changed:
-                    verification.phone_verified = False
-                if set(changed) & {"business_email", "owner_name", "name"} and verification.status == BusinessVerification.Status.VERIFIED:
-                    verification.status = BusinessVerification.Status.IN_REVIEW
-                    verification.verified_at = None
-                verification.save()
-                AuditLog.objects.create(actor=self.request.user, action="BUSINESS_CONTACT_REVIEW_INVALIDATED", metadata={"business_id": updated.pk, "changed_fields": changed})
+        serializer.save()
 
     def retrieve(self, request, *args, **kwargs):
         business = self.get_object()
