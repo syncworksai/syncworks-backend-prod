@@ -42,11 +42,11 @@ DEFAULT_PROFILE = {
     "plan": "BASIC",
 }
 
+# Display catalog only. Historical plan codes remain valid for existing
+# entitlements and webhooks; these display rows do not change those grants.
 PLANS = [
-    {"id": "BASIC", "name": "Basic", "price": 0, "description": "Marketplace search, service requests, manual schedule and tasks, and a limited briefing."},
-    {"id": "PERSONAL", "name": "Personal AI", "price": 12.99, "description": "Voice briefings, weather and travel intelligence, calendar intelligence, Health, Money, and email intelligence as connections are enabled."},
-    {"id": "FAMILY", "name": "Family", "price": 22.99, "description": "Personal AI plus shared schedules, household coordination, family alerts, weather and travel intelligence."},
-    {"id": "EXECUTIVE", "name": "Executive", "price": 34.99, "description": "Multiple businesses, rental properties, affiliates, deeper reports, weather/travel intelligence, and approved actions."},
+    {"id": "BASIC", "name": "Free", "price": 0, "checkout_available": False, "description": "Marketplace, requests, manual schedule and tasks, and rules-based Daily Brief."},
+    {"id": "SYDNEY_PREMIUM", "name": "Sydney Premium", "price": 19.99, "checkout_available": False, "description": "Conversational assistance and approved automation. Commercial checkout pending verification."},
 ]
 
 
@@ -187,6 +187,7 @@ def product_payload(user) -> dict:
         "billing": {
             "subscription_status": billing.subscription_status or "free",
             "stripe_customer_ready": bool(billing.stripe_customer_id),
+            "checkout_available": False,
             "current_period_end": billing.subscription_current_period_end,
             "cancel_at_period_end": billing.subscription_cancel_at_period_end,
             "test_access": is_test_access(user),
