@@ -362,7 +362,9 @@ class BusinessTrustAPIView(APIView):
         if not business:
             return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
         verification = BusinessVerification.objects.filter(business=business).first() or BusinessVerification(business=business)
-        return Response(_trust_payload(business, verification))
+        payload = _trust_payload(business, verification)
+        payload["can_submit_review"] = _can_manage_business(request.user, business)
+        return Response(payload)
 
     @transaction.atomic
     def patch(self, request, business_id):
@@ -371,8 +373,10 @@ class BusinessTrustAPIView(APIView):
             return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
         if not _can_manage_business(request.user, business):
             return Response({"detail": "You do not have permission to manage this verification."}, status=status.HTTP_403_FORBIDDEN)
-        verification, _ = BusinessVerification.objects.get_or_create(business=business)
         action = str(request.data.get("action") or "").upper()
+        if action != "SUBMIT" and not (action == "RESET" and is_god_mode(request.user)):
+            return Response({"detail": "Unsupported verification request."}, status=400)
+        verification, _ = BusinessVerification.objects.get_or_create(business=business)
         if action == "SUBMIT":
             verification.status = BusinessVerification.Status.IN_REVIEW
             verification.submitted_at = timezone.now()
@@ -382,4 +386,6 @@ class BusinessTrustAPIView(APIView):
             verification.status = BusinessVerification.Status.UNVERIFIED
             verification.verified_at = None
             verification.save(update_fields=["status", "verified_at", "updated_at"])
-        return Response(_trust_payload(business, verification))
+        payload = _trust_payload(business, verification)
+        payload["can_submit_review"] = True
+        return Response(payload)
