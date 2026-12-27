@@ -1,76 +1,266 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import uuid
+
 from django.contrib.auth import get_user_model
+from django.core import signing
+from django.db import transaction
+from django.db.models import Count, Exists, OuterRef, Q
 from rest_framework import status
-from rest_framework.permissions import BasePermission, IsAuthenticated
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 
-from user_accounts.models import Notification, PlatformNewsItem
+from user_accounts.models import (
+    AuditLog, Business, CommunicationPreference, Notification, PlatformNewsItem,
+)
+from user_accounts.permissions import IsGodMode
 from user_accounts.serializers.notifications import PlatformNewsItemSerializer
 
 User = get_user_model()
+PREVIEW_SALT = "syncworks-founder-outreach-v1"
+PREVIEW_MAX_AGE_SECONDS = 300
+AUDIT_ACTION = "FOUNDER_INBOX_BROADCAST"
+PAGE_SIZE = 50
+MAX_TARGETS = 10000
 
 
-class IsGodMode(BasePermission):
-    def has_permission(self, request, view):
-        u = request.user
-        return bool(
-            u
-            and u.is_authenticated
-            and (getattr(u, "is_platform_admin", False) or getattr(u, "is_superuser", False))
-        )
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _personal_optout(user_id):
+    return CommunicationPreference.objects.filter(
+        user_id=user_id, scope=CommunicationPreference.Scope.PERSONAL,
+        business__isnull=True, internal_inbox_enabled=False,
+    )
+
+
+def _users():
+    return User.objects.annotate(
+        inbox_disabled=Exists(_personal_optout(OuterRef("pk"))),
+        owned_count=Count("owned_businesses", distinct=True),
+        member_count=Count("business_memberships", filter=Q(business_memberships__is_active=True, business_memberships__business__is_active=True), distinct=True),
+    )
+
+
+def _businesses():
+    return Business.objects.select_related("owner", "verification").annotate(
+        owner_inbox_disabled=Exists(_personal_optout(OuterRef("owner_id"))),
+        business_inbox_disabled=Exists(CommunicationPreference.objects.filter(
+            user_id=OuterRef("owner_id"), business_id=OuterRef("pk"),
+            scope=CommunicationPreference.Scope.BUSINESS, internal_inbox_enabled=False,
+        )),
+        member_count=Count("members", filter=Q(members__is_active=True, members__user__is_active=True), distinct=True),
+        customer_count=Count("business_customers", filter=Q(business_customers__exclude_from_kpis=False), distinct=True),
+    )
+
+
+def _user_reason(user):
+    if not user.is_active:
+        return "Inactive account"
+    if user.is_test_account:
+        return "Test account"
+    if not user.email_verified:
+        return "Account email not verified"
+    if user.inbox_disabled:
+        return "Internal inbox disabled"
+    return ""
+
+
+def _business_reason(business):
+    if not business.is_active:
+        return "Inactive business"
+    if business.is_demo:
+        return "Demo workspace"
+    if not business.owner.is_active:
+        return "Inactive owner"
+    if business.owner.is_test_account:
+        return "Test owner"
+    if not business.owner.email_verified:
+        return "Owner account email not verified"
+    if business.owner_inbox_disabled or business.business_inbox_disabled:
+        return "Owner internal inbox disabled"
+    return ""
+
+
+def _user_row(user):
+    reason = _user_reason(user)
+    return {
+        "id": user.pk, "name": user.get_full_name() or user.email or user.username,
+        "email": user.email, "role": user.role, "active": user.is_active,
+        "email_verified": user.email_verified, "test_account": user.is_test_account,
+        "owned_businesses_count": user.owned_count, "active_memberships_count": user.member_count,
+        "eligible": not reason, "exclusion_reason": reason,
+    }
+
+
+def _business_row(business):
+    reason = _business_reason(business)
+    verification = getattr(business, "verification", None)
+    return {
+        "id": business.pk, "name": business.name, "active": business.is_active,
+        "demo": business.is_demo, "business_email": business.business_email,
+        "owner_id": business.owner_id, "owner_email": business.owner.email,
+        "owner_email_verified": business.owner.email_verified,
+        "business_email_verified": bool(verification and verification.email_verified),
+        "verification_status": verification.status if verification else "UNVERIFIED",
+        "active_members_count": business.member_count, "customer_records_count": business.customer_count,
+        "marketplace_opt_in": business.accepts_marketplace_tickets,
+        "eligible": not reason, "exclusion_reason": reason,
+    }
+
+
+class PlatformBroadcastAudienceAPIView(APIView):
+    """Founder-only directory of registered people and businesses, not their private records."""
+    permission_classes = [IsAuthenticated, IsGodMode]
+
+    def get(self, request):
+        audience = request.query_params.get("audience", "")
+        if audience not in ("USERS", "BUSINESSES"):
+            raise ValidationError({"detail": "Choose USERS or BUSINESSES."})
+        query = str(request.query_params.get("q", "")).strip()[:120]
+        try:
+            page = int(request.query_params.get("page", 1))
+        except (TypeError, ValueError):
+            raise ValidationError({"detail": "Invalid directory page."})
+        if page < 1 or page > 1000000:
+            raise ValidationError({"detail": "Invalid directory page."})
+        qs = _users() if audience == "USERS" else _businesses()
+        total = qs.count()
+        if query:
+            if audience == "USERS":
+                qs = qs.filter(Q(email__icontains=query) | Q(first_name__icontains=query) | Q(last_name__icontains=query) | Q(username__icontains=query))
+            else:
+                qs = qs.filter(Q(name__icontains=query) | Q(business_email__icontains=query) | Q(owner__email__icontains=query))
+        count = qs.count()
+        start = (page - 1) * PAGE_SIZE
+        serializer = _user_row if audience == "USERS" else _business_row
+        rows = [serializer(row) for row in qs.order_by("pk")[start:start + PAGE_SIZE]]
+        return Response({"audience": audience, "total": total, "count": count, "page": page,
+                         "next_page": page + 1 if start + PAGE_SIZE < count else None, "results": rows})
+
+
+def _request_content(data):
+    audience = data.get("audience")
+    selection = data.get("selection")
+    ids = data.get("ids")
+    if audience not in ("USERS", "BUSINESSES") or selection not in ("ALL", "SELECTED"):
+        raise ValidationError({"detail": "Explicit audience and selection are required."})
+    if not isinstance(ids, list) or len(ids) > 1000 or any(type(value) is not int or value < 1 for value in ids):
+        raise ValidationError({"detail": "Invalid target IDs."})
+    ids = sorted(set(ids))
+    if (selection == "ALL" and ids) or (selection == "SELECTED" and not ids):
+        raise ValidationError({"detail": "Choose specific IDs or explicitly select all, not both."})
+    title, body = data.get("title"), data.get("body")
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise ValidationError({"detail": "A title and message are required."})
+    title, body = title.strip(), body.strip()
+    if not title or len(title) > 180 or not body or len(body) > 5000:
+        raise ValidationError({"detail": "Title must be 1–180 characters; message 1–5000."})
+    return {"audience": audience, "selection": selection, "ids": ids, "title": title, "body": body}
+
+
+def _resolve(content):
+    users = content["audience"] == "USERS"
+    qs = _users() if users else _businesses()
+    ids = content["ids"]
+    if content["selection"] == "SELECTED":
+        qs = qs.filter(pk__in=ids)
+    total = qs.count()
+    if content["selection"] == "SELECTED" and total != len(ids):
+        raise ValidationError({"detail": "One or more selected targets no longer exist."})
+    if total > MAX_TARGETS:
+        raise ValidationError({"detail": "Too many targets for one reviewed send. Choose smaller groups."})
+    recipients, target_ids, eligible_targets, excluded = {}, [], [], []
+    for row in qs.order_by("pk"):
+        target_ids.append(row.pk)
+        reason = _user_reason(row) if users else _business_reason(row)
+        if reason:
+            excluded.append({"id": row.pk, "reason": reason})
+        else:
+            eligible_targets.append(row.pk)
+            user = row if users else row.owner
+            recipients[user.pk] = {"id": user.pk, "email": user.email}
+    # A changed recipient or changed business eligibility forces a new preview.
+    fingerprint = _digest([target_ids, eligible_targets, sorted(recipients)])
+    return {
+        "target_count": total, "recipient_count": len(recipients),
+        "excluded_count": len(excluded), "duplicate_owner_count": len(eligible_targets) - len(recipients),
+        "excluded_sample": excluded[:20], "recipient_sample": [recipients[key] for key in sorted(recipients)[:20]],
+        "recipient_ids": sorted(recipients), "fingerprint": fingerprint,
+    }
+
+
+def _preview_receipt(result):
+    return {key: value for key, value in result.items() if key not in ("recipient_ids", "fingerprint")}
 
 
 class PlatformBroadcastAPIView(APIView):
-    """
-    POST /api/v1/platform/broadcasts/
-    Body:
-      {
-        "title": "Maintenance Tonight",
-        "body": "We are shipping tickets at 10pm.",
-        "send_to": "ALL" | "CUSTOMERS" | "SBO" | "PM"   (optional, default ALL)
-      }
-    Creates Notification(type=BROADCAST) for recipients.
-    """
+    """Internal inbox notices only. No default scope, email, SMS, or automatic send."""
     permission_classes = [IsAuthenticated, IsGodMode]
 
     def post(self, request):
-        title = (request.data.get("title") or "").strip()
-        body = (request.data.get("body") or "").strip()
-        send_to = (request.data.get("send_to") or "ALL").strip().upper()
-
-        if not title or not body:
-            return Response({"detail": "title and body are required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        qs = User.objects.all()
-
-        # If your User.role exists; else broadcasts to all
-        if send_to != "ALL":
-            qs = qs.filter(role=send_to)
-
-        recipients = list(qs.values_list("id", flat=True))
-
-        notifications = [
-            Notification(
-                recipient_id=uid,
-                actor=request.user,
-                type=Notification.TYPE_BROADCAST,
-                title=title,
-                body=body,
-                data={"send_to": send_to},
-            )
-            for uid in recipients
-        ]
-
-        Notification.objects.bulk_create(notifications, batch_size=500)
-
-        return Response(
-            {"detail": "Broadcast sent.", "recipients": len(recipients)},
-            status=status.HTTP_201_CREATED,
-        )
+        operation = request.data.get("operation")
+        if operation not in ("PREVIEW", "SEND"):
+            raise ValidationError({"detail": "Preview recipients before explicitly confirming a send."})
+        content = _request_content(request.data)
+        content_hash = _digest(content)
+        if operation == "PREVIEW":
+            result = _resolve(content)
+            receipt = _preview_receipt(result)
+            token = signing.dumps({
+                "actor": request.user.pk, "content": content_hash,
+                "fingerprint": result["fingerprint"], "campaign": uuid.uuid4().hex,
+            }, salt=PREVIEW_SALT)
+            return Response({**receipt, "preview_token": token, "expires_in": PREVIEW_MAX_AGE_SECONDS,
+                             "channel": "INTERNAL_INBOX", "sent": False})
+        if request.data.get("confirm") is not True:
+            raise ValidationError({"detail": "Explicit confirmation is required."})
+        token = request.data.get("preview_token")
+        if not isinstance(token, str):
+            raise ValidationError({"detail": "A current recipient preview is required."})
+        try:
+            signed = signing.loads(token, salt=PREVIEW_SALT, max_age=PREVIEW_MAX_AGE_SECONDS)
+        except signing.BadSignature:
+            raise ValidationError({"detail": "Preview expired or invalid. Review the audience again."})
+        if signed.get("actor") != request.user.pk or signed.get("content") != content_hash:
+            raise ValidationError({"detail": "Message or audience changed. Review it again."})
+        campaign = signed.get("campaign")
+        with transaction.atomic():
+            # Serialize founder sends and prevent retrying a consumed preview.
+            actor = User.objects.select_for_update().get(pk=request.user.pk)
+            from user_accounts.services.god_mode import is_god_mode
+            if not is_god_mode(actor):
+                return Response({"detail": "Not allowed."}, status=status.HTTP_403_FORBIDDEN)
+            existing = AuditLog.objects.filter(actor=actor, action=AUDIT_ACTION, metadata__campaign_id=campaign).first()
+            if existing:
+                return Response({"sent": True, "already_sent": True, "recipients": existing.metadata["recipient_count"], "campaign_id": campaign})
+            result = _resolve(content)
+            if signed.get("fingerprint") != result["fingerprint"]:
+                return Response({"detail": "Recipients or preferences changed. Preview again."}, status=status.HTTP_409_CONFLICT)
+            if not result["recipient_ids"]:
+                raise ValidationError({"detail": "There are no eligible recipients."})
+            Notification.objects.bulk_create([
+                Notification(recipient_id=uid, actor=actor, type=Notification.TYPE_BROADCAST,
+                             title=content["title"], body=content["body"],
+                             data={"campaign_id": campaign, "audience": content["audience"], "channel": "INTERNAL_INBOX"})
+                for uid in result["recipient_ids"]
+            ], batch_size=500)
+            AuditLog.objects.create(actor=actor, action=AUDIT_ACTION, metadata={
+                "campaign_id": campaign, "content_digest": content_hash,
+                "audience": content["audience"], "selection": content["selection"], "selected_ids": content["ids"],
+                "recipient_count": result["recipient_count"], "target_count": result["target_count"],
+                "excluded_count": result["excluded_count"], "recipient_fingerprint": result["fingerprint"],
+                "channel": "INTERNAL_INBOX",
+            })
+        return Response({"sent": True, "already_sent": False, "recipients": result["recipient_count"],
+                         "campaign_id": campaign}, status=status.HTTP_201_CREATED)
 
 
 class PlatformNewsReelAdminViewSet(ModelViewSet):
