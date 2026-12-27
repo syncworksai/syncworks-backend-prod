@@ -1,0 +1,25 @@
+name: Commercial subscription price and checkout safety
+on:
+  pull_request:
+    paths:
+      - 'user_accounts/viewsets/subscriptions.py'
+      - 'user_accounts/tests/test_stripe_production_audit.py'
+      - '.github/workflows/commercial-subscription-checks.yml'
+  workflow_dispatch:
+jobs:
+  subscription-safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DB_ENGINE: sqlite
+      DJANGO_DEBUG: 'true'
+      DJANGO_SECRET_KEY: 'synthetic-only'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py test user_accounts.tests.test_stripe_production_audit --verbosity 2

@@ -1,0 +1,10 @@
+# Commercial billing launch checklist
+This checklist is not authorization to enable payments or create Stripe objects.
+
+- [ ] Desktop reconnect authorized SyncWorks Stripe account; verify exact account and test/live mode. Read-only inventory of active Products/Prices, current deployed mappings, intervals, currency, price amounts, entitlements, duplicate active prices and webhook event delivery.
+- [ ] Match approved monthly display catalog: Sydney $19.99, SBO $19.99, PM $49.99 (up to 100 units), Sales $9.99, Finance $9.99, SYNCFIT Premium $9.99, Leads $29.99, Growth $49.95 standalone / $29.95 with SBO. Founder access exemption preserved. Separate review for additional offers; no speculative package activation.
+- [ ] Establish actual per-module trial eligibility and expiration before applying approved 30-day trial. Verify downgrade/cancel, failed payments, entitlement removal and duplicate-safe settlement with synthetic Stripe test-mode customer and exact receipt. Enable only after reviewed acceptance.
+- [ ] Fee reconciliation: approved preview helper is 1% bounded $0.50–$20, rent $1. Legacy invoice/cash fee calculations still use unbounded 1%; do not alter settled real records. Synthetic acceptance: $10→$0.50; $100→$1; $2,500→$20; eligible rent→$1 (once per authorized lease-period as applicable). Test zero, refund, duplicate delivery, installment and fee double-count protection. Verify disclosure, tax, processor costs and net settlement separately.
+- [ ] PM online rent checkout remains blocked: verified owner/portfolio/legal receiving/trust mapping, authorized lease/tenant charge snapshot, legal fee eligibility, test webhook/receipt/refund/payout/reconciliation. No AI money-movement authority.
+- [ ] Business request→completion→invoice→test payment→provider evidence, invoice and subscription page iPhone acceptance. Simulated pilot evidence is not real Stripe settlement.
+- [ ] Commercial readiness review before public launch; no provider/account creation, new charges, refunds, or live resources authorized by this checklist.
