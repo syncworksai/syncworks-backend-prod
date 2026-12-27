@@ -171,3 +171,46 @@ class FounderOutreachTests(TestCase):
         self.assertFalse(row["business_email_verified"])
         self.assertTrue(row["owner_email_verified"])
         self.assertEqual(Notification.objects.count(), 0)
+
+    def test_manual_business_review_is_founder_only_evidence_gated_and_reads_are_safe(self):
+        review = f"/api/v1/identity/platform/businesses/{self.second.pk}/trust/"
+        queue = "/api/v1/identity/platform/verifications/?status=ALL"
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(self.client.get(queue).status_code, 403)
+        self.assertEqual(self.client.patch(review, {"status": "VERIFIED"}, format="json").status_code, 403)
+        self.client.force_authenticate(self.founder)
+        self.assertEqual(self.client.get(review).status_code, 200)
+        self.assertFalse(BusinessVerification.objects.filter(business=self.second).exists())
+        self.assertEqual(self.client.patch(review, {"status": "VERIFIED"}, format="json").status_code, 400)
+        self.assertFalse(BusinessVerification.objects.filter(business=self.second).exists())
+
+        self.second.business_email = "reviewed-contact@example.test"
+        self.second.save()
+        evidence = {"status": "VERIFIED", "email_verified": True, "identity_verified": True,
+                    "business_details_verified": True, "review_notes": "Synthetic manual review evidence."}
+        result = self.client.patch(review, evidence, format="json")
+        self.assertEqual(result.status_code, 200, result.data)
+        self.assertEqual(result.data["status"], "VERIFIED")
+        self.assertTrue(result.data["owner_account_email_verified"])
+        self.assertEqual(result.data["business_email_review_method"], "MANUAL_REVIEW")
+        self.assertTrue(AuditLog.objects.filter(actor=self.founder, action="FOUNDER_BUSINESS_MANUAL_REVIEW", metadata__business_id=self.second.pk).exists())
+
+        self.client.force_authenticate(self.owner)
+        changed = self.client.patch(f"/api/v1/businesses/{self.second.pk}/", {"business_email": "new-contact@example.test"}, format="json")
+        self.assertEqual(changed.status_code, 200, changed.data)
+        verification = BusinessVerification.objects.get(business=self.second)
+        self.assertFalse(verification.email_verified)
+        self.assertEqual(verification.status, "IN_REVIEW")
+        self.assertIsNone(verification.verified_at)
+        self.assertEqual(Notification.objects.count(), 0)
+
+    def test_legacy_verified_badge_without_required_proof_is_not_reported_as_verified(self):
+        BusinessVerification.objects.create(business=self.third, status="VERIFIED")
+        self.client.force_authenticate(self.founder)
+        directory = self.client.get(DIRECTORY + "?audience=BUSINESSES&q=Separate")
+        self.assertEqual(directory.status_code, 200)
+        row = directory.data["results"][0]
+        self.assertEqual(row["recorded_verification_status"], "VERIFIED")
+        self.assertEqual(row["verification_status"], "REVIEW_REQUIRED")
+        self.assertEqual(row["business_email_review_method"], "NOT_REVIEWED")
+        self.assertEqual(BusinessVerification.objects.get(business=self.third).status, "VERIFIED")
