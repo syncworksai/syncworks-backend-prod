@@ -429,6 +429,8 @@ class RegisterSerializer(serializers.ModelSerializer):
             challenge.save(
                 update_fields=["consumed_at"]
             )
+            from user_accounts.services.registration_mail import queue_registration_mail
+            queue_registration_mail(user,challenge)
 
         token, _ = Token.objects.get_or_create(
             user=user

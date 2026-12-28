@@ -1,0 +1,34 @@
+name: Verified registration mail boundary
+on:
+  pull_request:
+    paths:
+      - 'user_accounts/services/registration_mail.py'
+      - 'user_accounts/services/email_verification.py'
+      - 'user_accounts/serializers/auth.py'
+      - 'user_accounts/views/registration.py'
+      - 'user_accounts/registration_urls.py'
+      - 'user_accounts/tests/test_auth.py'
+      - '.github/workflows/registration-mail-ci.yml'
+  workflow_dispatch:
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Django checks
+        env:
+          DJANGO_DEBUG: '1'
+          DJANGO_SECRET_KEY: test-only-not-for-production
+        run: python manage.py check
+      - name: Synthetic registration, verified mail receipts and founder opt-in (no actual mail)
+        env:
+          DJANGO_DEBUG: '1'
+          DJANGO_SECRET_KEY: test-only-not-for-production
+          DJANGO_EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+        run: python manage.py test user_accounts.tests.test_auth --verbosity 2

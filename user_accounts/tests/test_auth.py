@@ -258,3 +258,70 @@ class TestAuth(APITestCase):
             me_response.status_code,
             status.HTTP_401_UNAUTHORIZED,
         )
+
+class VerifiedRegistrationMailTests(APITestCase):
+    def _registration(self,email,source="WEB"):
+        from datetime import timedelta
+        from django.utils import timezone
+        from django.core import signing
+        from user_accounts.models import EmailVerificationChallenge
+        from user_accounts.serializers.auth import REGISTRATION_PROOF_SALT
+        now=timezone.now();challenge=EmailVerificationChallenge(email=email,purpose=EmailVerificationChallenge.PURPOSE_REGISTER,expires_at=now+timedelta(minutes=10),verified_at=now)
+        challenge.set_code("123456");challenge.save()
+        proof=signing.dumps({"email":email,"purpose":challenge.purpose,"challenge_id":str(challenge.public_id)},salt=REGISTRATION_PROOF_SALT,compress=True)
+        return challenge,{"email":email,"username":email.split("@")[0],"password":"SyntheticPassword123!","confirm_password":"SyntheticPassword123!","first_name":"Synthetic","last_name":"Owner","registration_proof":proof,"registration_source":source}
+
+    def test_verified_register_welcome_and_opted_in_alert_are_one_attempt_each(self):
+        from unittest.mock import patch
+        from user_accounts.services.registration_mail import welcome_status,queue_registration_mail
+        from user_accounts.models import AuditLog
+        from sync_ai.founder_access import PILOT_EMAIL
+        founder=User.objects.create_user(username="synthetic-foundernotification",email=PILOT_EMAIL,email_verified=True)
+        with override_settings(FREELANCE_PILOT_USER_ID=str(founder.pk)),patch("user_accounts.services.registration_mail.mail_configured",return_value=True),patch("user_accounts.services.registration_mail.get_connection"),patch("user_accounts.services.registration_mail.send_mail",return_value=1) as send:
+            self.client.force_authenticate(founder)
+            url="/api/v1/auth/signup-alert-preference/"
+            self.assertFalse(self.client.get(url).data["enabled"]);self.assertEqual(self.client.post(url,{"enabled":True},format="json").status_code,200)
+            self.client.force_authenticate(None)
+            challenge,payload=self._registration("verified-new@example.test")
+            with self.captureOnCommitCallbacks(execute=True):response=self.client.post("/api/v1/auth/register/",payload,format="json")
+            self.assertEqual(response.status_code,201,response.data);new=User.objects.get(email=payload["email"]);challenge.refresh_from_db()
+            self.assertEqual(welcome_status(new),"ACCEPTED");self.assertEqual(send.call_count,2)
+            welcome,alert=send.call_args_list
+            self.assertEqual(welcome.args[3],[payload["email"]]);self.assertIn("https://syncworksapp.com/login",welcome.args[1]);self.assertNotIn(payload["password"],welcome.args[1])
+            self.assertEqual(alert.args[3],[PILOT_EMAIL]);self.assertNotIn(payload["email"],alert.args[1]);self.assertNotIn(payload["password"],alert.args[1]);self.assertIn("https://syncworksapp.com/platform",alert.args[1])
+            with self.captureOnCommitCallbacks(execute=True):queue_registration_mail(new,challenge)
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(self.client.post("/api/v1/auth/register/",payload,format="json").status_code,400)
+            self.client.force_authenticate(new);self.assertEqual(self.client.get(url).status_code,403);self.assertEqual(self.client.post(url,{"enabled":True},format="json").status_code,403)
+            self.client.force_authenticate(founder);self.assertEqual(self.client.post(url,{"enabled":False},format="json").status_code,200)
+            self.client.force_authenticate(None);_,other=self._registration("verified-second@example.test")
+            with self.captureOnCommitCallbacks(execute=True):self.assertEqual(self.client.post("/api/v1/auth/register/",other,format="json").status_code,201)
+            self.assertEqual(send.call_count,3)
+
+    def test_zero_or_ambiguous_mail_does_not_rollback_registration_or_retry(self):
+        from unittest.mock import patch
+        from user_accounts.services.registration_mail import welcome_status,queue_registration_mail
+        for i,outcome in enumerate(("FAILED","UNKNOWN")):
+            challenge,payload=self._registration(f"verified-fail{i}@example.test")
+            with patch("user_accounts.services.registration_mail.mail_configured",return_value=True),patch("user_accounts.services.registration_mail.get_connection"),patch("user_accounts.services.registration_mail.send_mail",return_value=0,side_effect=RuntimeError("synthetic transport") if i else None) as send:
+                with self.captureOnCommitCallbacks(execute=True):response=self.client.post("/api/v1/auth/register/",payload,format="json")
+                self.assertEqual(response.status_code,201,response.data);new=User.objects.get(email=payload["email"]);challenge.refresh_from_db();self.assertEqual(welcome_status(new),outcome)
+                with self.captureOnCommitCallbacks(execute=True):queue_registration_mail(new,challenge)
+                self.assertEqual(send.call_count,1)
+
+    def test_unverified_or_internal_registration_does_not_send(self):
+        from unittest.mock import patch
+        from user_accounts.services.registration_mail import welcome_status
+        challenge,payload=self._registration("verified-internal@example.test",source="INTERNAL")
+        with patch("user_accounts.services.registration_mail.send_mail") as send:
+            with self.captureOnCommitCallbacks(execute=True):response=self.client.post("/api/v1/auth/register/",payload,format="json")
+            self.assertEqual(response.status_code,201,response.data);self.assertEqual(welcome_status(User.objects.get(email=payload["email"])),"NOT_QUEUED");send.assert_not_called()
+            _,invalid=self._registration("invalid-proof@example.test");invalid["registration_proof"]="invalid"
+            self.assertEqual(self.client.post("/api/v1/auth/register/",invalid,format="json").status_code,400);self.assertFalse(User.objects.filter(email=invalid["email"]).exists());send.assert_not_called()
+
+    def test_verification_delivery_zero_does_not_claim_code_sent(self):
+        from unittest.mock import patch
+        from user_accounts.models import EmailVerificationChallenge
+        with patch("user_accounts.services.email_verification.send_mail",return_value=0):
+            r=self.client.post("/api/v1/auth/email/start-verification/",{"email":"zero-verify@example.test","purpose":"REGISTER"},format="json")
+            self.assertEqual(r.status_code,503,r.data);self.assertFalse(EmailVerificationChallenge.objects.filter(email="zero-verify@example.test").exists())

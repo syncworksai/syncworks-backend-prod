@@ -52,7 +52,9 @@ class PlatformProspectTests(TestCase):
         sent = self.client.post(f"/api/v1/platform/prospects/{prospect_id}/send-invite/")
         self.assertEqual(sent.status_code, 200, sent.data)
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("/register?business=1&email=chris%40example.com", mail.outbox[0].body)
+        self.assertIn("/register?role=business", mail.outbox[0].body)
+        self.assertNotIn("email=",mail.outbox[0].body)
+        self.assertNotIn("chris%40example.com",mail.outbox[0].body)
         self.assertEqual(
             PlatformProspectActivity.objects.filter(
                 prospect_id=prospect_id, kind="INVITATION",
