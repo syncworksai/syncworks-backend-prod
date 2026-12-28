@@ -62,7 +62,7 @@ def usage_data(budget,cfg):
 
 def status_for(request,access):
     if not access:return {"chat_ready":False,"meter_ready":False}
-    recent=list(PersonalAIRequest.objects.filter(user=request.user,state="COMPLETE").order_by("-completed_at","-id").values("question","answer","completed_at")[:6])
+    recent=list(PersonalAIRequest.objects.filter(user=request.user,state="COMPLETE").order_by("-completed_at","-id").values("request_id","question","answer","completed_at")[:6])
     recent.reverse()
     cfg=config_for(request)
     if not cfg:return {"chat_ready":False,"meter_ready":False,"recent_text_turns":recent}
@@ -138,4 +138,4 @@ def metered_chat_response(request,message):
         row=finish(row,result,message)
         if row is None:return Response({"detail":"Reply could not be verified. The reservation is held to prevent duplicate charges; no automatic retry."},status=503,headers=headers)
     budget=PersonalAIBudget.objects.filter(user=request.user,period=period_at(timezone.now())).first()
-    return Response({"message":row.answer,"user_id":request.user.pk,"reply_kind":"METERED_PERSONAL","workspace":"personal","model":row.model,"personal_usage":usage_data(budget,cfg)},headers=headers)
+    return Response({"message":row.answer,"user_id":request.user.pk,"reply_kind":"METERED_PERSONAL","workspace":"personal","model":row.model,"request_id":str(row.request_id),"completed_at":row.completed_at,"personal_usage":usage_data(budget,cfg)},headers=headers)
