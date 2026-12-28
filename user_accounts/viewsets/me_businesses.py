@@ -133,7 +133,7 @@ class MeBusinessesViewSet(viewsets.ViewSet):
     def _hide_review(self, business, member):
         classification=PlatformBusinessOutreachClassification.objects.filter(business=business).values_list("kind",flat=True).first() or "UNCLASSIFIED"
         blockers=[]
-        if classification not in ("TEST","DEMO","UNCLASSIFIED") and not business.is_demo:
+        if classification not in ("TEST","DEMO","UNCLASSIFIED"):
             blockers.append("This workspace is not classified as a test or demo.")
         if business.accepts_marketplace_tickets:
             blockers.append("Marketplace requests are enabled. Hiding does not stop them.")

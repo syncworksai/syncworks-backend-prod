@@ -245,7 +245,7 @@ class WorkspaceHideTests(TestCase):
         self.business.accepts_marketplace_tickets=True;self.business.save(update_fields=["accepts_marketplace_tickets"])
         self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
         self.business.accepts_marketplace_tickets=False;self.business.save(update_fields=["accepts_marketplace_tickets"])
-        billing=PlatformBillingProfile.objects.create(business=self.business,stripe_subscription_id="sub_synthetic")
+        billing,_=PlatformBillingProfile.objects.update_or_create(business=self.business,defaults={"stripe_subscription_id":"sub_synthetic"})
         self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
         billing.stripe_subscription_id="";billing.save(update_fields=["stripe_subscription_id"])
         from user_accounts.models import Ticket
