@@ -251,12 +251,12 @@ class PersonalMeteredChatTests(APITestCase):
         self.owner=User.objects.create_user(username="metered-owner",email="metered-owner@example.com")
         self.other=User.objects.create_user(username="metered-other",email="metered-other@example.com")
         self.client.force_authenticate(self.owner)
-        self.env={"SYNC_ASSISTANT_TEST_EMAILS":self.owner.email,"OPENAI_API_KEY":"synthetic-key","OPENAI_SYNC_MODEL":"synthetic-model","SYDNEY_PERSONAL_PRICE_MODEL":"synthetic-model","SYDNEY_PERSONAL_METER_ENABLED":"true","SYDNEY_PERSONAL_RATE_VERIFIED":"true","RENDER_EXTERNAL_HOSTNAME":"testserver","SYDNEY_PERSONAL_CANONICAL_HOST":"testserver","SYDNEY_PERSONAL_PROVIDER_BUDGET_CENTS":"2","SYDNEY_PERSONAL_INPUT_USD_PER_MILLION":"0.25","SYDNEY_PERSONAL_OUTPUT_USD_PER_MILLION":"2"}
+        self.env={"SYNC_ASSISTANT_TEST_EMAILS":self.owner.email,"OPENAI_API_KEY":"synthetic-key","OPENAI_SYNC_MODEL":"synthetic-model","SYDNEY_PERSONAL_PRICE_MODEL":"synthetic-model","SYDNEY_PERSONAL_METER_ENABLED":"true","SYDNEY_PERSONAL_RATE_VERIFIED":"true","SYDNEY_PERSONAL_PROVIDER_VERIFIED":"true","SYDNEY_PERSONAL_DATABASE_VERIFIED":"true","RENDER_EXTERNAL_HOSTNAME":"synthetic-service.onrender.com","SYDNEY_PERSONAL_RENDER_HOST":"synthetic-service.onrender.com","SYDNEY_PERSONAL_CANONICAL_API_HOST":"testserver","SYDNEY_PERSONAL_PROVIDER_BUDGET_CENTS":"2","SYDNEY_PERSONAL_INPUT_USD_PER_MILLION":"0.25","SYDNEY_PERSONAL_OUTPUT_USD_PER_MILLION":"2"}
     def test_meter_is_disabled_without_verified_config_and_wrong_host(self):
         from unittest.mock import patch
         from feature_entitlements.models import PersonalAIBudget
         import uuid
-        for patch_env in ({**self.env,"SYDNEY_PERSONAL_METER_ENABLED":"false"},{**self.env,"SYDNEY_PERSONAL_RATE_VERIFIED":"false"},{**self.env,"SYDNEY_PERSONAL_INPUT_USD_PER_MILLION":"NaN"},{**self.env,"RENDER_EXTERNAL_HOSTNAME":"other-host"}):
+        for patch_env in ({**self.env,"SYDNEY_PERSONAL_METER_ENABLED":"false"},{**self.env,"SYDNEY_PERSONAL_RATE_VERIFIED":"false"},{**self.env,"SYDNEY_PERSONAL_DATABASE_VERIFIED":"false"},{**self.env,"SYDNEY_PERSONAL_PROVIDER_VERIFIED":"false"},{**self.env,"SYDNEY_PERSONAL_CANONICAL_API_HOST":"other.example.com"},{**self.env,"SYDNEY_PERSONAL_INPUT_USD_PER_MILLION":"NaN"},{**self.env,"RENDER_EXTERNAL_HOSTNAME":"other-host"}):
             with patch.dict("os.environ",patch_env),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
                 self.assertFalse(self.client.get(self.url).data["chat_ready"])
                 self.assertEqual(self.client.post(self.url,{"message":"Hello","request_id":str(uuid.uuid4())},format="json").status_code,503)

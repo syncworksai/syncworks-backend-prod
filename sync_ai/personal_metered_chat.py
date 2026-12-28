@@ -33,11 +33,12 @@ class PersonalConfig:
     output_rate:Decimal
 
 def config_for(request):
-    if os.getenv("SYDNEY_PERSONAL_METER_ENABLED")!="true" or os.getenv("SYDNEY_PERSONAL_RATE_VERIFIED")!="true":return None
-    canonical=(os.getenv("SYDNEY_PERSONAL_CANONICAL_HOST") or "").strip().lower()
+    if any(os.getenv(name)!="true" for name in ("SYDNEY_PERSONAL_METER_ENABLED","SYDNEY_PERSONAL_RATE_VERIFIED","SYDNEY_PERSONAL_PROVIDER_VERIFIED","SYDNEY_PERSONAL_DATABASE_VERIFIED")):return None
+    canonical=(os.getenv("SYDNEY_PERSONAL_CANONICAL_API_HOST") or "").strip().lower()
+    approved_service=(os.getenv("SYDNEY_PERSONAL_RENDER_HOST") or "").strip().lower()
     running=(os.getenv("RENDER_EXTERNAL_HOSTNAME") or "").strip().lower()
-    # Only one explicitly selected production host can spend this per-account allowance.
-    if not canonical or canonical!=running or request.get_host().split(":")[0].lower()!=canonical:return None
+    # Public custom API domain and Render service hostname can differ. Both must match independent reviewed values.
+    if not canonical or not approved_service or approved_service!=running or request.get_host().split(":")[0].lower()!=canonical:return None
     model=(os.getenv("OPENAI_SYNC_MODEL") or "").strip()
     if not model or model!=configured_model() or model!=(os.getenv("SYDNEY_PERSONAL_PRICE_MODEL") or "").strip():return None
     if len(model)>120 or not ai_enabled() or not (os.getenv("OPENAI_API_KEY") or "").strip():return None

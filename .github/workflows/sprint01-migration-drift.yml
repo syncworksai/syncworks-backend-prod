@@ -9,6 +9,8 @@ on:
       - 'pm_payments/migrations/**'
       - 'pm_workspace/**'
       - 'user_accounts/migrations/**'
+      - 'feature_entitlements/models.py'
+      - 'feature_entitlements/migrations/**'
       - 'user_accounts/tests/test_ticket_flow.py'
       - 'user_accounts/viewsets/marketplace.py'
       - 'user_accounts/models/service_requests.py'
