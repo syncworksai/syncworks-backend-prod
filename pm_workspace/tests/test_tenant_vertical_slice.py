@@ -1521,3 +1521,21 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.workspace.save(update_fields=["is_active"])
         self.assertEqual(self.client.get("/api/v1/pm-hub/billing/my-account/").status_code,404)
         self.assertEqual(self.client.get("/api/v1/pm-hub/tenant-portal/communications/").status_code,404)
+
+    def test_resident_weekly_schedule_only_linked_and_confirmed(self):
+        self.tenant.user = self.tenant_user
+        self.tenant.status = PMTenant.Status.CONNECTED
+        self.tenant.save(update_fields=["user", "status"])
+        scheduled = timezone.now() + timedelta(days=2)
+        base = dict(workspace=self.workspace, property=self.property, unit=self.unit, category="GENERAL", description="Synthetic only")
+        linked = PMWorkOrder.objects.create(**base, tenant=self.tenant, title="Linked repair", status=PMWorkOrder.Status.SCHEDULED, scheduled_for=scheduled)
+        unscheduled = PMWorkOrder.objects.create(**base, tenant=self.tenant, title="Unconfirmed repair", status=PMWorkOrder.Status.NEW, scheduled_for=scheduled)
+        PMWorkOrder.objects.create(**base, title="Unrelated repair", status=PMWorkOrder.Status.SCHEDULED, scheduled_for=scheduled)
+        self.client.force_authenticate(self.tenant_user)
+        response = self.client.get("/api/v1/pm-hub/tenant-portal/communications/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["maintenance_schedule_verified"])
+        records = {r["id"]: r for r in response.data["maintenance"]}
+        self.assertEqual(set(records), {linked.id, unscheduled.id})
+        self.assertIsNotNone(records[linked.id]["scheduled_for"])
+        self.assertIsNone(records[unscheduled.id]["scheduled_for"])
