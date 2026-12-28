@@ -74,3 +74,19 @@ class PersonalAIMeterConcurrencyTests(TransactionTestCase):
             self.assertEqual(denied.status_code,409)
             self.assert_single_cost(provider)
             self.assertEqual(PersonalAIRequest.objects.filter(user=self.user).count(),1)
+
+    def test_founder_ticket_simultaneous_distinct_ids_consumed_once(self):
+        from hashlib import sha256
+        from django.utils import timezone
+        from user_accounts.models import AuditLog
+        from sync_ai.personal_metered_chat import PILOT_ACTION
+        self.cfg=PersonalConfig(1,"synthetic-model",Decimal("0.40"),Decimal("1.60"),str(uuid.uuid4()),int(timezone.now().timestamp())+600,sha256(self.message.encode()).hexdigest())
+        with patch("sync_ai.personal_metered_chat.has_sydney_bubble_access",return_value=True),patch("sync_ai.personal_metered_chat.founder_authorized",return_value=True),patch("sync_ai.personal_metered_chat.config_for",return_value=self.cfg),patch("sync_ai.personal_metered_chat.create_sync_response",side_effect=self.mocked_response) as provider:
+            ids=[uuid.uuid4(),uuid.uuid4()]
+            statuses=self.concurrently(ids)
+            self.assertEqual(sorted(statuses),[200,409])
+            self.assert_single_cost(provider)
+            self.assertEqual(AuditLog.objects.filter(actor=self.user,action=PILOT_ACTION).count(),1)
+            self.assertEqual(PersonalAIRequest.objects.filter(user=self.user).count(),1)
+            self.assertEqual(metered_chat_response(self.request(self.user,uuid.uuid4()),self.message).status_code,409)
+            self.assertEqual(provider.call_count,1)
