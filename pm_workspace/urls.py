@@ -17,6 +17,7 @@ from .onboarding_views import (
 )
 from .leasing_views import PMDocumentPacketViewSet, PMLedgerEntryViewSet, PMLeaseViewSet, PMProspectViewSet, PMUnitViewSet
 from .ledger_audit_views import oldest_first_allocation, external_payment_evidence, verified_monthly_late_fee
+from .approved_charge_views import approved_tenant_charge
 from .tenant_statement_views import owner_tenant_statement, resident_tenant_statement
 from .lease_billing_engine import lease_billing, waive_late_fee
 from .monthly_schedule_views import simple_monthly_rent_schedule
@@ -152,6 +153,7 @@ urlpatterns = [
     path("billing/investor-ledger/", investor_ledger),
     path("ledger-entries/", legacy_ledger_list),
     path("ledger/bulk-delete/", bulk_delete_ledger),
+    path("billing/tenants/<int:tenant_id>/approved-charge/", approved_tenant_charge),
     path("ledger/<int:entry_id>/correct/", correct_ledger_entry),
     path("ledger/<int:entry_id>/request-information/", request_ledger_information),
     path("document-library/checklist/", property_document_checklist),
