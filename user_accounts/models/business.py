@@ -228,6 +228,9 @@ class BusinessMember(models.Model):
     role = models.CharField(max_length=20, choices=ROLE_CHOICES, default=BusinessMemberRole.TECHNICIAN)
     is_active = models.BooleanField(default=True)
 
+    # Owner-only navigation preference; never revokes membership or business activity.
+    workspace_hidden = models.BooleanField(default=False)
+
     can_manage_team = models.BooleanField(default=False)
     can_manage_settings = models.BooleanField(default=False)
 

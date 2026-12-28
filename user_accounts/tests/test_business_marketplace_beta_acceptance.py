@@ -203,3 +203,54 @@ class BusinessDestructiveDeleteGuardTests(TestCase):
         self.assertIn(client.delete(url).status_code,(401,403))
         client.force_authenticate(owner)
         self.assertEqual(client.get(url).status_code,200)
+
+
+class WorkspaceHideTests(TestCase):
+    def setUp(self):
+        from user_accounts.models import BusinessMember
+        User=get_user_model()
+        self.owner=User.objects.create_user(username="hide-owner",email="hide-owner@example.test",password="TestOnlyPassword123!")
+        self.other=User.objects.create_user(username="hide-member",email="hide-member@example.test",password="TestOnlyPassword123!")
+        self.business=Business.objects.create(owner=self.owner,name="Synthetic cleanup test",accepts_marketplace_tickets=False)
+        self.member=BusinessMember.objects.create(business=self.business,user=self.owner,role="OWNER",is_active=True)
+        self.client=APIClient();self.client.force_authenticate(self.owner)
+        self.url=f"/api/v1/me/businesses/{self.business.pk}/workspace-visibility/"
+        self.payload={"action":"hide","confirm_name":self.business.name,"confirm_test_workspace":True}
+
+    def test_owner_preview_hide_restore_preserve_business_and_membership(self):
+        review=self.client.get(self.url);self.assertEqual(review.status_code,200,review.data);self.assertTrue(review.data["eligible"],review.data)
+        self.assertEqual(self.client.post(self.url,{"action":"hide"},format="json").status_code,400)
+        self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,200)
+        self.member.refresh_from_db();self.business.refresh_from_db()
+        self.assertTrue(self.member.workspace_hidden);self.assertTrue(self.member.is_active);self.assertTrue(self.business.is_active)
+        self.assertEqual(self.client.get(f"/api/v1/businesses/{self.business.pk}/").status_code,200)
+        rows=self.client.get("/api/v1/me/businesses/").data;self.assertTrue(next(row for row in rows if row["business_id"]==self.business.pk)["workspace_hidden"])
+        self.assertEqual(self.client.post(self.url,{"action":"restore"},format="json").status_code,200)
+        self.member.refresh_from_db();self.assertFalse(self.member.workspace_hidden)
+
+    def test_other_member_and_platform_admin_cannot_hide_or_read_preview(self):
+        from user_accounts.models import BusinessMember
+        BusinessMember.objects.create(business=self.business,user=self.other,role="MANAGER",is_active=True,can_manage_settings=True)
+        admin=get_user_model().objects.create_superuser(username="hide-admin",email="hide-admin@example.test",password="TestOnlyPassword123!")
+        for actor in (self.other,admin):
+            self.client.force_authenticate(actor)
+            self.assertEqual(self.client.get(self.url).status_code,404)
+            self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,404)
+        self.client.force_authenticate(self.owner)
+        self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
+        self.member.refresh_from_db();self.assertFalse(self.member.workspace_hidden)
+
+    def test_marketplace_billing_and_linked_work_block_hide(self):
+        from user_accounts.models.platform_billing import PlatformBillingProfile
+        self.business.accepts_marketplace_tickets=True;self.business.save(update_fields=["accepts_marketplace_tickets"])
+        self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
+        self.business.accepts_marketplace_tickets=False;self.business.save(update_fields=["accepts_marketplace_tickets"])
+        billing,_=PlatformBillingProfile.objects.update_or_create(business=self.business,defaults={"stripe_subscription_id":"sub_synthetic"})
+        self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
+        billing.stripe_subscription_id="";billing.save(update_fields=["stripe_subscription_id"])
+        from user_accounts.models import Ticket
+        category=ServiceCategory.objects.create(name="Synthetic cleanup service",key="cleanup-service")
+        Ticket.objects.create(customer=self.other,assigned_business=self.business,category=category,status=Ticket.Status.NEW)
+        review=self.client.get(self.url).data;self.assertGreater(review["linked_records"],0)
+        self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
+        self.member.refresh_from_db();self.assertFalse(self.member.workspace_hidden)
