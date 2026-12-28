@@ -75,6 +75,67 @@ class PMTenantVerticalSliceTests(APITestCase):
         )
 
 
+    def test_recurring_month_freezes_approved_terms_and_never_rebalances_posted_history(self):
+        from datetime import date
+        from django.core.management import call_command
+        from pm_workspace.lease_billing_engine import normalize_setup, recurring_month_decision, PACKET
+        import io
+        lease = self.create_active_lease()
+        lease.start_date = date(2024, 1, 1)
+        lease.end_date = date(2024, 12, 31)
+        lease.converts_to_month_to_month = True
+        lease.section8 = True
+        lease.monthly_rent = Decimal("1250.00")
+        lease.tenant_portion = Decimal("1000.00")
+        lease.assistance_portion = Decimal("250.00")
+        lease.save()
+        payload = {"active":True,"billing_start_date":"2024-01-01","due_day":1,
+                   "late_fee_amount":"0.00","auto_late_fees":False,
+                   "verified_through":"2030-02","source_note":"Synthetic approved continuing lease terms"}
+        setup = normalize_setup(payload, lease)
+        packet = PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            packet_type=PACKET,template_name="Synthetic recurring setup",field_data=setup)
+        jan = date(2030, 1, 1)
+        self.assertEqual(recurring_month_decision(self.tenant,lease,{**setup,"standing_terms":None},jan)["state"],"REVIEW_TERMS")
+        receipt = PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=jan,entry_type="PAYMENT",category="RENT_TENANT",amount=Decimal("100.00"),payment_method="OTHER")
+        count = self.tenant.ledger_entries.count()
+        call_command("sync_pm_lease_billing",as_of=str(jan),dry_run=True,stdout=io.StringIO())
+        self.assertEqual(self.tenant.ledger_entries.count(),count)
+        call_command("sync_pm_lease_billing",as_of=str(jan),stdout=io.StringIO())
+        rows = self.tenant.ledger_entries.filter(entry_date=jan,entry_type="CHARGE")
+        self.assertEqual(sorted((r.category,r.amount) for r in rows),
+            [("RENT_HOUSING",Decimal("250.00")),("RENT_TENANT",Decimal("1000.00"))])
+        self.assertEqual(self.tenant.ledger_entries.count(),count+2)
+        call_command("sync_pm_lease_billing",as_of=str(jan),stdout=io.StringIO())
+        self.assertEqual(self.tenant.ledger_entries.count(),count+2)
+        receipt.refresh_from_db()
+        self.assertEqual(receipt.amount,Decimal("100.00"))
+        feb = date(2030, 2, 1)
+        lease.tenant_portion=Decimal("1100.00");lease.assistance_portion=Decimal("150.00")
+        lease.save(update_fields=["tenant_portion","assistance_portion"])
+        self.assertEqual(recurring_month_decision(self.tenant,lease,setup,feb)["state"],"REVIEW_TERMS")
+        call_command("sync_pm_lease_billing",as_of=str(feb),stdout=io.StringIO())
+        self.assertEqual(self.tenant.ledger_entries.count(),count+2)
+        lease.tenant_portion=Decimal("1000.00");lease.assistance_portion=Decimal("250.00")
+        lease.save(update_fields=["tenant_portion","assistance_portion"])
+        partial=PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=feb,entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("1.00"))
+        self.assertEqual(recurring_month_decision(self.tenant,lease,setup,feb)["state"],"REVIEW_POSTED_MONTH")
+        call_command("sync_pm_lease_billing",as_of=str(feb),stdout=io.StringIO())
+        self.assertEqual(self.tenant.ledger_entries.count(),count+3)
+        partial.refresh_from_db();self.assertEqual(partial.amount,Decimal("1.00"))
+        march=date(2030,3,1)
+        self.assertEqual(recurring_month_decision(self.tenant,lease,setup,march)["state"],"REVIEW_SPLIT")
+        call_command("sync_pm_lease_billing",as_of=str(march),stdout=io.StringIO())
+        self.assertEqual(self.tenant.ledger_entries.count(),count+3)
+        lease.converts_to_month_to_month=False
+        lease.save(update_fields=["converts_to_month_to_month"])
+        self.assertEqual(recurring_month_decision(self.tenant,lease,setup,march)["state"],"LEASE_NOT_CONTINUING")
+        packet.field_data={**setup,"active":False};packet.save(update_fields=["field_data"])
+        call_command("sync_pm_lease_billing",as_of=str(march),stdout=io.StringIO())
+        self.assertEqual(self.tenant.ledger_entries.count(),count+3)
+
     def test_approved_charge_scope_and_evidence_deduplication(self):
         self.create_active_lease()
         day = timezone.localdate()
