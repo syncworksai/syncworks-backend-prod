@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'user_accounts/viewsets/subscriptions.py'
+      - 'user_accounts/viewsets/support_requests.py'
+      - 'user_accounts/tests/test_support_subscription_security.py'
       - 'user_accounts/tests/test_stripe_production_audit.py'
       - '.github/workflows/commercial-subscription-checks.yml'
   workflow_dispatch:
@@ -22,4 +24,4 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python manage.py check
-      - run: python manage.py test user_accounts.tests.test_stripe_production_audit --verbosity 2
+      - run: python manage.py test user_accounts.tests.test_stripe_production_audit user_accounts.tests.test_support_subscription_security --verbosity 2

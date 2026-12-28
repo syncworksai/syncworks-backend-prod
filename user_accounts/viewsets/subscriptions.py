@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 import os
 import stripe
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -154,49 +155,78 @@ def _setup_path_for_modules(modules: list[str]) -> str:
 # ----------------------------
 # APIs
 # ----------------------------
+def _strict_subscription_business_id(value):
+    text=str(value)
+    if isinstance(value,bool) or not text.isascii() or not text.isdigit() or len(text)>19:
+        return None
+    key=int(text)
+    return key if 0<key<=9223372036854775807 else None
+
+
+def _subscription_target(request, *, require_explicit=False):
+    source=request.data if require_explicit else request.query_params
+    if require_explicit and not isinstance(source,dict):
+        return None,None,Response({"detail":"Choose an explicit subscription scope."},status=400)
+    scope=source.get("scope")
+    raw_body=source.get("business_id")
+    raw_header=request.headers.get("X-Business-Id")
+    if scope not in (None,"","user","business"):
+        return None,None,Response({"detail":"Invalid subscription scope."},status=400)
+    if require_explicit and scope not in ("user","business"):
+        return None,None,Response({"detail":"Choose user or business subscription explicitly."},status=400)
+    if scope=="user":
+        # Explicit personal scope never resolves through the shared API
+        # client's automatically attached workspace header.
+        if raw_body not in (None,""):
+            return None,None,Response({"detail":"Personal scope cannot include a business."},status=400)
+        return None,None,None
+    if scope=="business" and raw_body in (None,""):
+        return None,None,Response({"detail":"Select the business explicitly."},status=400)
+    raw=raw_body if raw_body not in (None,"") else raw_header
+    if raw in (None,""):
+        return None,None,None
+    business_id=_strict_subscription_business_id(raw)
+    if business_id is None or (raw_header not in (None,"") and _strict_subscription_business_id(raw_header)!=business_id):
+        return None,None,Response({"detail":"Business context invalid or changed. Reselect your business."},status=400)
+    businesses=Business.objects.select_for_update() if require_explicit else Business.objects
+    business=businesses.filter(id=business_id).first()
+    if not business:
+        return None,None,Response({"detail":"Business not found."},status=404)
+    membership=_get_membership(request.user,business_id)
+    owner=business.owner_id==request.user.id
+    if require_explicit and not owner:
+        # No dedicated cancellation/billing-management delegation exists in
+        # the current membership schema. Invoice access is not subscription authority.
+        return None,None,Response({"detail":"Only the business owner may cancel this subscription."},status=403)
+    if not require_explicit and not (owner or _is_platform_admin(request.user) or (membership and membership.can_view_financials)):
+        return None,None,Response({"detail":"Billing status is not available to this account."},status=403)
+    return business,membership,None
+
+
 class SubscriptionStatusAPIView(APIView):
-    """
-    Works in BOTH modes:
+    """Read the existing local subscription snapshot without provisioning anything."""
+    permission_classes=[IsAuthenticated]
 
-    1) User-first (no X-Business-Id):
-       Returns the logged-in user's upgrade subscription status.
-
-    2) Business-scoped (with X-Business-Id):
-       Returns the linked business subscription status.
-    """
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        business, membership, err = _maybe_get_business_and_access(request)
+    def get(self,request):
+        business,membership,err=_subscription_target(request)
         if err:
             return err
-
-        if business:
-            profile, _ = PlatformBillingProfile.objects.get_or_create(business=business)
-            return Response(
-                {
-                    "scope": "business",
-                    "business_id": business.id,
-                    "subscription_active": _sub_active(profile),
-                    "subscription_status": profile.subscription_status or "none",
-                    "cancel_at_period_end": bool(profile.subscription_cancel_at_period_end),
-                    "current_period_end": profile.subscription_current_period_end,
-                    "subscription_id": profile.stripe_subscription_id or "",
-                }
-            )
-
-        user_profile, _ = UserBillingProfile.objects.get_or_create(user=request.user)
-        return Response(
-            {
-                "scope": "user",
-                "user_id": request.user.id,
-                "subscription_active": _sub_active(user_profile),
-                "subscription_status": user_profile.subscription_status or "none",
-                "cancel_at_period_end": bool(getattr(user_profile, "subscription_cancel_at_period_end", False)),
-                "current_period_end": getattr(user_profile, "subscription_current_period_end", None),
-                "subscription_id": getattr(user_profile, "stripe_subscription_id", "") or "",
-            }
-        )
+        profile=(PlatformBillingProfile.objects.filter(business=business).first() if business else UserBillingProfile.objects.filter(user=request.user).first())
+        identifier={"scope":"business","business_id":business.id} if business else {"scope":"user","user_id":request.user.id}
+        status_value=getattr(profile,"subscription_status","") or "unverified"
+        return Response({
+            **identifier,
+            "subscription_active":_sub_active(profile) if profile and status_value!="unverified" else None,
+            "subscription_status":status_value,
+            "cancel_at_period_end":getattr(profile,"subscription_cancel_at_period_end",None),
+            "current_period_end":getattr(profile,"subscription_current_period_end",None),
+            "subscription_id":getattr(profile,"stripe_subscription_id","") or "",
+            "status_source":"local_snapshot" if profile else "unavailable",
+            "provider_verified":False,
+            "next_invoice_verified":False,
+            "supports_module_cancellation":False,
+            "can_manage_subscription":bool(not business or business.owner_id==request.user.id),
+        })
 
 
 class CreateSubscriptionCheckoutSessionAPIView(APIView):
@@ -312,88 +342,79 @@ class CreateSubscriptionCheckoutSessionAPIView(APIView):
 
 
 class CancelSubscriptionAPIView(APIView):
+    """Schedule cancellation of an explicitly confirmed whole subscription.
+
+    Individual module cancellation and undo are not yet supported here.
+    No account, workspace, data, or free access is deleted.
     """
-    POST /billing/subscription/cancel/
+    permission_classes=[IsAuthenticated]
 
-    Supports:
-    - user-first subscription cancel (no business header)
-    - business-linked cancel (with business header)
-    """
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request):
-        if not getattr(settings, "STRIPE_SECRET_KEY", ""):
-            return Response({"detail": "Stripe not configured (STRIPE_SECRET_KEY)."}, status=500)
-
-        stripe.api_key = settings.STRIPE_SECRET_KEY
-
-        business, membership, err = _maybe_get_business_and_access(request)
+    @transaction.atomic
+    def post(self,request):
+        if not request.user.is_active:
+            return Response({"detail":"Account unavailable."},status=403)
+        business,membership,err=_subscription_target(request,require_explicit=True)
         if err:
             return err
+        data=request.data
+        if data.get("confirm_cancel_at_period_end") is not True or data.get("cancel_entire_subscription") is not True:
+            return Response({"detail":"Confirm the entire selected subscription will be scheduled to end."},status=400)
+        if any(key in data for key in ("module","module_key","modules","subscription_item_id")):
+            return Response({"detail":"Individual module cancellation is not supported here."},status=400)
+        profile=(PlatformBillingProfile.objects.select_for_update().filter(business=business).first() if business else UserBillingProfile.objects.select_for_update().filter(user=request.user).first())
+        subscription_id=getattr(profile,"stripe_subscription_id","") or ""
+        customer_id=getattr(profile,"stripe_customer_id","") or ""
+        expected=data.get("expected_subscription_id")
+        if not subscription_id or not customer_id or not isinstance(expected,str) or expected!=subscription_id:
+            return Response({"detail":"Subscription identity could not be verified. Review your current subscription again."},status=409)
+        if not getattr(settings,"STRIPE_SECRET_KEY",""):
+            return Response({"detail":"Subscription provider is unavailable; no cancellation was requested."},status=503)
+        stripe.api_key=settings.STRIPE_SECRET_KEY
 
-        if business:
-            profile, _ = PlatformBillingProfile.objects.get_or_create(business=business)
-
-            if not profile.stripe_subscription_id:
-                return Response({"detail": "No subscription found for this business."}, status=400)
-
-            try:
-                sub = stripe.Subscription.modify(profile.stripe_subscription_id, cancel_at_period_end=True)
-                profile.subscription_cancel_at_period_end = bool(sub.get("cancel_at_period_end"))
-                profile.subscription_status = sub.get("status") or profile.subscription_status
-                cpe = sub.get("current_period_end")
-                if cpe:
-                    profile.subscription_current_period_end = datetime.fromtimestamp(int(cpe), tz=dt_timezone.utc)
-                profile.save(
-                    update_fields=[
-                        "subscription_cancel_at_period_end",
-                        "subscription_status",
-                        "subscription_current_period_end",
-                    ]
-                )
-                return Response(
-                    {
-                        "scope": "business",
-                        "detail": "Subscription will cancel at period end (no refunds).",
-                        "cancel_at_period_end": profile.subscription_cancel_at_period_end,
-                        "current_period_end": profile.subscription_current_period_end,
-                        "subscription_status": profile.subscription_status,
-                    }
-                )
-            except stripe.error.StripeError as e:
-                return Response({"detail": "Stripe error canceling subscription.", "error": str(e)}, status=500)
-            except Exception as e:
-                return Response({"detail": "Unexpected error canceling subscription.", "error": str(e)}, status=500)
-
-        user_profile, _ = UserBillingProfile.objects.get_or_create(user=request.user)
-
-        if not getattr(user_profile, "stripe_subscription_id", ""):
-            return Response({"detail": "No subscription found for this user."}, status=400)
+        def matching_receipt(sub):
+            if not sub or sub.get("id")!=subscription_id:
+                return False
+            customer=sub.get("customer")
+            if isinstance(customer,dict):
+                customer=customer.get("id")
+            return customer==customer_id
 
         try:
-            sub = stripe.Subscription.modify(user_profile.stripe_subscription_id, cancel_at_period_end=True)
-            user_profile.subscription_cancel_at_period_end = bool(sub.get("cancel_at_period_end"))
-            user_profile.subscription_status = sub.get("status") or user_profile.subscription_status
-            cpe = sub.get("current_period_end")
-            if cpe:
-                user_profile.subscription_current_period_end = datetime.fromtimestamp(int(cpe), tz=dt_timezone.utc)
-            user_profile.save(
-                update_fields=[
-                    "subscription_cancel_at_period_end",
-                    "subscription_status",
-                    "subscription_current_period_end",
-                ]
-            )
-            return Response(
-                {
-                    "scope": "user",
-                    "detail": "Subscription will cancel at period end (no refunds).",
-                    "cancel_at_period_end": user_profile.subscription_cancel_at_period_end,
-                    "current_period_end": user_profile.subscription_current_period_end,
-                    "subscription_status": user_profile.subscription_status,
-                }
-            )
-        except stripe.error.StripeError as e:
-            return Response({"detail": "Stripe error canceling subscription.", "error": str(e)}, status=500)
-        except Exception as e:
-            return Response({"detail": "Unexpected error canceling subscription.", "error": str(e)}, status=500)
+            remote=stripe.Subscription.retrieve(subscription_id)
+            if not matching_receipt(remote):
+                return Response({"detail":"Subscription ownership could not be verified; no cancellation requested."},status=409)
+            if remote.get("status")=="canceled":
+                return Response({"detail":"Provider reports this subscription already ended. No new cancellation requested."},status=409)
+            receipt=remote if remote.get("cancel_at_period_end") is True else stripe.Subscription.modify(subscription_id,cancel_at_period_end=True)
+            if not matching_receipt(receipt) or receipt.get("cancel_at_period_end") is not True:
+                return Response({"detail":"Provider did not return a verified cancellation confirmation. Check status before retrying."},status=502)
+
+            period_end=None
+            raw_end=receipt.get("current_period_end")
+            if isinstance(raw_end,(int,float)) and not isinstance(raw_end,bool) and raw_end>0:
+                try:
+                    period_end=datetime.fromtimestamp(raw_end,tz=dt_timezone.utc)
+                except (OverflowError,OSError,ValueError):
+                    pass
+            # Update only the exact existing profile; never create a new
+            # billing record or overwrite a concurrently changed subscription.
+            snapshot={"subscription_cancel_at_period_end":True,"subscription_status":receipt.get("status") or profile.subscription_status}
+            if period_end is not None:
+                snapshot["subscription_current_period_end"]=period_end
+            changed=type(profile).objects.filter(pk=profile.pk,stripe_subscription_id=subscription_id,stripe_customer_id=customer_id).update(**snapshot)
+            if not changed:
+                return Response({"detail":"Provider confirmed cancellation; local billing context changed. Refresh before taking any further action.","provider_verified":True,"local_snapshot_updated":False},status=409)
+            return Response({
+                "scope":"business" if business else "user",
+                **({"business_id":business.id} if business else {"user_id":request.user.id}),
+                "subscription_id":subscription_id,
+                "detail":"Provider confirmed cancellation at period end.",
+                "provider_verified":True,
+                "cancel_at_period_end":True,
+                "current_period_end":period_end,
+                "subscription_status":receipt.get("status") or profile.subscription_status,
+                "next_invoice_verified":False,
+                "supports_module_cancellation":False,
+            })
+        except Exception:
+            return Response({"detail":"Cancellation status could not be verified. Check your subscription before retrying."},status=502)
