@@ -6,7 +6,7 @@ from django.core import signing
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -408,13 +408,31 @@ class VerifiedRegisterAPIView(APIView):
         )
 
         result = serializer.save()
+        from user_accounts.services.registration_mail import welcome_status
 
         return Response(
             {
                 "token": result["token"],
+                "welcome_email":welcome_status(result["user"]),
                 "user": UserMeSerializer(
                     result["user"]
                 ).data,
             },
             status=status.HTTP_201_CREATED,
         )
+
+class SignupAlertPreferenceAPIView(APIView):
+    permission_classes=[IsAuthenticated]
+    def get(self,request):
+        from sync_ai.founder_access import founder_authorized
+        from user_accounts.services.registration_mail import signup_alert_status
+        if not founder_authorized(request.user):return Response({"detail":"Founder access required."},status=403)
+        return Response(signup_alert_status(request.user),headers={"Cache-Control":"private, no-store"})
+    def post(self,request):
+        from sync_ai.founder_access import founder_authorized
+        from user_accounts.services.registration_mail import signup_alert_status,record_signup_alert
+        if not founder_authorized(request.user):return Response({"detail":"Founder access required."},status=403)
+        enabled=request.data.get("enabled")
+        if type(enabled) is not bool:return Response({"detail":"Choose enabled or disabled."},status=400)
+        record_signup_alert(request.user,enabled)
+        return Response(signup_alert_status(request.user),headers={"Cache-Control":"private, no-store"})

@@ -8,7 +8,7 @@ from django.core.cache import cache
 from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import Throttled, ValidationError
+from rest_framework.exceptions import APIException, Throttled, ValidationError
 
 from user_accounts.models.user import (
     EmailVerificationChallenge,
@@ -116,6 +116,11 @@ def enforce_start_rate_limit(
             cache.set(key, count + 1, timeout=3600)
 
 
+class VerificationEmailUnavailable(APIException):
+    status_code = 503
+    default_detail = "Verification email could not be accepted for sending. Try again later."
+
+
 def send_verification_email(
     *,
     email: str,
@@ -131,17 +136,22 @@ def send_verification_email(
         "you can ignore this email."
     )
 
-    send_mail(
-        subject=subject,
-        message=body,
-        from_email=getattr(
-            settings,
-            "DEFAULT_FROM_EMAIL",
-            "SyncWorks <no-reply@syncworks.ai>",
-        ),
-        recipient_list=[email],
-        fail_silently=False,
-    )
+    try:
+        accepted=send_mail(
+            subject=subject,
+            message=body,
+            from_email=getattr(
+                settings,
+                "DEFAULT_FROM_EMAIL",
+                "SyncWorks <no-reply@syncworks.ai>",
+            ),
+            recipient_list=[email],
+            fail_silently=False,
+        )
+    except Exception as exc:
+        raise VerificationEmailUnavailable() from exc
+    if accepted != 1:
+        raise VerificationEmailUnavailable()
 
 
 @transaction.atomic

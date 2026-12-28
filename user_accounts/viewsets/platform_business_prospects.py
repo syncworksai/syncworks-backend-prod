@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from urllib.parse import urlencode
 
 from django.conf import settings
 from django.core.mail import send_mail
@@ -37,7 +36,7 @@ class IsFounderGodMode(BasePermission):
 
 def _signup_url(prospect):
     base = (getattr(settings, "FRONTEND_URL", "") or "https://syncworksapp.com").rstrip("/")
-    return f"{base}/register?{urlencode({'business': '1', 'email': prospect.email})}"
+    return f"{base}/register?role=business"
 
 
 def _reconcile_signup(prospect):
