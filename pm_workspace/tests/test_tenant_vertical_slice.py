@@ -74,6 +74,48 @@ class PMTenantVerticalSliceTests(APITestCase):
             created_by=self.owner,
         )
 
+
+    def test_approved_charge_scope_and_evidence_deduplication(self):
+        self.create_active_lease()
+        day = timezone.localdate()
+        order = PMWorkOrder.objects.create(workspace=self.workspace, property=self.property,
+            unit=self.unit, tenant=self.tenant, category="PLUMBING", title="Synthetic repair", description="Private note",
+            created_by=self.owner)
+        other = PMWorkOrder.objects.create(workspace=self.workspace, property=self.property,
+            unit=self.unit, category="PLUMBING", title="Different resident", description="No share",
+            created_by=self.owner)
+        path = f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/approved-charge/"
+        query = self.client.get(path, {"month": day.strftime("%Y-%m")}, **self.owner_headers())
+        self.assertEqual(query.status_code, 200)
+        self.assertEqual([item["id"] for item in query.data["work_orders"]], [order.id])
+        self.assertNotIn("description", query.data["work_orders"][0])
+        payload = {"month": day.strftime("%Y-%m"), "entry_date": str(day),
+            "category": "REPAIR", "amount": "75.00", "evidence_reference": "invoice-test-1",
+            "basis": "Reviewed tenant-responsibility evidence", "confirmed": True, "work_order_id": order.id}
+        count = self.tenant.ledger_entries.count()
+        for changed in ({"confirmed": False}, {"work_order_id": other.id}, {"month": "2020-01"}):
+            r = self.client.post(path, {**payload, **changed}, format="json", **self.owner_headers())
+            self.assertEqual(r.status_code, 400, r.data)
+        self.assertEqual(self.tenant.ledger_entries.count(), count)
+        first = self.client.post(path, payload, format="json", **self.owner_headers())
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertFalse(first.data["duplicate"])
+        replay = self.client.post(path, payload, format="json", **self.owner_headers())
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertTrue(replay.data["duplicate"])
+        conflict = self.client.post(path, {**payload, "amount": "76.00"}, format="json", **self.owner_headers())
+        self.assertEqual(conflict.status_code, 409, conflict.data)
+        self.assertEqual(self.tenant.ledger_entries.count(), count + 1)
+        row = PMLedgerEntry.objects.get(pk=first.data["entry_id"])
+        self.assertEqual((row.entry_type, row.payment_method, row.amount), ("CHARGE", "", Decimal("75.00")))
+        self.assertIn(f"-WO-{order.id}", row.reference)
+        self.client.force_authenticate(self.tenant_user)
+        response = self.client.get(path, {"month": payload["month"]}, **self.owner_headers())
+        self.assertEqual(response.status_code, 403)
+        response = self.client.post(path, payload, format="json", **self.owner_headers())
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.tenant.ledger_entries.count(), count + 1)
+
     def owner_headers(self):
         return {"HTTP_X_PM_WORKSPACE_ID": str(self.workspace.id)}
 
