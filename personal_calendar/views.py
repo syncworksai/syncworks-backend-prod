@@ -1,3 +1,4 @@
+from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -51,6 +52,28 @@ class PersonalCalendarEventViewSet(viewsets.ModelViewSet):
         if source:
             queryset = queryset.filter(source=source.upper())
         return queryset
+
+    @action(detail=False, methods=["get"], url_path="home-snapshot")
+    def home_snapshot(self, request):
+        try:
+            start = parse_datetime(str(request.query_params.get("start") or ""))
+            end = parse_datetime(str(request.query_params.get("end") or ""))
+        except (ValueError, TypeError):
+            start = end = None
+        now = timezone.now()
+        if not start or not end or timezone.is_naive(start) or timezone.is_naive(end) or not timedelta(hours=22) <= end-start <= timedelta(hours=26) or not start <= now < end:
+            return Response({"detail": "Supply the current local day's bounded UTC start/end."}, status=400)
+        base = PersonalCalendarEvent.objects.filter(owner=request.user, status=PersonalCalendarEvent.Status.ACTIVE)
+        fields = ("id","title","start_at","end_at","all_day","status","metadata")
+        # Task metadata is preserved for the existing explicit completion action;
+        # don't serialize audit rows, addresses or descriptions.
+        task_qs = base.filter(metadata__entity_type__iexact="TASK")
+        tasks = list(task_qs.order_by("id").values(*fields)[:1001])
+        events = list(base.exclude(metadata__entity_type__iexact="TASK").exclude(metadata__entity_type__iexact="PROJECT")
+            .filter(start_at__gte=start, start_at__lt=end+timedelta(days=14)).order_by("start_at","id").values(*fields)[:501])
+        return Response({"user_id": request.user.pk, "tasks":[row for row in tasks[:1000] if str((row.get("metadata") or {}).get("task_status","OPEN")).upper() not in ("DONE","ARCHIVED")], "tasks_complete":len(tasks)<=1000,
+                         "events":events[:500], "events_complete":len(events)<=500,
+                         "checked_at":now.isoformat()}, headers={"Cache-Control":"private, no-store"})
 
     def perform_create(self, serializer):
         with transaction.atomic():

@@ -43,6 +43,35 @@ class PersonalCalendarApiTests(APITestCase):
         payload.update(overrides)
         return payload
 
+    def test_home_snapshot_is_bounded_owner_only_and_keeps_task_metadata(self):
+        from datetime import datetime, timezone as utc
+        owner, token = self.make_user("home-snapshot-owner@example.test")
+        other, _ = self.make_user("home-snapshot-other@example.test")
+        now = timezone.now()
+        start = now.replace(hour=0,minute=0,second=0,microsecond=0)
+        end = start + timedelta(days=1)
+        for who,title,stamp,metadata in (
+            (owner,"Today meeting",now,{}),
+            (owner,"Older open task",now-timedelta(days=40),{"entity_type":"TASK","task_status":"OPEN","task_deadline":(now-timedelta(days=2)).isoformat(),"planning_area":"Finance"}),
+            (owner,"Done task",now,{"entity_type":"TASK","task_status":"DONE"}),
+            (owner,"Undated task",now,{"entity_type":"TASK","task_unscheduled":True}),
+            (owner,"Old event",now-timedelta(days=40),{}),
+            (other,"Private other",now,{"entity_type":"TASK"}),
+        ):
+            PersonalCalendarEvent.objects.create(owner=who,title=title,description="private description",start_at=stamp,end_at=stamp+timedelta(minutes=30),metadata=metadata)
+        self.authenticate(token)
+        url="/api/v1/personal-calendar/events/home-snapshot/"
+        result=self.client.get(url,{"start":start.isoformat(),"end":end.isoformat()})
+        self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(result.data["user_id"],owner.pk)
+        self.assertEqual([r["title"] for r in result.data["events"]],["Today meeting"])
+        self.assertEqual([r["title"] for r in result.data["tasks"]],["Older open task","Undated task"])
+        self.assertEqual(result.data["tasks"][0]["metadata"]["planning_area"],"Finance")
+        self.assertNotIn("description",result.data["events"][0])
+        self.assertTrue(result.data["tasks_complete"])
+        self.assertEqual(self.client.get(url,{"start":"invalid","end":end.isoformat()}).status_code,400)
+        self.assertEqual(self.client.post(url,{},format="json").status_code,405)
+
     def test_user_can_create_and_list_own_event(self):
         user, token = self.make_user("calendar-owner@example.com")
         self.authenticate(token)
