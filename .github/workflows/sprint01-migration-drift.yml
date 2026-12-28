@@ -11,6 +11,7 @@ on:
       - 'user_accounts/migrations/**'
       - 'feature_entitlements/models.py'
       - 'feature_entitlements/migrations/**'
+      - 'feature_entitlements/test_personal_ai_concurrency.py'
       - 'user_accounts/tests/test_ticket_flow.py'
       - 'user_accounts/viewsets/marketplace.py'
       - 'user_accounts/models/service_requests.py'
@@ -75,5 +76,5 @@ jobs:
         run: python manage.py migrate --noinput
       - name: Check model consistency against migration history
         run: python manage.py makemigrations --check --dry-run
-      - name: Validate PM application endpoints against PostgreSQL
-        run: python manage.py test pm_workspace.tests.test_pm_application_pilot user_accounts.tests.test_ticket_flow.TestConcurrentServiceRequestSubmission user_accounts.tests.test_ticket_flow.TestPilotMarketplaceClaim --noinput -v 2
+      - name: Validate PM endpoints and personal meter concurrency against PostgreSQL
+        run: python manage.py test pm_workspace.tests.test_pm_application_pilot user_accounts.tests.test_ticket_flow.TestConcurrentServiceRequestSubmission user_accounts.tests.test_ticket_flow.TestPilotMarketplaceClaim feature_entitlements.test_personal_ai_concurrency --noinput -v 2
