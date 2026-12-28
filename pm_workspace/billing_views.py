@@ -95,12 +95,18 @@ def _signed(entry):
     return entry.amount if entry.entry_type in {PMLedgerEntry.EntryType.CHARGE, PMLedgerEntry.EntryType.ADJUSTMENT} else -entry.amount
 
 
-def _tenant_account(tenant, as_of=None):
+def _tenant_account(tenant, as_of=None, *, resident=False):
     as_of = as_of or timezone.localdate()
     all_entries = list(tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).filter(Q(lease__isnull=True) | Q(lease__tenant_id=tenant.id, lease__workspace_id=tenant.workspace_id)).order_by("entry_date", "id"))
     # Escrow/deposit charges and their reversals are not rent payments.
     # Historic imports may contain either SECURITY_DEPOSIT or SECURITY DEPOSIT.
     entries = [e for e in all_entries if e.category.strip().upper().replace(" ", "_") != "SECURITY_DEPOSIT"]
+    if resident:
+        # Do not offset a resident obligation with assistance or charge the
+        # resident for authority balances. Keep owner-wide account math intact.
+        from .ledger_audit_views import _historical_provisional_pairs
+        excluded = _historical_provisional_pairs(entries, date.max)
+        entries = [e for e in entries if e.id not in excluded and e.category.strip().upper().replace(" ", "_") != "RENT_HOUSING" and e.payment_method != PMLedgerEntry.Method.HOUSING_AUTHORITY]
     balance = sum((_signed(entry) for entry in entries), Decimal("0.00"))
     charges_due = sum((_signed(entry) for entry in entries if entry.entry_date <= as_of), Decimal("0.00"))
     future = balance - charges_due
@@ -109,10 +115,22 @@ def _tenant_account(tenant, as_of=None):
     current_due_date = date(as_of.year, as_of.month, due_day)
     past_due_cutoff = current_due_date if as_of >= current_due_date else (current_due_date.replace(day=1) - timedelta(days=1))
     past_due = sum((_signed(entry) for entry in entries if entry.entry_date < past_due_cutoff), Decimal("0.00"))
+    if resident:
+        from .ledger_audit_views import _allocation
+        allocation = _allocation(entries, cutoff=as_of)
+        past_due = sum((row["remaining"] for row in allocation["obligations"] if row["entry_date"] < past_due_cutoff), Decimal("0.00"))
     late_fees = sum((entry.amount for entry in entries if entry.entry_type == PMLedgerEntry.EntryType.CHARGE and entry.category == "LATE_FEE"), Decimal("0.00"))
     deposits = sum((_signed(entry) for entry in all_entries if entry.category.strip().upper().replace(" ", "_") == "SECURITY_DEPOSIT"), Decimal("0.00"))
-    last_payment = next((entry for entry in reversed(entries) if entry.entry_type == PMLedgerEntry.EntryType.PAYMENT), None)
+    last_payment = next((entry for entry in reversed(entries) if entry.entry_type == PMLedgerEntry.EntryType.PAYMENT and (not resident or entry.entry_date <= as_of)), None)
+    next_due = current_due_date if as_of <= current_due_date else date(as_of.year + (1 if as_of.month == 12 else 0), 1 if as_of.month == 12 else as_of.month + 1, due_day)
+    if resident:
+        lease = _active_lease(tenant)
+        if not lease or lease.status != "ACTIVE" or (lease.end_date and next_due > lease.end_date and not lease.converts_to_month_to_month):
+            next_due = None
+        elif next_due < lease.start_date:
+            next_due = lease.start_date
     return {
+        **({"balance_scope": "TENANT_ONLY", "current_balance": str(charges_due.quantize(Decimal("0.01"))), "as_of": as_of.isoformat()} if resident else {}),
         "tenant_id": tenant.id,
         "tenant_name": f"{tenant.first_name} {tenant.last_name}".strip(),
         "balance": str(balance.quantize(Decimal("0.01"))),
@@ -121,7 +139,7 @@ def _tenant_account(tenant, as_of=None):
         "future_charges": str(max(future, Decimal("0.00")).quantize(Decimal("0.01"))),
         "late_fees_charged": str(late_fees.quantize(Decimal("0.01"))),
         "deposit_balance": str(deposits.quantize(Decimal("0.01"))),
-        "next_due_date": current_due_date.isoformat() if as_of <= current_due_date else date(as_of.year + (1 if as_of.month == 12 else 0), 1 if as_of.month == 12 else as_of.month + 1, due_day).isoformat(),
+        "next_due_date": next_due.isoformat() if next_due else None,
         "last_payment_amount": str(last_payment.amount) if last_payment else "0.00",
         "last_payment_date": last_payment.entry_date.isoformat() if last_payment else None,
         "profile": profile,
@@ -372,7 +390,7 @@ def portfolio_billing_summary(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def my_tenant_account(request):
-    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED).prefetch_related("ledger_entries", "leases", "document_packets").order_by("-updated_at").first()
+    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED, workspace__is_active=True).prefetch_related("ledger_entries", "leases", "document_packets").order_by("-updated_at").first()
     if not tenant:
         return Response({"detail": "No connected tenant account was found."}, status=status.HTTP_404_NOT_FOUND)
     lease = _active_lease(tenant)
@@ -383,7 +401,7 @@ def my_tenant_account(request):
         packet_type__in=("LEASE","LEASE_ADDENDUM","MOVE_IN_INSPECTION","MOVE_OUT_INSPECTION","SECURITY_DEPOSIT","PAYMENT_ARRANGEMENT","NOTICE"))\
         .filter(Q(lease__isnull=True) | Q(lease__tenant_id=tenant.id, lease__workspace_id=tenant.workspace_id))\
         .order_by("-updated_at", "-id")[:50]
-    account = _tenant_account(tenant)
+    account = _tenant_account(tenant, resident=True)
     # Billing profiles may contain arbitrary management metadata. Expose only
     # the established billing terms and computed tenant/lease fields.
     profile_fields = set(DEFAULT_PROFILE) | {
@@ -391,7 +409,8 @@ def my_tenant_account(request):
         "section8", "tenant_portion", "assistance_portion", "lease_start", "lease_end",
     }
     account["profile"] = {key: value for key, value in account["profile"].items() if key in profile_fields}
-    return Response({
+    response = Response({
+        "payment_collection": {"online_enabled": False, "reason": "Online rent collection is not enabled. Confirm payment instructions directly with your property manager."},
         "tenant": {
             "id": tenant.id,
             "name": f"{tenant.first_name} {tenant.last_name}".strip(),
@@ -433,3 +452,5 @@ def my_tenant_account(request):
             "updated_at": packet.updated_at,
         } for packet in documents],
     })
+    response["Cache-Control"] = "private, no-store"
+    return response
