@@ -1304,3 +1304,72 @@ class PMTenantVerticalSliceTests(APITestCase):
             self.assertEqual(_historical_provisional_pairs([changed if row.id==target.id else row for row in rows],cutoff),set(),field)
         self.assertEqual(_historical_provisional_pairs([row for row in rows if row.id!=replacement.id],cutoff),set())
         self.assertEqual(_historical_provisional_pairs(rows+[copy(reversal)],cutoff),set())
+
+    def test_statement_existing_record_claim_scope_and_document_publication(self):
+        from datetime import date
+        lease=self.create_active_lease()
+        # Historical account exists before the new resident claims it.
+        charge=PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,2,1),entry_type="CHARGE",category="RENT_TENANT",amount=Decimal("1000"),memo="Private owner note",created_by=self.owner)
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,2,3),entry_type="PAYMENT",category="RENT_TENANT",amount=Decimal("100"),payment_method="CASH",reference="Private receipt reference")
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,2,1),entry_type="CHARGE",category="RENT_HOUSING",amount=Decimal("78"))
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,2,5),entry_type="PAYMENT",category="RENT_HOUSING",amount=Decimal("78"),payment_method="HOUSING_AUTHORITY")
+        fee=PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,2,6),entry_type="CHARGE",category="LATE_FEE",amount=Decimal("50"))
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,3,1),entry_type="CREDIT",category="LATE_FEE",amount=Decimal("50"),reference=f"LATE-WAIVE-{fee.id}")
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            entry_date=date(2026,2,1),entry_type="CHARGE",category="SECURITY_DEPOSIT",amount=Decimal("400"))
+        PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            packet_type="PM_SIMPLE_MONTHLY_RENT_SCHEDULE",template_name="Private draft",field_data={"source_note":"Private manager note","months":[
+              {"month":"2026-01","source_status":"HISTORICAL_REFERENCE","rent":"1078","tenant":"1000","mha":"78","abated":"0"}]})
+        shared=PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            packet_type="LEASE",template_name="Shared lease",status=PMDocumentPacket.Status.SENT)
+        PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            packet_type="LEASE",template_name="Private draft")
+        PMDocumentPacket.objects.create(workspace=self.workspace,tenant=self.tenant,lease=lease,
+            packet_type="IDENTITY_TAX",template_name="Private owner filing",status=PMDocumentPacket.Status.SENT)
+        other_owner=User.objects.create_user(username="other-statement-owner",password="safe-password-123")
+        other_workspace=PMWorkspace.objects.create(owner=other_owner,name="Private other portfolio")
+        other_tenant=PMTenant.objects.create(workspace=other_workspace,first_name="Other",last_name="Resident",email="other@example.invalid")
+        foreign_lease=PMLease.objects.create(workspace=other_workspace,tenant=other_tenant,start_date=date(2026,1,1),monthly_rent=Decimal("555"))
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,lease=foreign_lease,
+            entry_date=date(2026,2,1),entry_type="CHARGE",category="RENT",amount=Decimal("9999"))
+        resident=f"/api/v1/pm-hub/billing/my-account/{self.tenant.id}/statement/"
+        owner=f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/statement/"
+        self.client.force_authenticate(self.owner)
+        expected=self.client.get(owner,**self.owner_headers())
+        self.assertEqual(expected.status_code,200,expected.data)
+        self.assertEqual(expected.data["totals"]["tenant_balance"],"900.00")
+        self.assertEqual(expected.data["totals"]["housing_balance"],"0.00")
+        self.assertEqual(expected.data["totals"]["escrow_balance"],"400.00")
+        self.assertEqual(expected.data["totals"]["late_fees_waived"],"50.00")
+        self.assertEqual(expected.data["reference_months"][0]["month"],"2026-01")
+        self.assertFalse(expected.data["reference_months"][0]["affects_balance"])
+        self.assertEqual(len(expected.data["rows"]),7)
+        self.assertNotIn("Private owner",str(expected.data))
+        self.assertNotIn("Private manager",str(expected.data))
+        self.assertNotIn("Private receipt",str(expected.data))
+        self.assertEqual(expected["Cache-Control"],"private, no-store")
+        self.client.force_authenticate(self.tenant_user)
+        self.assertEqual(self.client.get(resident).status_code,404)
+        before=list(self.tenant.ledger_entries.order_by("id").values())
+        self.connect_tenant()
+        self.client.force_authenticate(self.tenant_user)
+        actual=self.client.get(resident)
+        self.assertEqual(actual.status_code,200,actual.data)
+        self.assertEqual(actual.data,expected.data)
+        self.assertEqual(self.client.get(f"/api/v1/pm-hub/billing/my-account/{other_tenant.id}/statement/").status_code,404)
+        self.assertIn(self.client.get(owner,**self.owner_headers()).status_code,(403,404))
+        self.assertEqual(self.client.post(resident,{},format="json").status_code,405)
+        account=self.client.get("/api/v1/pm-hub/billing/my-account/").data
+        self.assertEqual(account["account"]["amount_due"],"900.00")
+        self.assertEqual({doc["id"] for doc in account["documents"]},{shared.id})
+        self.assertNotIn("Private owner note",str(account["ledger"]))
+        self.assertEqual(before,list(self.tenant.ledger_entries.order_by("id").values()))
+        self.client.force_authenticate(other_owner)
+        self.assertEqual(self.client.get(resident).status_code,404)
+        self.assertIn(self.client.get(owner,HTTP_X_PM_WORKSPACE_ID=str(other_workspace.id)).status_code,(403,404))
