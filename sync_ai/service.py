@@ -78,11 +78,15 @@ def create_sync_response(
     metadata: dict[str, str],
     timeout_seconds: int = 45,
     max_output_tokens: int | None = None,
+    model_override: str | None = None,
 ) -> SyncAIResult:
     if not ai_enabled():
         raise SyncAIConfigurationError("SYNC AI is currently disabled.")
 
-    model = configured_model()
+    # Internal founder-only pilot can pin its reviewed snapshot without changing other AI paths.
+    if model_override is not None and model_override != 'gpt-4.1-mini-2025-04-14':
+        raise SyncAIConfigurationError('Unsupported internal model override.')
+    model = model_override or configured_model()
     body = {
         "model": model,
         "instructions": instructions,
@@ -92,6 +96,8 @@ def create_sync_response(
         "metadata": {str(k): str(v)[:512] for k, v in metadata.items()},
     }
 
+    if model_override is not None:
+        body["service_tier"] = "default"
     if max_output_tokens is not None:
         body["max_output_tokens"] = min(max(int(max_output_tokens), 1), 1200)
 
