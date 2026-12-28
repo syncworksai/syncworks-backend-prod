@@ -199,7 +199,7 @@ class BusinessViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_create(self, serializer):
-        business = serializer.save(owner=self.request.user)
+        business = serializer.save(owner=self.request.user,accepts_marketplace_tickets=serializer.validated_data.get("accepts_marketplace_tickets",False) is True)
         owner_role = _owner_role_value()
 
         membership, created = BusinessMember.objects.get_or_create(
