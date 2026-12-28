@@ -12,7 +12,7 @@ from django.db import transaction
 from django.utils import timezone
 from pm_workspace.models import PMTenant, PMLease, PMLedgerEntry
 from pm_workspace.lease_billing_engine import (
-    PACKET, apply_rent, get_setup, late_fee_preview,
+    PACKET, create_recurring_month, recurring_month_decision, get_setup, late_fee_preview,
 )
 
 class Command(BaseCommand):
@@ -38,7 +38,7 @@ class Command(BaseCommand):
             with transaction.atomic():
                 tenant=PMTenant.objects.select_for_update().filter(pk=tenant_id,workspace__is_active=True).first()
                 if tenant is None:continue
-                lease=tenant.leases.filter(status="ACTIVE",start_date__lte=today).order_by("-start_date","-id").first()
+                lease=tenant.leases.filter(workspace_id=tenant.workspace_id,status="ACTIVE",start_date__lte=today).order_by("-start_date","-id").first()
                 if not lease:
                     skipped+=1
                     continue
@@ -53,17 +53,17 @@ class Command(BaseCommand):
                 if lease.end_date and today>lease.end_date and not lease.converts_to_month_to_month:
                     skipped+=1
                     continue
-                from pm_workspace.lease_billing_engine import preview_rows
-                current=[x for x in preview_rows(tenant,lease,config,today) if x["month"]==target_month]
-                if not current or any(x["blocked"] for x in current):
+                decision=recurring_month_decision(tenant,lease,config,today)
+                if decision["state"] not in ("READY","ALREADY_POSTED"):
                     skipped+=1
+                    self.stdout.write("PM recurring rent held for review: "+decision["state"])
                     continue
-                if not options["dry_run"]:
-                    _,new=apply_rent(tenant,lease,config,today,only_month=target_month)
-                    posted+=len(new)
-                else:
-                    preview=current
-                    posted+=sum(bool(Decimal(x[k])) for x in preview for k in ("adjust_tenant","adjust_housing"))
+                if decision["state"]=="READY":
+                    if options["dry_run"]:
+                        posted+=sum(Decimal(decision[key])>0 for key in ("tenant_due","housing_due"))
+                    else:
+                        _,new=create_recurring_month(tenant,lease,config,today)
+                        posted+=len(new)
                 if not config.get("auto_late_fees") or not config.get("late_fee_verified"):
                     continue
                 since=date.fromisoformat(config.get("auto_late_fee_from") or str(today))

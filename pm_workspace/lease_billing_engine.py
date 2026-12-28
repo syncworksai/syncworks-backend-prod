@@ -60,8 +60,75 @@ def current_settings(lease):
     housing = dec(lease.assistance_portion) if lease.section8 else Decimal("0")
     return (dec(lease.monthly_rent), tenant, housing)
 
+def standing_terms(lease):
+    """Persist the explicitly reviewed terms, not a mutable lease reference."""
+    rent, tenant, housing = current_settings(lease)
+    return {"lease_id": lease.id, "start_date": str(lease.start_date),
+            "end_date": str(lease.end_date) if lease.end_date else "",
+            "rollover": bool(lease.converts_to_month_to_month), "section8": bool(lease.section8),
+            "contract_rent": str(rent) if rent is not None else None,
+            "tenant_share": str(tenant) if tenant is not None else None,
+            "housing_share": str(housing) if housing is not None else None}
+
+
+def recurring_month_decision(tenant, lease, config, as_of):
+    """Scheduled path: one new month, never a silent correction to posted rent."""
+    month = as_of.strftime("%Y-%m")
+    result = {"month": month, "state": "NOT_ACTIVE"}
+    if not config.get("active"):
+        return result
+    if (lease.workspace_id != tenant.workspace_id or lease.tenant_id != tenant.id or
+            lease.status != "ACTIVE" or lease.start_date > as_of or
+            (lease.end_date and as_of > lease.end_date and not lease.converts_to_month_to_month)):
+        return {**result, "state": "LEASE_NOT_CONTINUING"}
+    if config.get("standing_terms") != standing_terms(lease):
+        return {**result, "state": "REVIEW_TERMS"}
+    effective = date.fromisoformat(config["billing_start_date"])
+    current_config = {**config, "billing_start_date": str(max(effective, first(as_of)))}
+    rows = [row for row in plan(tenant, lease, current_config, as_of) if row["month"] == month]
+    if not rows:
+        return {**result, "state": "NOT_DUE"}
+    row = rows[0]
+    if row.get("blocked"):
+        return {**result, "state": "REVIEW_SPLIT", "reason": row.get("reason")}
+    if lease.end_date and not lease.converts_to_month_to_month and date.fromisoformat(row["due_date"]) > lease.end_date:
+        return {**result, "state": "LEASE_NOT_CONTINUING"}
+    expected = {"TENANT": Decimal(row["tenant_due"]), "HOUSING": Decimal(row["housing_due"])}
+    actual = {"TENANT": Decimal("0"), "HOUSING": Decimal("0")}
+    rent_rows = tenant.ledger_entries.filter(workspace_id=tenant.workspace_id,
+        entry_date__year=as_of.year, entry_date__month=as_of.month, category__in=RENT_CATEGORIES
+    ).exclude(entry_type="PAYMENT")
+    if rent_rows.exists():
+        for entry in rent_rows:
+            actual["HOUSING" if entry.category == "RENT_HOUSING" else "TENANT"] += signed(entry)
+        return {**result, "state": "ALREADY_POSTED" if actual == expected else "REVIEW_POSTED_MONTH",
+                "due_date": row["due_date"]}
+    return {**result, "state": "READY", "due_date": row["due_date"], "tenant_due": row["tenant_due"],
+            "housing_due": row["housing_due"], "abated": row["abated"]}
+
+
+def create_recurring_month(tenant, lease, config, as_of):
+    """Called inside the tenant lock held by the daily command."""
+    decision = recurring_month_decision(tenant, lease, config, as_of)
+    if decision["state"] != "READY":
+        return decision, []
+    created = []
+    for payer, category in (("TENANT", "RENT_TENANT"), ("HOUSING", "RENT_HOUSING")):
+        amount = Decimal(decision["tenant_due"] if payer == "TENANT" else decision["housing_due"])
+        if amount <= 0:
+            continue
+        entry = PMLedgerEntry.objects.create(
+            workspace=tenant.workspace, tenant=tenant, lease=lease, entry_type="CHARGE",
+            category=category, amount=amount, entry_date=date.fromisoformat(decision["due_date"]),
+            reference=f"LEASE-AUTO-RENT-{tenant.id}-{decision['month']}-{payer}",
+            memo=f"Approved recurring lease rent for {decision['month']} ({payer} share); source: {config['source_note'][:300]}",
+        )
+        created.append(entry.id)
+    return decision, created
+
+
 def get_setup(tenant):
-    p=tenant.document_packets.filter(packet_type=PACKET).order_by("-id").first()
+    p=tenant.document_packets.filter(workspace_id=tenant.workspace_id, packet_type=PACKET).order_by("-id").first()
     return p, (p.field_data if p and isinstance(p.field_data,dict) else {})
 
 def normalize_setup(payload,lease):
@@ -126,6 +193,8 @@ def normalize_setup(payload,lease):
         if not lease.section8 and (hr or abated):
             raise ValueError("A non-assisted lease cannot allocate rent to an assistance payer.")
         overrides[label]={"tenant":str(tr),"housing":str(hr),"abated":str(abated),"note":note[:600]}
+    if active and lease.section8 and (tpart is None or hpart is None or tpart+hpart!=rent or month_date(horizon)<first(billing_start)):
+        raise ValueError("Active recurring assisted rent requires a verified standing split and horizon covering its effective month.")
     if lease.section8 and tpart is not None and hpart is not None and tpart+hpart!=rent:
         raise ValueError("Current lease tenant plus housing split must equal contract rent.")
     return {"active":active,"billing_start_date":billing_start.isoformat(),
@@ -134,7 +203,7 @@ def normalize_setup(payload,lease):
         "late_fee_verified":bool(payload.get("late_fee_verified")),
         "auto_late_fee_from":str(auto_fee_from_date),
         "source_note":source[:900],"verified_through":horizon,
-        "monthly_overrides":overrides,
+        "monthly_overrides":overrides, "standing_terms":standing_terms(lease),
         "updated_at":timezone.now().isoformat()}
 
 def plan(tenant,lease,config,as_of):
@@ -329,8 +398,9 @@ def lease_billing(request,tenant_id):
     if request.method=="GET":
         return Response({"setup":data,"lease":{"id":lease.id,"start_date":str(lease.start_date),
             "end_date":str(lease.end_date) if lease.end_date else None,"status":lease.status,
-            "contract_rent":str(lease.monthly_rent),"tenant_portion":str(lease.tenant_portion or 0),
+            "contract_rent":str(lease.monthly_rent),"converts_to_month_to_month":bool(lease.converts_to_month_to_month),"tenant_portion":str(lease.tenant_portion or 0),
             "housing_portion":str(lease.assistance_portion or 0),"section8":lease.section8},
+            "recurring_readiness":recurring_month_decision(tenant,lease,data,timezone.localdate()),
             "account":_tenant_account(tenant),"totals":dashboard_totals(tenant),
             "late_fees":late_fee_history(tenant),"notice":"Preview is read-only. Unverified assistance receipts and security deposits are never marked paid."})
     if not packet or not data.get("active"):
