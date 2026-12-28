@@ -52,6 +52,12 @@ def _clean_text(value, max_length=160):
     return value.strip()[:max_length] if isinstance(value, str) else ""
 
 
+def _city_label(value):
+    city = _clean_text(value, 80)
+    # A city name only; never return an address, URL, coordinates, or arbitrary provider object.
+    return city if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,79}", city) else ""
+
+
 def _date(value):
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -123,7 +129,10 @@ def _grid_for_point(latitude, longitude):
     x, y = point.get("gridX"), point.get("gridY")
     if not isinstance(office, str) or not re.fullmatch(r"[A-Z]{3}", office) or type(x) is not int or type(y) is not int or not (0 <= x <= 1000 and 0 <= y <= 1000):
         raise ForecastUnavailable()
-    return office, x, y
+    relative = point.get("relativeLocation")
+    place = relative.get("properties") if isinstance(relative, dict) else None
+    city = _city_label(place.get("city")) if isinstance(place, dict) else ""
+    return (office, x, y), city
 
 
 def _load_grid_forecast(grid):
@@ -188,19 +197,19 @@ def _locality_point(city, state):
         lon = _number(item.get("INTPTLON"), -180, 180)
         if lat is None or lon is None:
             raise ForecastUnavailable()
-        return round(lat,1), round(lon,1)
+        return round(lat,1), round(lon,1), _city_label(item.get("BASENAME"))
     return _cached(("public-locality",city,fips), 24*60*60, load)
 
 
 def _forecast(latitude, longitude):
-    grid = _cached(("point", latitude, longitude), POINT_TTL, lambda: _grid_for_point(latitude, longitude))
+    grid, city = _cached(("point", latitude, longitude), POINT_TTL, lambda: _grid_for_point(latitude, longitude))
     result = _cached(("grid", *grid), FORECAST_TTL, lambda: _load_grid_forecast(grid))
     now = timezone.now()
     period = next((row for row in result["periods"] if _date(row["end"]) > now), None)
     if period is None:
         raise ForecastUnavailable()
     return {"available": True, "source": "NWS", "kind": "FORECAST", "location_type": "SAVED_HOME_COARSE",
-            "forecast": period, "fetched_at": result["fetched_at"], "issued_at": result["issued_at"]}
+            "forecast": period, "location_city": city, "fetched_at": result["fetched_at"], "issued_at": result["issued_at"]}
 
 
 def _weather_enabled(user):
@@ -230,6 +239,7 @@ class HomeForecastAPIView(APIView):
         latitude = _number(home.latitude,-90,90) if home else None
         longitude = _number(home.longitude,-180,180) if home else None
         location_type = "SAVED_HOME_COARSE"
+        city_label = ""
         try:
             if latitude is None or longitude is None:
                 identity = PersonalIdentity.objects.filter(user=request.user).only("public_city","public_state").first()
@@ -240,9 +250,10 @@ class HomeForecastAPIView(APIView):
                 point = _locality_point(city,state)
                 if point is None:
                     return Response({"available":False,"reason":"SAVED_COORDINATES_REQUIRED"})
-                latitude,longitude = point
+                latitude,longitude,city_label = point
                 location_type = "SAVED_HOME_CITY" if home else "SAVED_PROFILE_CITY"
             result = _forecast(round(latitude,1),round(longitude,1))
-            return Response({**result,"location_type":location_type}, headers={"Cache-Control":"private, no-store"})
+            # Exact verified Census place for city fallback; NWS nearest city for explicit coordinates.
+            return Response({**result,"location_city":city_label or result["location_city"],"location_type":location_type}, headers={"Cache-Control":"private, no-store"})
         except ForecastUnavailable:
             return Response({"available":False,"reason":"FORECAST_UNAVAILABLE"})
