@@ -48,13 +48,14 @@ class HomeForecastTests(APITestCase):
         identity=PersonalIdentity.objects.create(user=self.owner,public_city="Montgomery",public_state="AL")
         get.side_effect=[
             response({"features":[{"attributes":{"BASENAME":"Montgomery","STATE":"01","INTPTLAT":"+32.35","INTPTLON":"-86.28"}}]}),
-            response({"properties":{"gridId":"BMX","gridX":90,"gridY":80}}),
+            response({"properties":{"gridId":"BMX","gridX":90,"gridY":80,"relativeLocation":{"properties":{"city":"Different nearby city"}}}}),
             self.forecast_response(),
         ]
         self.client.force_authenticate(self.owner)
         result=self.client.get(URL)
         self.assertTrue(result.data["available"],result.data)
         self.assertEqual(result.data["location_type"],"SAVED_PROFILE_CITY")
+        self.assertEqual(result.data["location_city"],"Montgomery")
         self.assertEqual(get.call_args_list[0].args[0],nws.CENSUS_PLACES)
         self.assertIn("MONTGOMERY",get.call_args_list[0].kwargs["params"]["where"])
         self.assertNotIn("Authorization",get.call_args_list[0].kwargs["headers"])
@@ -67,10 +68,12 @@ class HomeForecastTests(APITestCase):
 
     @patch("user_accounts.views.home_forecast.requests.get")
     def test_authenticated_saved_home_only_and_shared_public_cache(self, get):
-        self.home(self.owner)
+        home = self.home(self.owner)
+        home.city = "Unrelated saved city"
+        home.save(update_fields=["city"])
         self.home(self.other, latitude="38.923459", longitude="-77.031234")
         get.side_effect = [
-            response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80, "forecast": "https://unexpected.invalid/private"}}),
+            response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80, "forecast": "https://unexpected.invalid/private", "relativeLocation":{"properties":{"city":"Washington"}}}}),
             self.forecast_response(),
         ]
         self.client.force_authenticate(self.owner)
@@ -79,6 +82,8 @@ class HomeForecastTests(APITestCase):
         self.assertTrue(first.data["available"])
         self.assertEqual(first.data["source"], "NWS")
         self.assertEqual(first.data["kind"], "FORECAST")
+        self.assertEqual(first.data["location_city"], "Washington")
+        self.assertNotIn("Unrelated saved city", str(first.data))
         self.assertEqual(first.data["forecast"]["temp_f"], 62)
         self.assertEqual(first.data["forecast"]["precipitation_probability"], 40)
         self.assertNotIn("latitude", str(first.data))
@@ -141,7 +146,14 @@ class HomeForecastTests(APITestCase):
         self.home(self.owner)
         self.client.force_authenticate(self.owner)
         get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(None)]
-        self.assertIsNone(self.client.get(URL).data["forecast"]["precipitation_probability"])
+        result = self.client.get(URL).data
+        self.assertIsNone(result["forecast"]["precipitation_probability"])
+        self.assertEqual(result["location_city"], "")
+
+    def test_city_label_rejects_coordinate_or_street_like_provider_values(self):
+        for value in (None, {"city":"Town"}, "123 Main St", "32.4,-86.3", "https://private.example"):
+            self.assertEqual(nws._city_label(value), "")
+        self.assertEqual(nws._city_label("St. Louis"), "St. Louis")
 
     def test_cache_bounded_and_inflight_deduped(self):
         with nws._lock:
