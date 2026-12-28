@@ -5,11 +5,14 @@ from user_accounts.views.registration import (
     ResolveSignupCodesAPIView,
     StartEmailVerificationAPIView,
     SignupAlertPreferenceAPIView,
+    PreparedBusinessInviteResolveAPIView, PreparedBusinessPrefillAPIView,
     VerifiedRegisterAPIView,
     VerifyEmailCodeAPIView,
 )
 
 urlpatterns = [
+    path("prepared-business-invite/resolve/",PreparedBusinessInviteResolveAPIView.as_view(),name="auth-prepared-invite-resolve"),
+    path("prepared-business-prefill/",PreparedBusinessPrefillAPIView.as_view(),name="auth-prepared-business-prefill"),
     path("signup-alert-preference/",SignupAlertPreferenceAPIView.as_view(),name="auth-signup-alert-preference"),
     path(
         "email/start-verification/",

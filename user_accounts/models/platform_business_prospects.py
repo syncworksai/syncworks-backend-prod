@@ -92,3 +92,18 @@ class PlatformProspectActivity(models.Model):
 
     class Meta:
         ordering = ["-created_at", "-id"]
+
+
+class PreparedBusinessInvite(models.Model):
+    """Opaque, expiring recipient-bound signup preparation; no account is created here."""
+    prospect=models.ForeignKey(PlatformBusinessProspect,on_delete=models.CASCADE,related_name="prepared_invites")
+    token_hash=models.CharField(max_length=64,unique=True)
+    intended_email_hash=models.CharField(max_length=64)
+    expires_at=models.DateTimeField()
+    revoked_at=models.DateTimeField(null=True,blank=True)
+    claimed_at=models.DateTimeField(null=True,blank=True)
+    claimed_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.SET_NULL,null=True,blank=True,related_name="prepared_business_invites")
+    created_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.SET_NULL,null=True,blank=True,related_name="prepared_business_invites_created")
+    created_at=models.DateTimeField(auto_now_add=True)
+    class Meta:
+        ordering=["-created_at"]
