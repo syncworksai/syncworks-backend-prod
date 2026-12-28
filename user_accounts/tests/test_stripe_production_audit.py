@@ -88,8 +88,9 @@ class TestStripeWebhookUserSubscriptions(APITestCase):
 
 class TestSubscriptionCancelFlow(APITestCase):
     @override_settings(STRIPE_SECRET_KEY="sk_test_123")
+    @patch("user_accounts.viewsets.subscriptions.stripe.Subscription.retrieve")
     @patch("user_accounts.viewsets.subscriptions.stripe.Subscription.modify")
-    def test_business_cancel_subscription_does_not_crash_on_period_end(self, mock_modify):
+    def test_business_cancel_subscription_does_not_crash_on_period_end(self, mock_modify, mock_retrieve):
         owner = User.objects.create_user(
             username="owner@test.com",
             email="owner@test.com",
@@ -102,10 +103,13 @@ class TestSubscriptionCancelFlow(APITestCase):
         biz = Business.objects.create(name="Stripe Biz", owner=owner)
         prof, _ = PlatformBillingProfile.objects.get_or_create(business=biz)
         prof.stripe_subscription_id = "sub_biz_123"
+        prof.stripe_customer_id="cus_biz_123"
         prof.subscription_status = "active"
-        prof.save(update_fields=["stripe_subscription_id", "subscription_status"])
+        prof.save(update_fields=["stripe_subscription_id","stripe_customer_id", "subscription_status"])
+        mock_retrieve.return_value={"id":"sub_biz_123","customer":"cus_biz_123","status":"active","cancel_at_period_end":False}
 
         mock_modify.return_value = {
+            "id":"sub_biz_123","customer":"cus_biz_123",
             "cancel_at_period_end": True,
             "status": "active",
             "current_period_end": int(timezone.now().timestamp()) + 1800,
@@ -113,7 +117,7 @@ class TestSubscriptionCancelFlow(APITestCase):
 
         response = self.client.post(
             "/api/v1/billing/subscription/cancel/",
-            {"business_id": biz.id},
+            {"scope":"business","business_id":biz.id,"expected_subscription_id":"sub_biz_123","confirm_cancel_at_period_end":True,"cancel_entire_subscription":True},
             format="json",
             HTTP_X_BUSINESS_ID=str(biz.id),
         )

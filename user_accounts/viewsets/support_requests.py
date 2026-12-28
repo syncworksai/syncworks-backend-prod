@@ -9,6 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from user_accounts.models.support_requests import SupportRequest
+from user_accounts.models.business import Business, BusinessMember
 from user_accounts.serializers.support_requests import (
     SupportRequestHandleSerializer,
     SupportRequestSerializer,
@@ -70,39 +71,47 @@ class SupportRequestViewSet(
     def create(self, request, *args, **kwargs):
         data = request.data or {}
 
-        title = (data.get("title") or "").strip()
-        body = (data.get("body") or "").strip()
-        kind = (data.get("kind") or SupportRequest.Kind.OTHER).strip() or SupportRequest.Kind.OTHER
-
-        # business_id is optional (allows locked users to contact support about billing/access)
-        business_id = data.get("business_id", None)
-        business_id_int = None
-        if business_id not in (None, "", 0, "0"):
-            try:
-                business_id_int = int(str(business_id).strip())
-            except Exception:
-                return Response({"detail": "business_id must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if not title:
-            title = "Message to SyncWorks Support"
-
+        if not isinstance(data, dict):
+            return Response({"detail":"Invalid support request."},status=status.HTTP_400_BAD_REQUEST)
+        raw_title,raw_body,raw_kind=data.get("title",""),data.get("body",""),data.get("kind",SupportRequest.Kind.OTHER)
+        if not isinstance(raw_title,str) or not isinstance(raw_body,str) or not isinstance(raw_kind,str):
+            return Response({"detail":"Title, description and category must be text."},status=status.HTTP_400_BAD_REQUEST)
+        title=raw_title.strip()[:140] or "Message to SyncWorks Support"
+        body=raw_body.strip()
+        kind=raw_kind.strip().upper() or SupportRequest.Kind.OTHER
+        # Legacy UI category "ACCOUNT" is an ordinary account-help ticket.
+        if kind=="ACCOUNT":
+            kind=SupportRequest.Kind.OTHER
+        if kind not in SupportRequest.Kind.values:
+            return Response({"detail":"Choose a valid support category."},status=status.HTTP_400_BAD_REQUEST)
         if not body:
-            return Response({"detail": "body is required."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"detail":"body is required."},status=status.HTTP_400_BAD_REQUEST)
+        if len(body)>10000:
+            return Response({"detail":"Keep the description under 10,000 characters."},status=status.HTTP_400_BAD_REQUEST)
 
-        # clamp to model limits
-        title = title[:140]
+        # Never infer attachment from the active-business header. Personal and
+        # billing-locked users must still be able to submit unscoped support.
+        raw_id=data.get("business_id")
+        business_id_int=None
+        if raw_id not in (None,""):
+            value=str(raw_id)
+            if isinstance(raw_id,bool) or not value.isascii() or not value.isdigit() or len(value)>10 or not (0<int(value)<=2147483647):
+                return Response({"detail":"Choose a valid business or leave it unselected."},status=status.HTTP_400_BAD_REQUEST)
+            candidate=int(value)
+            authorized=Business.objects.filter(id=candidate).filter(
+                Q(owner=request.user)|Q(members__user=request.user,members__is_active=True)
+            ).exists()
+            if not authorized:
+                return Response({"detail":"That business cannot be attached to your support request."},status=status.HTTP_403_FORBIDDEN)
+            business_id_int=candidate
 
-        obj = SupportRequest.objects.create(
-            requester=request.user,
-            role=(getattr(request.user, "role", "") or "")[:32],
-            business_id=business_id_int,
-            kind=kind,
-            title=title,
-            body=body,
-            status=SupportRequest.Status.OPEN,
-        )
-
-        return Response(SupportRequestSerializer(obj).data, status=status.HTTP_201_CREATED)
+        fields={"requester":request.user,"role":(getattr(request.user,"role","") or "")[:32],"business_id":business_id_int,"kind":kind,"title":title,"body":body,"status":SupportRequest.Status.OPEN}
+        if kind==SupportRequest.Kind.UNLOCK and business_id_int is not None:
+            # Existing conditional uniqueness handles concurrent retry safely.
+            obj,created=SupportRequest.objects.get_or_create(requester=request.user,business_id=business_id_int,kind=kind,status=SupportRequest.Status.OPEN,defaults={k:fields[k] for k in ("role","title","body")})
+            return Response(SupportRequestSerializer(obj).data,status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+        obj=SupportRequest.objects.create(**fields)
+        return Response(SupportRequestSerializer(obj).data,status=status.HTTP_201_CREATED)
 
 
 class PlatformSupportRequestViewSet(
