@@ -33,3 +33,32 @@ class BusinessAIBudget(models.Model):
     spent_cents = models.PositiveIntegerField(default=0)
     class Meta:
         constraints = [models.UniqueConstraint(fields=["business", "period"], name="unique_business_ai_month")]
+
+
+class PersonalAIBudget(models.Model):
+    """Internal provider-cost accounting, never a customer charge."""
+    user=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.CASCADE,related_name="personal_ai_budgets")
+    period=models.CharField(max_length=7)
+    ceiling_cents=models.PositiveIntegerField()
+    reserved_cents=models.PositiveIntegerField(default=0)
+    spent_cents=models.PositiveIntegerField(default=0)
+    class Meta:
+        constraints=[models.UniqueConstraint(fields=["user","period"],name="unique_personal_ai_month")]
+
+class PersonalAIRequest(models.Model):
+    user=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.CASCADE,related_name="personal_ai_requests")
+    budget=models.ForeignKey(PersonalAIBudget,on_delete=models.CASCADE,related_name="requests")
+    request_id=models.UUIDField()
+    question_hash=models.CharField(max_length=64)
+    model=models.CharField(max_length=120)
+    input_rate=models.DecimalField(max_digits=12,decimal_places=6)
+    output_rate=models.DecimalField(max_digits=12,decimal_places=6)
+    reserved_cents=models.PositiveIntegerField()
+    settled_cents=models.PositiveIntegerField(default=0)
+    state=models.CharField(max_length=16,default="RESERVED",choices=[("RESERVED","Reserved"),("COMPLETE","Complete"),("UNCERTAIN","Uncertain")])
+    question=models.TextField(blank=True)
+    answer=models.TextField(blank=True)
+    created_at=models.DateTimeField(auto_now_add=True)
+    completed_at=models.DateTimeField(null=True,blank=True)
+    class Meta:
+        constraints=[models.UniqueConstraint(fields=["user","request_id"],name="unique_personal_ai_request")]
