@@ -95,6 +95,31 @@ def _signed(entry):
     return entry.amount if entry.entry_type in {PMLedgerEntry.EntryType.CHARGE, PMLedgerEntry.EntryType.ADJUSTMENT} else -entry.amount
 
 
+def _verified_resident_due_date(tenant, as_of):
+    """Only a persisted, approved active lease schedule may drive the weekly card."""
+    from .lease_billing_engine import get_setup, standing_terms, plan
+    lease = _active_lease(tenant)
+    packet, config = get_setup(tenant)
+    if (not lease or lease.status != "ACTIVE" or not packet or packet.lease_id != lease.id
+            or config.get("active") is not True or config.get("standing_terms") != standing_terms(lease)):
+        return None
+    try:
+        due_day = int(config["due_day"])
+        effective = max(as_of, lease.start_date, date.fromisoformat(config["billing_start_date"]))
+        if not 1 <= due_day <= 28 or len(str(config.get("source_note") or "")) < 12:
+            return None
+        due = date(effective.year, effective.month, due_day)
+        if due < effective:
+            due = date(effective.year + (effective.month == 12), 1 if effective.month == 12 else effective.month + 1, due_day)
+        if lease.end_date and due > lease.end_date and not lease.converts_to_month_to_month:
+            return None
+        config = {**config, "billing_start_date": str(max(date.fromisoformat(config["billing_start_date"]), due.replace(day=1)))}
+        rows = [row for row in plan(tenant, lease, config, due) if row.get("due_date") == str(due) and not row.get("blocked")]
+        return str(due) if len(rows) == 1 and Decimal(rows[0]["tenant_due"]) > 0 else None
+    except (TypeError, ValueError, KeyError, InvalidOperation):
+        return None
+
+
 def _tenant_account(tenant, as_of=None, *, resident=False):
     as_of = as_of or timezone.localdate()
     all_entries = list(tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).filter(Q(lease__isnull=True) | Q(lease__tenant_id=tenant.id, lease__workspace_id=tenant.workspace_id)).order_by("entry_date", "id"))
@@ -130,7 +155,7 @@ def _tenant_account(tenant, as_of=None, *, resident=False):
         elif next_due < lease.start_date:
             next_due = lease.start_date
     return {
-        **({"balance_scope": "TENANT_ONLY", "current_balance": str(charges_due.quantize(Decimal("0.01"))), "as_of": as_of.isoformat()} if resident else {}),
+        **({"balance_scope": "TENANT_ONLY", "current_balance": str(charges_due.quantize(Decimal("0.01"))), "as_of": as_of.isoformat(), "verified_next_rent_date": _verified_resident_due_date(tenant, as_of)} if resident else {}),
         "tenant_id": tenant.id,
         "tenant_name": f"{tenant.first_name} {tenant.last_name}".strip(),
         "balance": str(balance.quantize(Decimal("0.01"))),
