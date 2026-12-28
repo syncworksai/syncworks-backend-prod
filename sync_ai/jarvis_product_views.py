@@ -37,6 +37,27 @@ class UserSydneyBubbleAccessView(APIView):
         return Response({"user_id": request.user.pk, "access": has_sydney_bubble_access(request.user)})
 
 
+class UserSydneyQuickChatView(APIView):
+    """Compact Sydney readiness. Personal provider costs are not yet metered."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .founder_access import founder_authorized
+        from .views import ai_enabled
+        access=has_sydney_bubble_access(request.user)
+        provider_ready=bool(ai_enabled() and (os.getenv("OPENAI_API_KEY") or "").strip())
+        return Response({"user_id":request.user.pk,"access":access,"provider_ready":provider_ready if access else False,
+            "history_available":bool(access and founder_authorized(request.user)), "chat_ready":False,
+            "reason":"PERSONAL_USAGE_METERING_NOT_READY" if access else "SYDNEY_ACCESS_REQUIRED"},headers={"Cache-Control":"private, no-store"})
+
+    def post(self, request):
+        if not has_sydney_bubble_access(request.user):
+            return Response({"detail":"Verified Sydney access is required."},status=403)
+        # No personal monthly usage reservation currently exists. Never forward
+        # a quick chat to the legacy unmetered provider endpoint.
+        return Response({"detail":"Personal chat usage limits are not verified. No message was sent."},status=503)
+
+
 class UserJarvisProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
