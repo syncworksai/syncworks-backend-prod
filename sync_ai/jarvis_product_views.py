@@ -46,9 +46,11 @@ class UserSydneyQuickChatView(APIView):
         from .views import ai_enabled
         access=has_sydney_bubble_access(request.user)
         provider_ready=bool(ai_enabled() and (os.getenv("OPENAI_API_KEY") or "").strip())
+        from .personal_metered_chat import status_for
+        meter=status_for(request,access)
+        reason="SYDNEY_ACCESS_REQUIRED" if not access else ("READY" if meter["chat_ready"] else ("PERSONAL_USAGE_LIMIT" if meter["meter_ready"] else "PERSONAL_USAGE_METERING_NOT_READY"))
         return Response({"user_id":request.user.pk,"access":access,"provider_ready":provider_ready if access else False,
-            "history_available":bool(access and founder_authorized(request.user)), "chat_ready":False, "quick_tasks_ready":access,
-            "reason":"PERSONAL_USAGE_METERING_NOT_READY" if access else "SYDNEY_ACCESS_REQUIRED"},headers={"Cache-Control":"private, no-store"})
+            "history_available":bool(access and founder_authorized(request.user)), "quick_tasks_ready":access,"reason":reason,**meter},headers={"Cache-Control":"private, no-store"})
 
     def post(self, request):
         if not has_sydney_bubble_access(request.user):
@@ -59,9 +61,8 @@ class UserSydneyQuickChatView(APIView):
             except ValueError:return Response({"detail":"Choose your current local time zone."},status=400)
             except Exception:return Response({"detail":"Saved tasks are temporarily unavailable. No message was sent to an AI provider."},status=503)
             return Response(answer,headers={"Cache-Control":"private, no-store"})
-        # No personal monthly usage reservation currently exists. Never forward
-        # a quick chat to the legacy unmetered provider endpoint.
-        return Response({"detail":"Personal chat usage limits are not verified. No message was sent."},status=503)
+        from .personal_metered_chat import metered_chat_response
+        return metered_chat_response(request,request.data.get("message"))
 
 
 class UserJarvisProfileView(APIView):

@@ -113,6 +113,11 @@ class SyncAIChatView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # Legacy personal text cannot bypass the account/month reservation.
+        if str(request.data.get("workspace") or "personal").strip().lower()=="personal":
+            from .personal_metered_chat import metered_chat_response
+            return metered_chat_response(request,message)
+
         try:
             context = _resolve_request_context(request)
         except ValueError as exc:
@@ -121,7 +126,7 @@ class SyncAIChatView(APIView):
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
 
         # Business AI requests require an active entitlement and a reserved cost allowance.
-        # Personal and PM AI require their own product-specific budget integration.
+        # PM AI uses a separate product and still requires its own budget integration.
         reserved_cents = None
         if context.workspace == "business":
             if not context.business:
@@ -220,6 +225,9 @@ class SyncAIActionDraftView(APIView):
         except PermissionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
 
+        # Personal AI drafts would otherwise bypass the same monthly allowance. Existing explicit ticket reply execution stays separate.
+        if context.workspace=="personal":
+            return Response({"detail":"Personal AI drafts are paused until their usage allowance is verified. You can still write and review your own reply."},status=503)
         reserved_draft_cents = None
         if context.workspace == "business":
             if not context.business:

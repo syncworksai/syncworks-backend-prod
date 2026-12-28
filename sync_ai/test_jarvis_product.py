@@ -243,3 +243,68 @@ class SydneyQuickChatBoundaryTests(APITestCase):
             provider.assert_not_called()
         self.assertEqual(AuditLog.objects.count(),before)
         self.assertEqual(PersonalCalendarEvent.objects.filter(owner=owner).count(),6)
+
+
+class PersonalMeteredChatTests(APITestCase):
+    url="/api/v1/sync-ai/assistant/quick-chat/"
+    def setUp(self):
+        self.owner=User.objects.create_user(username="metered-owner",email="metered-owner@example.com")
+        self.other=User.objects.create_user(username="metered-other",email="metered-other@example.com")
+        self.client.force_authenticate(self.owner)
+        self.env={"SYNC_ASSISTANT_TEST_EMAILS":self.owner.email,"OPENAI_API_KEY":"synthetic-key","OPENAI_SYNC_MODEL":"synthetic-model","SYDNEY_PERSONAL_PRICE_MODEL":"synthetic-model","SYDNEY_PERSONAL_METER_ENABLED":"true","SYDNEY_PERSONAL_RATE_VERIFIED":"true","RENDER_EXTERNAL_HOSTNAME":"testserver","SYDNEY_PERSONAL_CANONICAL_HOST":"testserver","SYDNEY_PERSONAL_PROVIDER_BUDGET_CENTS":"2","SYDNEY_PERSONAL_INPUT_USD_PER_MILLION":"0.25","SYDNEY_PERSONAL_OUTPUT_USD_PER_MILLION":"2"}
+    def test_meter_is_disabled_without_verified_config_and_wrong_host(self):
+        from unittest.mock import patch
+        from feature_entitlements.models import PersonalAIBudget
+        import uuid
+        for patch_env in ({**self.env,"SYDNEY_PERSONAL_METER_ENABLED":"false"},{**self.env,"SYDNEY_PERSONAL_RATE_VERIFIED":"false"},{**self.env,"SYDNEY_PERSONAL_INPUT_USD_PER_MILLION":"NaN"},{**self.env,"RENDER_EXTERNAL_HOSTNAME":"other-host"}):
+            with patch.dict("os.environ",patch_env),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+                self.assertFalse(self.client.get(self.url).data["chat_ready"])
+                self.assertEqual(self.client.post(self.url,{"message":"Hello","request_id":str(uuid.uuid4())},format="json").status_code,503)
+                provider.assert_not_called()
+        self.assertFalse(PersonalAIBudget.objects.exists())
+    def test_serial_reservation_replay_continuity_and_account_scope(self):
+        from unittest.mock import patch
+        from feature_entitlements.models import PersonalAIBudget,PersonalAIRequest
+        from sync_ai.service import SyncAIResult
+        import uuid
+        one,two,three=[str(uuid.uuid4()) for _ in range(3)]
+        with patch.dict("os.environ",self.env),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+            provider.return_value=SyncAIResult("Hello there","synthetic-model","response",10,10,20)
+            self.assertTrue(self.client.get(self.url).data["chat_ready"])
+            first=self.client.post(self.url,{"message":"Hello","request_id":one},format="json")
+            self.assertEqual(first.status_code,200,first.data)
+            self.assertEqual(first.data["reply_kind"],"METERED_PERSONAL")
+            self.assertEqual(self.client.post(self.url,{"message":"Hello","request_id":one},format="json").status_code,200)
+            self.assertEqual(provider.call_count,1)
+            self.assertEqual(self.client.post(self.url,{"message":"Different","request_id":one},format="json").status_code,409)
+            second=self.client.post("/api/v1/sync-ai/chat/",{"workspace":"personal","message":"Remember me?","request_id":two},format="json")
+            self.assertEqual(second.status_code,200,second.data)
+            self.assertIn("Hello there",provider.call_args.kwargs["message"])
+            self.assertTrue(second.data["personal_usage"]["warning"]);self.assertEqual(second.data["personal_usage"]["remaining_cents"],0)
+            self.assertEqual(self.client.post(self.url,{"message":"One more","request_id":three},format="json").status_code,409)
+            self.assertEqual(provider.call_count,2)
+            self.assertEqual(PersonalAIBudget.objects.get(user=self.owner).spent_cents,2)
+            self.assertEqual(PersonalAIRequest.objects.filter(user=self.owner,state="COMPLETE").count(),2)
+            self.client.force_authenticate(self.other)
+            self.assertFalse(self.client.get(self.url).data["access"])
+            self.assertNotIn("recent_text_turns",self.client.get(self.url).data)
+            self.assertEqual(self.client.post(self.url,{"message":"Hello","request_id":one},format="json").status_code,403)
+    def test_uncertain_response_holds_reservation_and_original_month(self):
+        from unittest.mock import patch
+        from datetime import datetime, timezone as dt_timezone
+        from feature_entitlements.models import PersonalAIBudget,PersonalAIRequest
+        from sync_ai.personal_metered_chat import PersonalConfig,reserve,finish
+        from sync_ai.service import SyncAIResult
+        from decimal import Decimal
+        import uuid
+        cfg=PersonalConfig(2,"synthetic-model",Decimal("0.25"),Decimal("2"))
+        with patch("sync_ai.personal_metered_chat.timezone.now",return_value=datetime(2026,12,31,23,59,tzinfo=dt_timezone.utc)):
+            row,_=reserve(self.owner,uuid.uuid4(),"Hello",cfg)
+        with patch("sync_ai.personal_metered_chat.timezone.now",return_value=datetime(2027,1,1,0,1,tzinfo=dt_timezone.utc)):
+            done=finish(row,SyncAIResult("Hi","synthetic-model","r",10,10,20),"Hello")
+            self.assertEqual(done.state,"COMPLETE")
+            pending,_=reserve(self.owner,uuid.uuid4(),"Next",cfg)
+            self.assertIsNone(finish(pending,None,"Next"))
+        self.assertEqual(PersonalAIBudget.objects.get(user=self.owner,period="2026-12").spent_cents,1)
+        self.assertEqual(PersonalAIBudget.objects.get(user=self.owner,period="2027-01").reserved_cents,1)
+        self.assertEqual(PersonalAIRequest.objects.get(pk=pending.pk).state,"UNCERTAIN")

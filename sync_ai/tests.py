@@ -44,20 +44,19 @@ class SyncAITests(APITestCase):
         self.assertNotIn("secret-test-key", str(response.data))
 
     @patch("sync_ai.service.requests.post")
-    def test_personal_chat(self, post):
-        post.return_value = self.provider_response("Your next appointment is ready to review.")
-        with patch.dict("os.environ", {"OPENAI_API_KEY": "secret-test-key"}):
+    def test_personal_chat_cannot_bypass_usage_meter(self, post):
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "secret-test-key","SYNC_ASSISTANT_TEST_EMAILS":self.user.email,"SYDNEY_PERSONAL_METER_ENABLED":"false"}):
             response = self.client.post("/api/v1/sync-ai/chat/", {"workspace": "personal", "message": "What is next?"}, format="json")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["workspace"], "personal")
+        self.assertEqual(response.status_code, 503)
+        post.assert_not_called()
 
     @patch("sync_ai.service.requests.post")
     def test_prepare_ticket_reply_never_executes(self, post):
         post.return_value = self.provider_response("Thanks for the update. We will review the next available time.")
         with patch.dict("os.environ", {"OPENAI_API_KEY": "secret-test-key"}):
             response = self.client.post("/api/v1/sync-ai/actions/prepare/", {"workspace": "personal", "action_type": "ticket_reply", "instruction": "Thank them and say we will review scheduling."}, format="json")
-        self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.data["executed"])
+        self.assertEqual(response.status_code, 503)
+        post.assert_not_called()
         self.assertEqual(TicketMessage.objects.count(), 0)
 
     @patch("sync_ai.service.requests.post")
