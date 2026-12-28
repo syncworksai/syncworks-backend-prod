@@ -189,3 +189,25 @@ class SydneyBubbleAccessTests(APITestCase):
             event["id"]="evt_verified_sydney_cancel";event["created"]=now-10;event["type"]="customer.subscription.deleted";event["data"]["object"]["status"]="canceled"
             self.assertEqual(self.client.post(endpoint,data=b"{}",content_type="application/json",HTTP_STRIPE_SIGNATURE="verified").status_code,200)
             self.assertFalse(self.client.get(self.url).data["access"])
+
+
+class SydneyQuickChatBoundaryTests(APITestCase):
+    url="/api/v1/sync-ai/assistant/quick-chat/"
+    def test_admin_or_generic_user_cannot_send_and_authorized_test_is_metering_blocked(self):
+        from unittest.mock import patch
+        from user_accounts.models import AuditLog
+        owner=User.objects.create_user(username="quick-chat-owner",email="quick-chat-owner@example.com")
+        other=User.objects.create_user(username="quick-chat-other",email="quick-chat-other@example.com")
+        for actor in (owner,other):
+            self.client.force_authenticate(actor)
+            self.assertFalse(self.client.get(self.url).data["access"])
+            self.assertEqual(self.client.post(self.url,{"message":"Synthetic only"},format="json").status_code,403)
+        self.client.force_authenticate(owner)
+        before=AuditLog.objects.filter(actor=owner).count()
+        with patch.dict("os.environ",{"SYNC_ASSISTANT_TEST_EMAILS":owner.email,"OPENAI_API_KEY":"synthetic-not-real"}),patch("sync_ai.views.create_sync_response") as provider:
+            status=self.client.get(self.url).data
+            self.assertTrue(status["access"]);self.assertFalse(status["chat_ready"]);self.assertFalse(status["history_available"])
+            self.assertEqual(status["reason"],"PERSONAL_USAGE_METERING_NOT_READY")
+            self.assertEqual(self.client.post(self.url,{"message":"Synthetic only"},format="json").status_code,503)
+            provider.assert_not_called()
+        self.assertEqual(AuditLog.objects.filter(actor=owner).count(),before)
