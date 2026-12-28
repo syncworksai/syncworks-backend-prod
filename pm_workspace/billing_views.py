@@ -97,7 +97,7 @@ def _signed(entry):
 
 def _tenant_account(tenant, as_of=None):
     as_of = as_of or timezone.localdate()
-    all_entries = list(tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).order_by("entry_date", "id"))
+    all_entries = list(tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).filter(Q(lease__isnull=True) | Q(lease__tenant_id=tenant.id, lease__workspace_id=tenant.workspace_id)).order_by("entry_date", "id"))
     # Escrow/deposit charges and their reversals are not rent payments.
     # Historic imports may contain either SECURITY_DEPOSIT or SECURITY DEPOSIT.
     entries = [e for e in all_entries if e.category.strip().upper().replace(" ", "_") != "SECURITY_DEPOSIT"]
@@ -377,8 +377,12 @@ def my_tenant_account(request):
         return Response({"detail": "No connected tenant account was found."}, status=status.HTTP_404_NOT_FOUND)
     lease = _active_lease(tenant)
     # Defend against historic inconsistent relationships without rewriting records.
-    entries = tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).order_by("-entry_date", "-id")[:100]
-    documents = tenant.document_packets.filter(workspace_id=tenant.workspace_id).exclude(packet_type=PROFILE_PACKET_TYPE).order_by("-updated_at", "-id")[:50]
+    entries = tenant.ledger_entries.filter(workspace_id=tenant.workspace_id).filter(Q(lease__isnull=True) | Q(lease__tenant_id=tenant.id, lease__workspace_id=tenant.workspace_id)).order_by("-entry_date", "-id")[:100]
+    documents = tenant.document_packets.filter(workspace_id=tenant.workspace_id,
+        status__in=(PMDocumentPacket.Status.SENT, PMDocumentPacket.Status.PARTIALLY_SIGNED, PMDocumentPacket.Status.COMPLETED),
+        packet_type__in=("LEASE","LEASE_ADDENDUM","MOVE_IN_INSPECTION","MOVE_OUT_INSPECTION","SECURITY_DEPOSIT","PAYMENT_ARRANGEMENT","NOTICE"))\
+        .filter(Q(lease__isnull=True) | Q(lease__tenant_id=tenant.id, lease__workspace_id=tenant.workspace_id))\
+        .order_by("-updated_at", "-id")[:50]
     account = _tenant_account(tenant)
     # Billing profiles may contain arbitrary management metadata. Expose only
     # the established billing terms and computed tenant/lease fields.
@@ -414,7 +418,7 @@ def my_tenant_account(request):
             "tenant_portion": lease.tenant_portion if lease else None,
             "assistance_portion": lease.assistance_portion if lease else None,
         },
-        "ledger": [{"id": e.id, "entry_date": e.entry_date, "entry_type": e.entry_type, "amount": str(e.amount), "category": e.category, "payment_method": e.payment_method, "reference": e.reference, "memo": e.memo} for e in entries],
+        "ledger": [{"id": e.id, "entry_date": e.entry_date, "entry_type": e.entry_type, "amount": str(e.amount), "category": e.category, "payment_method": e.payment_method, "reference": "", "memo": ""} for e in entries],
         "documents": [{
             "id": packet.id,
             "packet_type": packet.packet_type,

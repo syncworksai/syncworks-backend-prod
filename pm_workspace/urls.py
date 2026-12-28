@@ -17,6 +17,7 @@ from .onboarding_views import (
 )
 from .leasing_views import PMDocumentPacketViewSet, PMLedgerEntryViewSet, PMLeaseViewSet, PMProspectViewSet, PMUnitViewSet
 from .ledger_audit_views import oldest_first_allocation, external_payment_evidence, verified_monthly_late_fee
+from .tenant_statement_views import owner_tenant_statement, resident_tenant_statement
 from .lease_billing_engine import lease_billing, waive_late_fee
 from .monthly_schedule_views import simple_monthly_rent_schedule
 from .owner_payment_review_views import owner_payment_review
@@ -146,6 +147,8 @@ urlpatterns = [
     path("billing/tenants/<int:tenant_id>/collections-preview/", collections_statement_preview),
     path("billing/tenants/<int:tenant_id>/undo-generated/", undo_generated_charges),
     path("billing/my-account/", my_tenant_account),
+    path("billing/tenants/<int:tenant_id>/statement/", owner_tenant_statement),
+    path("billing/my-account/<int:tenant_id>/statement/", resident_tenant_statement),
     path("billing/investor-ledger/", investor_ledger),
     path("ledger-entries/", legacy_ledger_list),
     path("ledger/bulk-delete/", bulk_delete_ledger),
