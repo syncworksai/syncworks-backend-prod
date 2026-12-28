@@ -243,6 +243,14 @@ class BusinessViewSet(viewsets.ModelViewSet):
                 verification.save()
                 AuditLog.objects.create(actor=self.request.user, action="BUSINESS_CONTACT_REVIEW_INVALIDATED", metadata={"business_id": updated.pk, "changed_fields": changed})
 
+    def destroy(self, request, *args, **kwargs):
+        # Generic cascade deletion is never an authorized workspace cleanup path.
+        # Return before object lookup so even unrelated IDs reveal nothing.
+        return Response({"detail": "Business deletion is disabled to preserve workspace records."}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def perform_destroy(self, instance):
+        raise PermissionDenied("Business deletion is disabled to preserve workspace records.")
+
     def retrieve(self, request, *args, **kwargs):
         business = self.get_object()
         _require_business_access(request.user, business)

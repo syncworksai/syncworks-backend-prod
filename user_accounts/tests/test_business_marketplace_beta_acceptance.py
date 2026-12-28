@@ -179,3 +179,27 @@ class BusinessLeadPreviewScopeTests(TestCase):
         self.assertEqual(client.post(url, {"business_id": business.pk}, format="json").status_code, 405)
         client.force_authenticate(other)
         self.assertEqual(client.get(url, {"business_id": business.pk}).status_code, 403)
+
+
+class BusinessDestructiveDeleteGuardTests(TestCase):
+    def test_generic_delete_never_removes_owner_member_admin_or_foreign_records(self):
+        from user_accounts.models import BusinessMember
+        User=get_user_model()
+        owner=User.objects.create_user(username="delete-owner",email="delete-owner@example.test",password="TestOnlyPassword123!")
+        member=User.objects.create_user(username="delete-member",email="delete-member@example.test",password="TestOnlyPassword123!")
+        foreign=User.objects.create_user(username="delete-foreign",email="delete-foreign@example.test",password="TestOnlyPassword123!")
+        admin=User.objects.create_superuser(username="delete-admin",email="delete-admin@example.test",password="TestOnlyPassword123!")
+        business=Business.objects.create(owner=owner,name="Synthetic retained workspace")
+        membership=BusinessMember.objects.create(business=business,user=member,role="MANAGER",is_active=True,can_manage_settings=True)
+        url=f"/api/v1/businesses/{business.pk}/"
+        client=APIClient()
+        for actor in (owner,member,admin,foreign):
+            client.force_authenticate(actor)
+            self.assertEqual(client.delete(url).status_code,405)
+            self.assertEqual(client.delete("/api/v1/businesses/99999999/").status_code,405)
+            self.assertTrue(Business.objects.filter(pk=business.pk,owner=owner).exists())
+            self.assertTrue(BusinessMember.objects.filter(pk=membership.pk).exists())
+        client.force_authenticate(None)
+        self.assertIn(client.delete(url).status_code,(401,403))
+        client.force_authenticate(owner)
+        self.assertEqual(client.get(url).status_code,200)
