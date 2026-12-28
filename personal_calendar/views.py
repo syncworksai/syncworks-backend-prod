@@ -68,7 +68,7 @@ class PersonalCalendarEventViewSet(viewsets.ModelViewSet):
         fields = ("id","title","start_at","end_at","all_day","status","metadata")
         # Task metadata is preserved for the existing explicit completion action;
         # don't serialize audit rows, addresses or descriptions.
-        task_qs = base.filter(metadata__entity_type__iexact="TASK")
+        task_qs = base.filter(metadata__entity_type__iexact="TASK").filter(Q(metadata__task_status__isnull=True)|(~Q(metadata__task_status__iexact="DONE")&~Q(metadata__task_status__iexact="ARCHIVED")))
         tasks = list(task_qs.order_by("id").values(*fields)[:1001])
         events = list(base.filter(Q(metadata__entity_type__isnull=True)|(~Q(metadata__entity_type__iexact="TASK")&~Q(metadata__entity_type__iexact="PROJECT")))
             .filter(start_at__gte=start, start_at__lt=end+timedelta(days=14)).order_by("start_at","id").values(*fields)[:501])
