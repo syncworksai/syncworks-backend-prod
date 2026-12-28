@@ -32,7 +32,7 @@ from user_accounts.serializers.personal_finance import (
     FinanceObligationSerializer,
     FinanceTransactionSerializer,
 )
-from user_accounts.services.plaid_finance import create_link_token, exchange_public_token, plaid_is_configured, sync_connection
+from user_accounts.services.plaid_finance import create_link_token, exchange_public_token, plaid_is_configured, sync_connection, create_reconnect_token, disconnect_connection, FinanceConnectionUnavailable
 
 
 ZERO = Decimal("0")
@@ -131,8 +131,8 @@ class FinanceConnectionViewSet(viewsets.ReadOnlyModelViewSet):
     def plaid_link_token(self, request):
         try:
             return Response(create_link_token(request.user), status=status.HTTP_200_OK)
-        except RuntimeError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except Exception:
+            return Response({"detail": "Bank connection unavailable."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     @action(detail=False, methods=["post"], url_path="plaid/exchange")
     def plaid_exchange(self, request):
@@ -142,17 +142,37 @@ class FinanceConnectionViewSet(viewsets.ReadOnlyModelViewSet):
         institution = request.data.get("institution") or {}
         try:
             connection = exchange_public_token(request.user, public_token, institution=institution)
-        except Exception as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        except Exception:
+            return Response({"detail": "Bank connection could not be completed. Review connection status before retrying."}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(FinanceConnectionSerializer(connection).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"], url_path="sync")
     def sync(self, request, pk=None):
         connection = self.get_object()
         try:
-            sync_connection(connection)
-        except Exception as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+            connection = sync_connection(connection)
+        except Exception:
+            return Response({"detail": "Bank sync needs attention. Previous verified records were retained."}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(FinanceConnectionSerializer(connection).data)
+
+
+    @action(detail=True, methods=["post"], url_path="reconnect-token")
+    def reconnect_token(self, request, pk=None):
+        connection = self.get_object()
+        try:
+            return Response(create_reconnect_token(connection))
+        except Exception:
+            return Response({"detail": "Bank reconnection is unavailable."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    @action(detail=True, methods=["post"], url_path="disconnect")
+    def disconnect(self, request, pk=None):
+        connection = self.get_object()
+        if request.data.get("confirmed") is not True:
+            return Response({"detail": "Explicit confirmation is required."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            connection = disconnect_connection(connection)
+        except Exception:
+            return Response({"detail": "Bank disconnection could not be confirmed. Existing records and connection status remain unchanged."}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(FinanceConnectionSerializer(connection).data)
 
 

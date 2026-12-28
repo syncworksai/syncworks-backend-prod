@@ -281,3 +281,87 @@ class PersonalFinanceFoundationTests(APITestCase):
         budgets = payload.get("results", []) if isinstance(payload, dict) else payload
         self.assertEqual(len(budgets), 1)
         self.assertEqual(budgets[0]["name"], "Dining")
+
+    def test_connection_scope_and_safe_status_do_not_expose_provider_secrets(self):
+        other = User.objects.create_user(username="private-link", password="test-password-123")
+        hidden = FinanceConnection.objects.create(user=other, provider_item_id="private-item", encrypted_access_token="secret", cursor="private-cursor")
+        owned = FinanceConnection.objects.create(user=self.user, provider_item_id="owned-item", encrypted_access_token="secret", cursor="owned-cursor", status=FinanceConnection.Status.NEEDS_ATTENTION, last_error="unredacted provider payload")
+        prefix = "/api/v1/personal-finance/connections/"
+        response = self.client.get(prefix + str(owned.pk) + "/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["last_error"], "Bank connection needs attention.")
+        for field in ["encrypted_access_token", "provider_item_id", "cursor", "metadata"]:
+            self.assertNotIn(field, response.data)
+        from unittest.mock import patch
+        with patch("user_accounts.services.plaid_finance.plaid_post") as provider:
+            for action in ["sync", "reconnect-token", "disconnect"]:
+                self.assertEqual(self.client.post(prefix + str(hidden.pk) + "/" + action + "/", {"confirmed": True}, format="json").status_code, 404)
+            provider.assert_not_called()
+
+    def test_failed_sync_rolls_back_partial_snapshot_but_retains_attention_receipt(self):
+        from unittest.mock import patch
+        connection = FinanceConnection.objects.create(user=self.user, provider_item_id="synthetic-item", encrypted_access_token="opaque", cursor="previous")
+        def import_partial(row):
+            FinanceAccount.objects.create(user=self.user, connection=row, name="Partial")
+            row.cursor = "uncommitted"
+            row.save(update_fields=["cursor"])
+        with patch("user_accounts.services.plaid_finance.plaid_is_configured", return_value=True), patch("user_accounts.services.plaid_finance.sync_transactions", side_effect=import_partial), patch("user_accounts.services.plaid_finance.sync_liabilities", side_effect=RuntimeError("secret provider payload")):
+            response = self.client.post(f"/api/v1/personal-finance/connections/{connection.pk}/sync/", {}, format="json")
+        self.assertEqual(response.status_code, 502)
+        connection.refresh_from_db()
+        self.assertEqual(connection.status, FinanceConnection.Status.NEEDS_ATTENTION)
+        self.assertEqual(connection.cursor, "previous")
+        self.assertFalse(FinanceAccount.objects.filter(user=self.user, name="Partial").exists())
+        self.assertNotIn("secret", connection.last_error)
+
+    def test_update_token_and_disconnect_require_owner_and_confirmation_preserve_history(self):
+        from unittest.mock import patch
+        from user_accounts.services.plaid_finance import encrypt_token
+        connection = FinanceConnection.objects.create(user=self.user, provider_item_id="synthetic-item", encrypted_access_token=encrypt_token("synthetic-access"))
+        snapshot = FinanceAccount.objects.create(user=self.user, connection=connection, name="Existing history")
+        prefix=f"/api/v1/personal-finance/connections/{connection.pk}/"
+        with patch("user_accounts.services.plaid_finance.plaid_is_configured", return_value=True), patch("user_accounts.services.plaid_finance.plaid_post") as provider:
+            provider.return_value={"link_token":"synthetic-link"}
+            self.assertEqual(self.client.post(prefix+"reconnect-token/", {}, format="json").status_code, 200)
+            args=provider.call_args.args
+            self.assertEqual(args[0], "/link/token/create")
+            self.assertEqual(args[1]["access_token"], "synthetic-access")
+            self.assertNotIn("products", args[1])
+            provider.reset_mock()
+            self.assertEqual(self.client.post(prefix+"disconnect/", {}, format="json").status_code, 400)
+            provider.assert_not_called()
+            provider.return_value={"removed":False}
+            self.assertEqual(self.client.post(prefix+"disconnect/", {"confirmed":True}, format="json").status_code, 502)
+            connection.refresh_from_db()
+            self.assertEqual(connection.status, FinanceConnection.Status.ACTIVE)
+            provider.return_value={"removed":True}
+            self.assertEqual(self.client.post(prefix+"disconnect/", {"confirmed":True}, format="json").status_code, 200)
+            connection.refresh_from_db()
+            self.assertEqual(connection.status, FinanceConnection.Status.DISCONNECTED)
+            self.assertEqual(connection.encrypted_access_token,"")
+            self.assertTrue(FinanceAccount.objects.filter(pk=snapshot.pk).exists())
+            provider.reset_mock()
+            self.assertEqual(self.client.post(prefix+"sync/", {}, format="json").status_code, 502)
+            self.assertEqual(self.client.post(prefix+"disconnect/", {"confirmed":True}, format="json").status_code, 200)
+            provider.assert_not_called()
+
+    def test_manual_finance_relationships_reject_other_owner_ids(self):
+        other = User.objects.create_user(username="foreign-finance", password="test-password-123")
+        connection = FinanceConnection.objects.create(user=other, provider_item_id="foreign")
+        account = FinanceAccount.objects.create(user=other, name="Private account", kind=FinanceAccount.Kind.CHECKING)
+        own = FinanceAccount.objects.create(user=self.user, name="Own account", kind=FinanceAccount.Kind.CHECKING)
+        base="/api/v1/personal-finance/"
+        attempts=[
+            ("accounts", {"name":"Foreign link","kind":"CHECKING","connection":connection.pk}),
+            ("liabilities", {"name":"Foreign debt","kind":"PERSONAL_LOAN","account":account.pk}),
+            ("obligations", {"name":"Foreign bill","category":"UTILITIES","linked_account":account.pk}),
+            ("transactions", {"account":account.pk,"amount":"10.00","date":"2026-12-01"}),
+        ]
+        for route, payload in attempts:
+            self.assertEqual(self.client.post(base+route+"/", payload, format="json").status_code, 400, route)
+        self.assertEqual(self.client.patch(base+f"accounts/{own.pk}/", {"connection":connection.pk}, format="json").status_code, 400)
+        own.refresh_from_db()
+        self.assertIsNone(own.connection)
+        response=self.client.post(base+"accounts/",{"name":"Manual","kind":"CHECKING","provider_account_id":"forged-provider-id"},format="json")
+        self.assertEqual(response.status_code,201)
+        self.assertEqual(response.data["provider_account_id"],"")
