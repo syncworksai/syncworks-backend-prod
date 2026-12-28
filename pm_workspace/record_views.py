@@ -270,7 +270,8 @@ def tenant_portal_communications(request):
             "tenant": {"id": tenant.id, "name": f"{tenant.first_name} {tenant.last_name}".strip()},
             "occupancy": _occupancy_data(occupancy) if occupancy else None,
             "conversations": [_conversation_data(item) for item in conversations],
-            "maintenance": [{"id": item.id, "property_name": item.property.name, "title": item.title, "category": item.category, "priority": item.priority, "status": item.status, "description": item.description, "created_at": item.created_at} for item in work_orders],
+            "maintenance_schedule_verified": True,
+            "maintenance": [{"id": item.id, "property_name": item.property.name, "title": item.title, "category": item.category, "priority": item.priority, "status": item.status, "description": item.description, "created_at": item.created_at, "scheduled_for": item.scheduled_for if item.status in {PMWorkOrder.Status.SCHEDULED, PMWorkOrder.Status.IN_PROGRESS} else None} for item in work_orders],
         })
     # New resident UI sends the exact linked record it displayed. Legacy clients
     # remain scoped by the same authenticated active tenant, never by payload.

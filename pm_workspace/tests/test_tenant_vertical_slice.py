@@ -1501,6 +1501,7 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(response.status_code,200,response.data)
         account=response.data["account"]
         self.assertEqual(account["balance_scope"],"TENANT_ONLY")
+        self.assertIsNone(account["verified_next_rent_date"])
         self.assertEqual(account["amount_due"],"950.00")
         self.assertEqual(account["current_balance"],"950.00")
         self.assertEqual(account["last_payment_amount"],"100.00")
@@ -1521,3 +1522,40 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.workspace.save(update_fields=["is_active"])
         self.assertEqual(self.client.get("/api/v1/pm-hub/billing/my-account/").status_code,404)
         self.assertEqual(self.client.get("/api/v1/pm-hub/tenant-portal/communications/").status_code,404)
+
+    def test_resident_weekly_schedule_only_linked_and_confirmed(self):
+        self.tenant.user = self.tenant_user
+        self.tenant.status = PMTenant.Status.CONNECTED
+        self.tenant.save(update_fields=["user", "status"])
+        scheduled = timezone.now() + timedelta(days=2)
+        base = dict(workspace=self.workspace, property=self.property, unit=self.unit, category="GENERAL", description="Synthetic only")
+        linked = PMWorkOrder.objects.create(**base, tenant=self.tenant, title="Linked repair", status=PMWorkOrder.Status.SCHEDULED, scheduled_for=scheduled)
+        unscheduled = PMWorkOrder.objects.create(**base, tenant=self.tenant, title="Unconfirmed repair", status=PMWorkOrder.Status.NEW, scheduled_for=scheduled)
+        PMWorkOrder.objects.create(**base, title="Unrelated repair", status=PMWorkOrder.Status.SCHEDULED, scheduled_for=scheduled)
+        self.client.force_authenticate(self.tenant_user)
+        response = self.client.get("/api/v1/pm-hub/tenant-portal/communications/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["maintenance_schedule_verified"])
+        records = {r["id"]: r for r in response.data["maintenance"]}
+        self.assertEqual(set(records), {linked.id, unscheduled.id})
+        self.assertIsNotNone(records[linked.id]["scheduled_for"])
+        self.assertIsNone(records[unscheduled.id]["scheduled_for"])
+
+    def test_resident_weekly_rent_uses_explicit_verified_terms_not_default(self):
+        from pm_workspace.billing_views import _verified_resident_due_date
+        from pm_workspace.lease_billing_engine import normalize_setup, PACKET
+        lease = self.create_active_lease()
+        today = timezone.localdate()
+        lease.start_date = today.replace(day=1)
+        lease.end_date = today + timedelta(days=365)
+        lease.section8 = False
+        lease.save()
+        self.assertIsNone(_verified_resident_due_date(self.tenant, today))
+        config = normalize_setup({"active": True, "billing_start_date": str(lease.start_date), "due_day": 10, "source_note": "Verified signed lease monthly rent"}, lease)
+        packet = PMDocumentPacket.objects.create(workspace=self.workspace, tenant=self.tenant, lease=lease, packet_type=PACKET, template_name="Lease schedule", field_data=config)
+        due = _verified_resident_due_date(self.tenant, today)
+        self.assertIsNotNone(due)
+        self.assertTrue(due.endswith("-10"))
+        packet.field_data = {**config, "active": False}
+        packet.save(update_fields=["field_data"])
+        self.assertIsNone(_verified_resident_due_date(self.tenant, today))
