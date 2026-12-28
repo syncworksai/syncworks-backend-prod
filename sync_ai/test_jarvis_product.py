@@ -325,3 +325,115 @@ class PersonalMeteredChatTests(APITestCase):
             reply=self.client.post(self.url,{"message":"Hello","request_id":str(uuid.uuid4())},format="json")
             self.assertEqual(reply.status_code,503);self.assertIn("No provider request was sent",reply.data["detail"])
             provider.assert_not_called()
+
+
+class SydneyFounderOneShotPilotTests(APITestCase):
+    url="/api/v1/sync-ai/assistant/quick-chat/"
+    prompt="A customer reports a leaking sink. Outline the request-to-invoice workflow."
+
+    def setUp(self):
+        from django.utils import timezone
+        from hashlib import sha256
+        import uuid
+        self.owner=User.objects.create_user(username="founder",email="jacoblord7@outlook.com",email_verified=True)
+        self.other=User.objects.create_user(username="other",email="different@example.com",email_verified=True)
+        self.client.force_authenticate(self.owner)
+        self.expiry=int(timezone.now().timestamp())+600
+        self.env={
+            "SYNC_ASSISTANT_TEST_EMAILS":self.other.email,
+            "OPENAI_API_KEY":"synthetic-key","OPENAI_AI_ENABLED":"true",
+            "OPENAI_SYNC_MODEL":"unrelated-production-model",
+            "SYDNEY_PERSONAL_METER_ENABLED":"false","SYDNEY_PERSONAL_PILOT_ENABLED":"true",
+            "SYDNEY_PERSONAL_PILOT_TICKET":str(uuid.uuid4()),
+            "SYDNEY_PERSONAL_PILOT_PROMPT_SHA256":sha256(self.prompt.encode()).hexdigest(),
+            "SYDNEY_PERSONAL_PILOT_EXPIRES_UTC":str(self.expiry),
+            "SYDNEY_PERSONAL_RATE_VERIFIED":"true","SYDNEY_PERSONAL_PROVIDER_VERIFIED":"true","SYDNEY_PERSONAL_DATABASE_VERIFIED":"true",
+            "RENDER_EXTERNAL_HOSTNAME":"synthetic-service.onrender.com","SYDNEY_PERSONAL_RENDER_HOST":"synthetic-service.onrender.com",
+            "SYDNEY_PERSONAL_CANONICAL_API_HOST":"testserver",
+        }
+
+    def send(self, rid, *, message=None, path=None):
+        return self.client.post(path or self.url,{"message":message or self.prompt,"request_id":str(rid),"workspace":"personal"},format="json")
+
+    def test_exact_owner_approved_message_pinned_model_and_single_ticket(self):
+        from django.test import override_settings
+        from unittest.mock import patch
+        from feature_entitlements.models import PersonalAIBudget,PersonalAIRequest
+        from user_accounts.models import AuditLog
+        from sync_ai.personal_metered_chat import PILOT_ACTION,PILOT_MODEL
+        from sync_ai.service import SyncAIResult
+        import uuid
+        rid=uuid.uuid4()
+        with override_settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)),patch.dict("os.environ",self.env),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+            self.client.force_authenticate(self.other)
+            self.assertTrue(self.client.get(self.url).data["access"])
+            self.assertFalse(self.client.get(self.url).data["chat_ready"])
+            self.assertEqual(self.send(rid).status_code,503)
+            self.client.force_authenticate(self.owner)
+            self.assertTrue(self.client.get(self.url).data["chat_ready"])
+            self.assertEqual(self.send(rid,message="wrong prompt").status_code,409)
+            provider.assert_not_called()
+            provider.return_value=SyncAIResult("Confirm request and quote; invoice after work.",PILOT_MODEL,"mock",45,30,75)
+            done=self.send(rid)
+            self.assertEqual(done.status_code,200,done.data)
+            self.assertEqual(done.data["request_id"],str(rid))
+            self.assertEqual(done.data["personal_usage"]["remaining_cents"],0)
+            self.assertEqual(provider.call_args.kwargs["model_override"],PILOT_MODEL)
+            self.assertNotIn("recent_conversation",provider.call_args.kwargs["message"])
+            self.assertEqual(provider.call_args.kwargs["max_output_tokens"],700)
+            self.assertFalse(self.client.get(self.url).data["chat_ready"])
+            self.assertEqual(self.send(rid).status_code,200)
+            self.assertEqual(self.send(uuid.uuid4(),path="/api/v1/sync-ai/chat/").status_code,409)
+            self.assertEqual(provider.call_count,1)
+        self.assertEqual(AuditLog.objects.filter(actor=self.owner,action=PILOT_ACTION).count(),1)
+        self.assertEqual(PersonalAIRequest.objects.filter(user=self.owner).count(),1)
+        self.assertEqual(PersonalAIBudget.objects.get(user=self.owner).spent_cents,1)
+
+    def test_expiry_identity_and_mutually_exclusive_gate_fail_closed(self):
+        from django.test import override_settings
+        from unittest.mock import patch
+        from feature_entitlements.models import PersonalAIRequest
+        import uuid
+        with override_settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+            for env in (
+                {**self.env,"SYDNEY_PERSONAL_PILOT_ENABLED":"false"},
+                {**self.env,"SYDNEY_PERSONAL_METER_ENABLED":"true"},
+                {**self.env,"SYDNEY_PERSONAL_PILOT_EXPIRES_UTC":"0"},
+                {**self.env,"SYDNEY_PERSONAL_PILOT_EXPIRES_UTC":str(self.expiry+10000)},
+                {**self.env,"SYDNEY_PERSONAL_PILOT_PROMPT_SHA256":"bad"},
+                {**self.env,"SYDNEY_PERSONAL_CANONICAL_API_HOST":"wrong.example"},
+            ):
+                with patch.dict("os.environ",env):
+                    self.assertFalse(self.client.get(self.url).data["chat_ready"])
+                    self.assertEqual(self.send(uuid.uuid4()).status_code,503)
+            with patch.dict("os.environ",self.env),override_settings(FREELANCE_PILOT_USER_ID=str(self.other.pk)):
+                self.assertEqual(self.send(uuid.uuid4()).status_code,503)
+            self.owner.email_verified=False
+            self.owner.save(update_fields=["email_verified"])
+            self.client.force_authenticate(self.owner)
+            with patch.dict("os.environ",self.env):
+                self.assertEqual(self.send(uuid.uuid4()).status_code,503)
+            provider.assert_not_called()
+        self.assertFalse(PersonalAIRequest.objects.exists())
+
+    def test_ambiguous_provider_response_consumes_ticket_across_months_no_retry(self):
+        from django.test import override_settings
+        from unittest.mock import patch
+        from datetime import datetime,timezone as dt_timezone
+        from feature_entitlements.models import PersonalAIBudget,PersonalAIRequest
+        import uuid
+        rid=uuid.uuid4()
+        before=datetime(2026,12,31,23,59,tzinfo=dt_timezone.utc)
+        after=datetime(2027,1,1,0,1,tzinfo=dt_timezone.utc)
+        env={**self.env,"SYDNEY_PERSONAL_PILOT_EXPIRES_UTC":str(int(before.timestamp())+600)}
+        with override_settings(FREELANCE_PILOT_USER_ID=str(self.owner.pk)),patch.dict("os.environ",env),patch("sync_ai.personal_metered_chat.create_sync_response",side_effect=TimeoutError) as provider:
+            with patch("sync_ai.personal_metered_chat.timezone.now",return_value=before):
+                self.assertEqual(self.send(rid).status_code,503)
+            with patch("sync_ai.personal_metered_chat.timezone.now",return_value=after):
+                self.assertFalse(self.client.get(self.url).data["chat_ready"])
+                self.assertEqual(self.send(rid).status_code,409)
+                self.assertEqual(self.send(uuid.uuid4()).status_code,409)
+            self.assertEqual(provider.call_count,1)
+        self.assertEqual(PersonalAIRequest.objects.get(user=self.owner).state,"UNCERTAIN")
+        self.assertEqual(PersonalAIBudget.objects.get(user=self.owner).reserved_cents,1)
+        self.assertEqual(PersonalAIBudget.objects.count(),1)
