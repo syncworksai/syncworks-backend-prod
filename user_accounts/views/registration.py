@@ -414,6 +414,7 @@ class VerifiedRegisterAPIView(APIView):
             {
                 "token": result["token"],
                 "welcome_email":welcome_status(result["user"]),
+                "prepared_invite_claimed":result.get("prepared_invite_claimed",False),
                 "user": UserMeSerializer(
                     result["user"]
                 ).data,
@@ -436,3 +437,21 @@ class SignupAlertPreferenceAPIView(APIView):
         if type(enabled) is not bool:return Response({"detail":"Choose enabled or disabled."},status=400)
         record_signup_alert(request.user,enabled)
         return Response(signup_alert_status(request.user),headers={"Cache-Control":"private, no-store"})
+
+
+class PreparedBusinessInviteResolveAPIView(APIView):
+    authentication_classes=[]
+    permission_classes=[AllowAny]
+    def post(self,request):
+        from user_accounts.services.prepared_business_invites import resolve_invite
+        token=request.data.get("token");email=request.data.get("email");proof=request.data.get("registration_proof")
+        if not all(isinstance(v,str) and v for v in (token,email,proof)) or len(email)>254 or len(proof)>2000:
+            return Response({"detail":"Prepared business link is unavailable. Continue with standard signup."},status=400)
+        return Response(resolve_invite(token=token,email=email,proof=proof,consent=request.data.get("consent")),headers={"Cache-Control":"private, no-store"})
+
+class PreparedBusinessPrefillAPIView(APIView):
+    permission_classes=[IsAuthenticated]
+    def get(self,request):
+        from user_accounts.services.prepared_business_invites import claimed_prefill
+        details=claimed_prefill(request.user)
+        return Response({"prefill":details},headers={"Cache-Control":"private, no-store"})

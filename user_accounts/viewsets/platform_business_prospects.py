@@ -44,13 +44,13 @@ def _reconcile_signup(prospect):
     if prospect.linked_business_id or not prospect.email:
         return
     candidates = list(
-        Business.objects.filter(owner__email__iexact=prospect.email)
+        Business.objects.filter(owner__email__iexact=prospect.email,owner__email_verified=True)
         .order_by("-created_at")[:10]
     )
     if not candidates:
         return
     same_name = [b for b in candidates if b.name.strip().casefold() == prospect.company_name.strip().casefold()]
-    match = same_name[0] if len(same_name) == 1 else candidates[0] if len(candidates) == 1 else None
+    match = same_name[0] if len(same_name) == 1 else None
     if match is None:
         return  # Never guess when a contact controls several companies.
     prospect.linked_business = match
@@ -217,6 +217,18 @@ class PlatformBusinessProspectViewSet(viewsets.ModelViewSet):
             "invited_to_signup_pct": round(invited_registered * 100 / invited, 1) if invited else 0,
             "note": "Won is a manually confirmed sales stage. Signed up is verified by matching a registered owner's email; Stripe payment activation is not inferred.",
         })
+
+    @action(detail=True,methods=["post"],url_path="prepare-secure-link")
+    def prepare_secure_link(self,request,pk=None):
+        from user_accounts.services.prepared_business_invites import prepare_invite
+        if request.data.get("confirm_prepare") is not True:return Response({"detail":"Confirm you want to prepare a recipient-bound link."},status=400)
+        return Response(prepare_invite(founder=request.user,prospect_id=pk,expected_email=request.data.get("expected_email")),headers={"Cache-Control":"private, no-store"})
+
+    @action(detail=True,methods=["post"],url_path="revoke-secure-link")
+    def revoke_secure_link(self,request,pk=None):
+        from user_accounts.services.prepared_business_invites import revoke_invite
+        if request.data.get("confirm_revoke") is not True:return Response({"detail":"Confirm link revocation."},status=400)
+        return Response(revoke_invite(founder=request.user,prospect_id=pk),headers={"Cache-Control":"private, no-store"})
 
     @action(detail=True, methods=["post"], url_path="send-invite")
     def send_invite(self, request, pk=None):

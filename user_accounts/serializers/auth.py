@@ -129,6 +129,9 @@ class RegisterSerializer(serializers.ModelSerializer):
         allow_blank=True,
     )
 
+    prepared_invite_token=serializers.CharField(write_only=True,required=False,allow_blank=True,max_length=64)
+    prepared_invite_consent=serializers.BooleanField(write_only=True,required=False,default=False)
+
     affiliate_code = serializers.CharField(
         write_only=True,
         required=False,
@@ -160,6 +163,8 @@ class RegisterSerializer(serializers.ModelSerializer):
             "first_name",
             "last_name",
             "registration_proof",
+            "prepared_invite_token",
+            "prepared_invite_consent",
             "affiliate_code",
             "promo_code",
             "registration_source",
@@ -229,6 +234,9 @@ class RegisterSerializer(serializers.ModelSerializer):
                 )
             )
 
+        if attrs.get("prepared_invite_token") and (bypassed or attrs.get("prepared_invite_consent") is not True):
+            raise serializers.ValidationError({"prepared_invite_token":"Use verified intended email and confirm prepared details, or continue without the link."})
+
         affiliate_code = normalize_affiliate_code(
             attrs.get("affiliate_code", "")
         )
@@ -283,6 +291,9 @@ class RegisterSerializer(serializers.ModelSerializer):
         password = validated_data.pop("password")
         validated_data.pop("confirm_password", None)
         validated_data.pop("registration_proof", None)
+        prepared_token=validated_data.pop("prepared_invite_token","")
+        prepared_consent=validated_data.pop("prepared_invite_consent",False)
+        prepared_claimed=False
 
         affiliate_code = validated_data.pop(
             "affiliate_code",
@@ -429,6 +440,9 @@ class RegisterSerializer(serializers.ModelSerializer):
             challenge.save(
                 update_fields=["consumed_at"]
             )
+            if prepared_token:
+                from user_accounts.services.prepared_business_invites import claim_invite
+                prepared_claimed=claim_invite(token=prepared_token,user=user,challenge=challenge,consent=prepared_consent)
             from user_accounts.services.registration_mail import queue_registration_mail
             queue_registration_mail(user,challenge)
 
@@ -439,6 +453,7 @@ class RegisterSerializer(serializers.ModelSerializer):
         return {
             "user": user,
             "token": token.key,
+            "prepared_invite_claimed":prepared_claimed,
         }
 
 
