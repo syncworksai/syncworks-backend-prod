@@ -13,10 +13,15 @@ from user_accounts.models.personal_finance import (
 
 
 class FinanceConnectionSerializer(serializers.ModelSerializer):
+    last_error = serializers.SerializerMethodField()
+
+    def get_last_error(self, obj):
+        return "Bank connection needs attention." if obj.status == FinanceConnection.Status.NEEDS_ATTENTION else ""
+
     class Meta:
         model = FinanceConnection
-        exclude = ["encrypted_access_token"]
-        read_only_fields = ["user", "provider_item_id", "cursor", "last_synced_at", "last_error", "created_at", "updated_at"]
+        fields = ["id", "provider", "institution_name", "institution_id", "status", "last_synced_at", "last_error", "created_at", "updated_at"]
+        read_only_fields = fields
 
 
 class FinanceAccountSerializer(serializers.ModelSerializer):
