@@ -1,0 +1,66 @@
+name: Promotion management and redemption security
+on:
+  pull_request:
+    paths:
+      - 'user_accounts/viewsets/promo.py'
+      - 'user_accounts/viewsets/auth.py'
+      - 'user_accounts/serializers/promo.py'
+      - 'user_accounts/models/promo.py'
+      - 'user_accounts/tests/test_promo_authorization.py'
+      - '.github/workflows/promotion-security-ci.yml'
+  workflow_dispatch:
+jobs:
+  permissions-sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DB_ENGINE: sqlite
+      DJANGO_DEBUG: 'true'
+      DJANGO_SECRET_KEY: synthetic-promotion-only
+      DJANGO_SETTINGS_MODULE: syncworksv7.settings_pm
+      EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py test user_accounts.tests.test_promo_authorization user_accounts.tests.test_auth --verbosity 2
+  capped-promotion-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: syncworks_test
+          POSTGRES_USER: syncworks
+          POSTGRES_PASSWORD: local-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U syncworks -d syncworks_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DJANGO_DEBUG: '1'
+      DJANGO_SECRET_KEY: synthetic-promotion-postgres
+      DB_ENGINE: postgres
+      POSTGRES_DB: syncworks_test
+      POSTGRES_USER: syncworks
+      POSTGRES_PASSWORD: local-test-only
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: '5432'
+      EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Verify owner authorization, transaction rollback and concurrent cap
+        run: python manage.py test user_accounts.tests.test_promo_authorization --noinput -v 2

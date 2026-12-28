@@ -3,6 +3,7 @@ from __future__ import annotations
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.utils import timezone
+from django.db import transaction
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -113,8 +114,8 @@ def _grant_user_private_access(
     prof = _get_or_create_user_billing_profile(user)
     prof.grant_beta_access(
         code=code,
-        billing_exempt=billing_exempt,
-        subscriptions_waived=subscriptions_waived,
+        billing_exempt=billing_exempt or prof.beta_billing_exempt,
+        subscriptions_waived=subscriptions_waived or prof.beta_subscriptions_waived,
     )
     prof.save(
         update_fields=[
@@ -259,102 +260,103 @@ class UpgradeToSboAPIView(APIView):
 
 
 class UpgradeToSboPromoAPIView(APIView):
-    """
-    POST /auth/upgrade-to-sbo-promo/
-    Body: { "code": "XXXX" }
+    """Apply private access only after validating an explicit owner/business.
 
-    SBO-only private access flow:
-      - If NO business_id is explicitly present in request body:
-          grant user-level SBO access only
-      - If business_id IS explicitly present in request body:
-          also apply waiver to that specific business
+    The historical no-business access flow remains for unlimited codes. A
+    capped code requires a business so its redemption has an auditable slot.
     """
-
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, *args, **kwargs):
+        if not request.user.is_active:
+            return Response({"detail":"Account is inactive."},status=status.HTTP_403_FORBIDDEN)
         if not _promo_upgrade_enabled():
             return Response({"detail": "Promo upgrade is disabled."}, status=status.HTTP_403_FORBIDDEN)
 
-        code = str((request.data or {}).get("code", "")).strip()
+        data = request.data or {}
+        if not isinstance(data, dict):
+            return Response({"detail": "Invalid promo request."}, status=status.HTTP_400_BAD_REQUEST)
+        raw_code = data.get("code", "")
+        code = raw_code.strip() if isinstance(raw_code, str) else ""
         if not code:
             return Response({"detail": "Promo code is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        promo = PromoCode.objects.filter(code__iexact=code).first()
+        # Explicit body selection only; never infer from the client's active
+        # business header or treat a malformed ID as a user-only redemption.
+        business = None
+        if "business_id" in data:
+            raw_id = data.get("business_id")
+            id_text = str(raw_id)
+            if isinstance(raw_id, bool) or not id_text.isascii() or not id_text.isdigit() or len(id_text) > 19 or not (0 < int(id_text) <= 9223372036854775807):
+                return Response({"detail": "A valid business ID is required."}, status=status.HTTP_400_BAD_REQUEST)
+            business = Business.objects.select_for_update().filter(id=int(id_text)).first()
+            if not business:
+                return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
+            if business.owner_id != request.user.id:
+                return Response({"detail": "Only the business owner may redeem its access code."}, status=status.HTTP_403_FORBIDDEN)
+
+        # Row lock covers eligibility, redemption creation and cap increment.
+        # Multiple requests for different businesses using the same final slot
+        # cannot both pass this check on PostgreSQL.
+        matches = list(PromoCode.objects.select_for_update().filter(code__iexact=code)[:2])
+        if len(matches)>1:
+            return Response({"detail": "Promo code is unavailable."}, status=status.HTTP_400_BAD_REQUEST)
+        promo = matches[0] if matches else None
         billing_exempt = False
         subscriptions_waived = False
-
+        already = None
         if promo:
-            if not promo.is_valid_now():
+            if business:
+                already = PromoRedemption.objects.filter(promo=promo, business=business).first()
+            if not promo.is_active or (promo.expires_at and timezone.now() > promo.expires_at):
                 return Response({"detail": "Promo code is expired or inactive."}, status=status.HTTP_400_BAD_REQUEST)
-            billing_exempt = bool(getattr(promo, "billing_exempt", False))
-            subscriptions_waived = bool(getattr(promo, "waive_subscriptions", False))
+            if already:
+                # Idempotent repeat: do not increase the cap or reapply altered
+                # promotion terms, and do not transfer another user's grant.
+                if already.user_id != request.user.id:
+                    return Response({"detail": "This business already redeemed the code."}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({
+                    "detail": "Private access code already applied.",
+                    "business_id": business.id,
+                    "billing_exempt": _is_billing_exempt_now(business),
+                    "subscriptions_exempt": _is_subscriptions_exempt_now(business),
+                    "role": BusinessMember.objects.filter(business=business,user=request.user,is_active=True).values_list("role",flat=True).first(),
+                    "user": UserMeSerializer(request.user).data,
+                }, status=status.HTTP_200_OK)
+            if promo.max_redemptions is not None:
+                if business is None:
+                    return Response({"detail": "Create and select your business before applying this limited code."}, status=status.HTTP_400_BAD_REQUEST)
+                if promo.redemption_count >= promo.max_redemptions:
+                    return Response({"detail": "Promo code redemption limit reached."}, status=status.HTTP_400_BAD_REQUEST)
+            billing_exempt = bool(promo.billing_exempt)
+            subscriptions_waived = bool(promo.waive_subscriptions)
         else:
             if code != _legacy_promo_code():
                 return Response({"detail": "Invalid promo code."}, status=status.HTTP_400_BAD_REQUEST)
-            billing_exempt = False
             subscriptions_waived = True
 
-        _grant_user_private_access(
-            user=request.user,
-            code=code,
-            billing_exempt=billing_exempt,
-            subscriptions_waived=subscriptions_waived,
-        )
+        # No access or billing state changes occur until all checks pass.
+        # Lock/reload this user before modifying role or linked billing profile.
+        user = User.objects.select_for_update().get(pk=request.user.pk)
+        _grant_user_private_access(user=user, code=code, billing_exempt=billing_exempt, subscriptions_waived=subscriptions_waived)
+        if business is None:
+            return Response({
+                "detail": "Private access code applied. You can now create your business.",
+                "needs_business_setup": True,
+                "billing_exempt": billing_exempt,
+                "subscriptions_exempt": subscriptions_waived,
+                "user": UserMeSerializer(user).data,
+            }, status=status.HTTP_200_OK)
 
-        # IMPORTANT:
-        # Ignore auto-attached X-Business-Id headers from the shared API client.
-        # Only use business_id if it was EXPLICITLY sent in the request body.
-        body_business_id = None
-        if isinstance(request.data, dict):
-            raw_body_business_id = request.data.get("business_id")
-            if raw_body_business_id not in (None, "", 0, "0"):
-                try:
-                    body_business_id = int(str(raw_body_business_id).strip())
-                except Exception:
-                    body_business_id = None
-
-        if not body_business_id:
-            return Response(
-                {
-                    "detail": "Private access code applied ✅ You can now create your business.",
-                    "needs_business_setup": True,
-                    "billing_exempt": billing_exempt,
-                    "subscriptions_exempt": subscriptions_waived,
-                    "user": UserMeSerializer(request.user).data,
-                },
-                status=status.HTTP_200_OK,
-            )
-
-        business = Business.objects.filter(id=body_business_id).first()
-        if not business:
-            return Response({"detail": "Business not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        membership = BusinessMember.objects.filter(business=business, user=request.user, is_active=True).first()
-        is_owner = business.owner_id == request.user.id
-
-        if not (_is_platform_admin(request.user) or is_owner or membership):
-            return Response({"detail": "You do not have access to this business."}, status=status.HTTP_403_FORBIDDEN)
-
-        _apply_private_access_to_business(
-            business=business,
-            user=request.user,
-            code=code,
-            billing_exempt=billing_exempt,
-            subscriptions_waived=subscriptions_waived,
-            promo=promo,
-        )
-
-        membership = _ensure_owner_membership_and_upgrade_user(request.user, business)
-
-        return Response(
-            {
-                "detail": "Private access code applied — SBO unlocked ✅",
-                "business_id": business.id,
-                "billing_exempt": _is_billing_exempt_now(business),
-                "subscriptions_exempt": _is_subscriptions_exempt_now(business),
-                "role": getattr(membership, "role", None),
-                "user": UserMeSerializer(request.user).data,
-            },
-            status=status.HTTP_200_OK,
-        )
+        _apply_private_access_to_business(business=business, user=user, code=code,
+            billing_exempt=billing_exempt, subscriptions_waived=subscriptions_waived, promo=promo)
+        membership = _ensure_owner_membership_and_upgrade_user(user, business)
+        return Response({
+            "detail": "Private access code applied — SBO unlocked.",
+            "business_id": business.id,
+            "billing_exempt": _is_billing_exempt_now(business),
+            "subscriptions_exempt": _is_subscriptions_exempt_now(business),
+            "role": getattr(membership, "role", None),
+            "user": UserMeSerializer(user).data,
+        }, status=status.HTTP_200_OK)
