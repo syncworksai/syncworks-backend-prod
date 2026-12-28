@@ -1241,3 +1241,66 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(duplicate.status_code,400,duplicate.data)
         self.assertIn("already has a rent charge",str(duplicate.data))
         self.assertEqual(PMLedgerEntry.objects.filter(tenant=self.tenant).count(),1)
+
+    def test_historical_fee_preview_uses_actual_receipt_not_reversed_provisional_credit(self):
+        from datetime import date
+        from pm_workspace.ledger_audit_views import _historical_provisional_pairs, _allocation
+        from copy import copy
+        self.client.force_authenticate(self.owner)
+        for month in (3, 4, 5, 6, 7):
+            PMLedgerEntry.objects.create(workspace=self.workspace, tenant=self.tenant,
+                entry_date=date(2026,month,1), entry_type="CHARGE", category="RENT_TENANT",
+                amount=Decimal("1407.00"), created_by=self.owner)
+        # Synthetic owner-reported placeholder, then native atomic correction.
+        original = PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date=date(2026,3,1), entry_type="CREDIT", category="RENT_TENANT",
+            amount=Decimal("2706.00"),reference="OWNER-REPORTED-RENT-ADJUSTMENT-2026-03",created_by=self.owner)
+        corrected = self.client.post(f"/api/v1/pm-hub/ledger/{original.id}/correct/",
+            {"correction_date":"2026-12-25","reason":"Synthetic verified receipt replaces provisional owner credit",
+             "replacement":{"entry_date":"2026-03-01","entry_type":"PAYMENT","amount":"2706.00",
+                "category":"RENT_TENANT","payment_method":"OTHER"}}, format="json", **self.owner_headers())
+        self.assertEqual(corrected.status_code,200,corrected.data)
+        reversal = PMLedgerEntry.objects.get(reference=f"REVERSAL-{original.id}",tenant=self.tenant)
+        replacement = PMLedgerEntry.objects.get(reference__startswith=f"CORRECTION-{original.id}-",tenant=self.tenant)
+        housing = PMLedgerEntry.objects.create(workspace=self.workspace, tenant=self.tenant,
+            entry_date=date(2026,5,1),entry_type="CHARGE",category="RENT_HOUSING",amount=Decimal("78.00"),created_by=self.owner)
+        PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+            entry_date=date(2026,5,2),entry_type="PAYMENT",category="RENT_HOUSING",
+            payment_method="HOUSING_AUTHORITY",amount=Decimal("78.00"),created_by=self.owner)
+        for month in (5,6,7):
+            PMLedgerEntry.objects.create(workspace=self.workspace,tenant=self.tenant,
+                entry_date=date(2026,month,6),entry_type="CHARGE",category="LATE_FEE",
+                amount=Decimal("50.00"),reference=f"VERIFIED-LATE-{self.tenant.id}-2026-{month:02d}-AFTER_5TH",created_by=self.owner)
+        rows=list(self.tenant.ledger_entries.all())
+        cutoff=date(2026,5,10)
+        self.assertEqual(_historical_provisional_pairs(rows,cutoff),{original.id,reversal.id})
+        self.assertEqual(_historical_provisional_pairs(rows,None),set())
+        preview=_allocation(rows,cutoff=cutoff)
+        self.assertNotIn(original.id,{p["source_id"] for p in preview["allocations"]})
+        self.assertIn(replacement.id,{p["source_id"] for p in preview["allocations"]})
+        self.assertEqual(next(x["remaining"] for x in preview["obligations"] if x["id"]==housing.id),Decimal("0"))
+        before=list(self.tenant.ledger_entries.order_by("id").values())
+        for month in (5,6,7):
+            response=self.client.post(f"/api/v1/pm-hub/billing/tenants/{self.tenant.id}/verified-late-fee/",
+              {"month":f"2026-{month:02d}","stage":"AFTER_10TH","amount":"50.00","due_day":1,
+               "source_note":"Synthetic signed lease and dated receipt review"},format="json",**self.owner_headers())
+            self.assertEqual(response.status_code,200,response.data)
+            self.assertEqual(response.data["unpaid_tenant_rent_at_grace"],"1407.00")
+            self.assertTrue(response.data["eligible_for_review"])
+            self.assertFalse(response.data["applied"])
+        self.assertEqual(before,list(self.tenant.ledger_entries.order_by("id").values()))
+        # Exact original/reversal/replacement identity and atomic timestamp are
+        # mandatory. Unmatched, ambiguous, malformed, foreign or ordinary
+        # reversals never receive the special historical treatment.
+        for target, field, value in [
+            (original,"reference","ORDINARY-CREDIT"),(reversal,"reference","REVERSAL-other"),
+            (reversal,"workspace_id",self.workspace.id+100),(reversal,"tenant_id",self.tenant.id+100),
+            (reversal,"category","RENT_HOUSING"),(reversal,"amount",Decimal("1")),
+            (replacement,"entry_date",date(2026,3,2)),(replacement,"payment_method","HOUSING_AUTHORITY"),
+            (replacement,"created_by_id",None),(replacement,"lease_id",999),
+            (replacement,"reference",f"CORRECTION-{original.id}-20260101000000000000"),
+        ]:
+            changed=copy(target);setattr(changed,field,value)
+            self.assertEqual(_historical_provisional_pairs([changed if row.id==target.id else row for row in rows],cutoff),set(),field)
+        self.assertEqual(_historical_provisional_pairs([row for row in rows if row.id!=replacement.id],cutoff),set())
+        self.assertEqual(_historical_provisional_pairs(rows+[copy(reversal)],cutoff),set())

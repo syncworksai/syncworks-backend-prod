@@ -5,7 +5,7 @@ PAYMENTs. Only receipts actually entered as payments can reduce tenant balances.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone as datetime_timezone
 from decimal import Decimal, InvalidOperation
 import calendar
 import re
@@ -44,12 +44,63 @@ def _bucket(entry):
     return "HOUSING" if entry.category == "RENT_HOUSING" or entry.payment_method == PMLedgerEntry.Method.HOUSING_AUTHORITY else "TENANT"
 
 
+def _historical_provisional_pairs(rows, cutoff):
+    """Ignore only a fully documented noncash placeholder and its exact reversal.
+
+    The native correction endpoint creates a linked REVERSAL and CORRECTION in
+    one transaction. A later posting date for the reversal must not make the
+    placeholder look like a second receipt at a historical deadline. Preserve
+    the actual replacement PAYMENT and every unmatched/ambiguous entry.
+    """
+    if cutoff is None:
+        return set()
+    removed = set()
+    for original in rows:
+        if (original.entry_type != PMLedgerEntry.EntryType.CREDIT
+                or original.category not in ("RENT", "RENT_TENANT")
+                or original.reference != f"OWNER-REPORTED-RENT-ADJUSTMENT-{original.entry_date:%Y-%m}"
+                or original.payment_method not in ("", None)
+                or original.entry_date > cutoff or not original.created_by_id):
+            continue
+        reversals = [row for row in rows if row.reference == f"REVERSAL-{original.id}"]
+        replacements = [row for row in rows if re.fullmatch(rf"CORRECTION-{original.id}-[0-9]{{20}}", row.reference or "")]
+        if len(reversals) != 1 or len(replacements) != 1:
+            continue
+        reversal, replacement = reversals[0], replacements[0]
+        identity = lambda row: (row.workspace_id, row.tenant_id, row.lease_id, row.category, row.amount, row.created_by_id)
+        if (identity(reversal) != identity(original) or identity(replacement) != identity(original)
+                or reversal.entry_type != PMLedgerEntry.EntryType.CHARGE
+                or reversal.payment_method not in ("", None)
+                or reversal.entry_date < original.entry_date
+                or replacement.entry_type != PMLedgerEntry.EntryType.PAYMENT
+                or replacement.entry_date != original.entry_date
+                or replacement.payment_method not in PMLedgerEntry.Method.values
+                or replacement.payment_method == PMLedgerEntry.Method.HOUSING_AUTHORITY):
+            continue
+        # Explicit correction references alone are not sufficient: require native
+        # timestamp format and adjacent creation receipts from the same actor.
+        try:
+            token = replacement.reference.rsplit("-", 1)[1]
+            recorded_at = datetime.strptime(token, "%Y%m%d%H%M%S%f").replace(tzinfo=datetime_timezone.utc)
+            if not (original.created_at <= reversal.created_at <= replacement.created_at
+                    and timedelta(0) <= replacement.created_at - reversal.created_at <= timedelta(seconds=5)
+                    and abs(replacement.created_at - recorded_at) <= timedelta(seconds=1)):
+                continue
+        except (TypeError, ValueError):
+            continue
+        removed.update((original.id, reversal.id))
+    return removed
+
+
 def _allocation(rows, cutoff=None):
     """Reconstruct allocation, oldest eligible charge first, separated by payer.
 
     Reconciliation credits reverse the indicated rent period. They do not
     accidentally extinguish an older charge unrelated to the correction.
     """
+    rows = list(rows)
+    excluded = _historical_provisional_pairs(rows, cutoff)
+    rows = [row for row in rows if row.id not in excluded]
     obligations = []
     receipts = []
     for row in rows:
