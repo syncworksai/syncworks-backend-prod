@@ -308,3 +308,20 @@ class PersonalMeteredChatTests(APITestCase):
         self.assertEqual(PersonalAIBudget.objects.get(user=self.owner,period="2026-12").spent_cents,1)
         self.assertEqual(PersonalAIBudget.objects.get(user=self.owner,period="2027-01").reserved_cents,1)
         self.assertEqual(PersonalAIRequest.objects.get(pk=pending.pk).state,"UNCERTAIN")
+
+    def test_missing_meter_storage_fails_closed_without_blocking_quick_tasks(self):
+        from django.db import OperationalError
+        from unittest.mock import patch
+        import uuid
+        with patch.dict("os.environ",self.env),patch("sync_ai.personal_metered_chat.PersonalAIRequest.objects.filter",side_effect=OperationalError("synthetic missing table")),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+            response=self.client.get(self.url)
+            self.assertEqual(response.status_code,200)
+            self.assertFalse(response.data["chat_ready"]);self.assertFalse(response.data["meter_ready"])
+            self.assertTrue(response.data["quick_tasks_ready"]);self.assertEqual(response.data["reason"],"PERSONAL_METER_STORAGE_UNAVAILABLE")
+            quick=self.client.post(self.url,{"message":"What’s today’s tasks?","time_zone":"UTC"},format="json")
+            self.assertEqual(quick.status_code,200);self.assertEqual(quick.data["reply_kind"],"QUICK_TASKS")
+            provider.assert_not_called()
+        with patch.dict("os.environ",self.env),patch("sync_ai.personal_metered_chat.reserve",side_effect=OperationalError("synthetic missing table")),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+            reply=self.client.post(self.url,{"message":"Hello","request_id":str(uuid.uuid4())},format="json")
+            self.assertEqual(reply.status_code,503);self.assertIn("No provider request was sent",reply.data["detail"])
+            provider.assert_not_called()

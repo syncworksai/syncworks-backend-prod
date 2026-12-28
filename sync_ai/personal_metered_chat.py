@@ -1,19 +1,21 @@
 """Fail-closed Sydney personal text. Internal provider cost only, no charge/top-up."""
 import hashlib
 import json
+import logging
 import os
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta, timezone as utc
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 from rest_framework.response import Response
 from feature_entitlements.models import PersonalAIBudget, PersonalAIRequest
 from .sydney_bubble_access import has_sydney_bubble_access
 from .service import ai_enabled,configured_model,create_sync_response
 
+logger=logging.getLogger(__name__)
 PLAN_USAGE_CEILING_CENTS=2000  # approved monthly ceiling; never a customer charge
 INPUT_TOKEN_LIMIT=16000
 OUTPUT_TOKEN_LIMIT=700
@@ -62,13 +64,17 @@ def usage_data(budget,cfg):
 
 def status_for(request,access):
     if not access:return {"chat_ready":False,"meter_ready":False}
-    recent=list(PersonalAIRequest.objects.filter(user=request.user,state="COMPLETE").order_by("-completed_at","-id").values("request_id","question","answer","completed_at")[:6])
-    recent.reverse()
-    cfg=config_for(request)
-    if not cfg:return {"chat_ready":False,"meter_ready":False,"recent_text_turns":recent}
-    budget=PersonalAIBudget.objects.filter(user=request.user,period=period_at(timezone.now())).first()
-    usage=usage_data(budget,cfg)
-    return {"chat_ready":usage["remaining_cents"]>=cost_cents(INPUT_TOKEN_LIMIT,OUTPUT_TOKEN_LIMIT,cfg.input_rate,cfg.output_rate),"meter_ready":True,"personal_usage":usage,"recent_text_turns":recent}
+    try:
+        recent=list(PersonalAIRequest.objects.filter(user=request.user,state="COMPLETE").order_by("-completed_at","-id").values("request_id","question","answer","completed_at")[:6])
+        recent.reverse()
+        cfg=config_for(request)
+        if not cfg:return {"chat_ready":False,"meter_ready":False,"recent_text_turns":recent}
+        budget=PersonalAIBudget.objects.filter(user=request.user,period=period_at(timezone.now())).first()
+        usage=usage_data(budget,cfg)
+        return {"chat_ready":usage["remaining_cents"]>=cost_cents(INPUT_TOKEN_LIMIT,OUTPUT_TOKEN_LIMIT,cfg.input_rate,cfg.output_rate),"meter_ready":True,"personal_usage":usage,"recent_text_turns":recent}
+    except DatabaseError as exc:
+        logger.warning("Personal AI status storage unavailable (%s)",type(exc).__name__)
+        return {"chat_ready":False,"meter_ready":False,"meter_error":"PERSONAL_METER_STORAGE_UNAVAILABLE","recent_text_turns":[]}
 
 def prompt_for(user,message):
     history=[]
@@ -131,11 +137,20 @@ def metered_chat_response(request,message):
     except (ValueError,TypeError,AttributeError):return Response({"detail":"A unique request ID is required."},status=400,headers=headers)
     try:row,prompt=reserve(request.user,rid,message,cfg)
     except MeterBlocked as exc:return Response({"detail":str(exc)},status=409,headers=headers)
+    except DatabaseError as exc:
+        logger.warning("Personal AI reservation storage unavailable (%s)",type(exc).__name__)
+        return Response({"detail":"Personal usage storage unavailable. No provider request was sent."},status=503,headers=headers)
     if prompt is not None:
         try:
             result=create_sync_response(user_id=request.user.pk,message=prompt,instructions=INSTRUCTIONS,metadata={"feature":"sydney_personal_text","scope":"personal"},max_output_tokens=OUTPUT_TOKEN_LIMIT,timeout_seconds=30)
         except Exception:result=None
-        row=finish(row,result,message)
+        try:row=finish(row,result,message)
+        except DatabaseError as exc:
+            logger.warning("Personal AI receipt storage unavailable (%s)",type(exc).__name__)
+            return Response({"detail":"Reply receipt unavailable. No automatic retry; reservation remains held."},status=503,headers=headers)
         if row is None:return Response({"detail":"Reply could not be verified. The reservation is held to prevent duplicate charges; no automatic retry."},status=503,headers=headers)
-    budget=PersonalAIBudget.objects.filter(user=request.user,period=period_at(timezone.now())).first()
+    try:budget=PersonalAIBudget.objects.filter(user=request.user,period=period_at(timezone.now())).first()
+    except DatabaseError as exc:
+        logger.warning("Personal AI usage read unavailable (%s)",type(exc).__name__)
+        return Response({"detail":"Usage receipt unavailable. Retry the same request ID only."},status=503,headers=headers)
     return Response({"message":row.answer,"user_id":request.user.pk,"reply_kind":"METERED_PERSONAL","workspace":"personal","model":row.model,"request_id":str(row.request_id),"completed_at":row.completed_at,"personal_usage":usage_data(budget,cfg)},headers=headers)

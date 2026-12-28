@@ -48,7 +48,7 @@ class UserSydneyQuickChatView(APIView):
         provider_ready=bool(ai_enabled() and (os.getenv("OPENAI_API_KEY") or "").strip())
         from .personal_metered_chat import status_for
         meter=status_for(request,access)
-        reason="SYDNEY_ACCESS_REQUIRED" if not access else ("READY" if meter["chat_ready"] else ("PERSONAL_USAGE_LIMIT" if meter["meter_ready"] else "PERSONAL_USAGE_METERING_NOT_READY"))
+        reason="SYDNEY_ACCESS_REQUIRED" if not access else ("READY" if meter["chat_ready"] else (meter.get("meter_error") or ("PERSONAL_USAGE_LIMIT" if meter["meter_ready"] else "PERSONAL_USAGE_METERING_NOT_READY")))
         return Response({"user_id":request.user.pk,"access":access,"provider_ready":provider_ready if access else False,
             "history_available":bool(access and founder_authorized(request.user)), "quick_tasks_ready":access,"reason":reason,**meter},headers={"Cache-Control":"private, no-store"})
 
