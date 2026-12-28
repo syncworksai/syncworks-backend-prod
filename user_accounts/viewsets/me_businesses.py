@@ -7,7 +7,9 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from user_accounts.models import Business, BusinessMember
+from user_accounts.models import Business, BusinessMember, AuditLog
+from user_accounts.models.platform_billing import PlatformBillingProfile
+from user_accounts.models.user_classification import PlatformBusinessOutreachClassification
 from user_accounts.models.promo import PromoCode, PromoRedemption
 from user_accounts.models.user_billing import UserBillingProfile
 from user_accounts.serializers.business import BusinessSerializer
@@ -91,6 +93,7 @@ class MeBusinessesViewSet(viewsets.ViewSet):
             "business_name": getattr(b, "name", f"Business {b.id}"),
             "role": getattr(m, "role", "") or "",
             "is_owner": bool(getattr(m, "is_owner", False)),
+            "workspace_hidden": bool(m.workspace_hidden and b.owner_id == request.user.id),
             "can_assign_tickets": bool(getattr(m, "can_assign_tickets", False)),
             "can_close_tickets": bool(getattr(m, "can_close_tickets", False)),
             "can_manage_billing": bool(getattr(m, "can_manage_billing", False)),
@@ -114,6 +117,76 @@ class MeBusinessesViewSet(viewsets.ViewSet):
                 out.append(row)
 
         return Response(out)
+
+
+    def _hide_target(self, user, pk, lock=False):
+        if not str(pk or "").isdigit():
+            return None
+        businesses=Business.objects.select_for_update() if lock else Business.objects
+        business=businesses.filter(pk=pk,owner=user).first()
+        if not business:
+            return None
+        memberships=BusinessMember.objects.select_for_update() if lock else BusinessMember.objects
+        member=memberships.filter(business=business,user=user,is_active=True).first()
+        return (business,member) if member else None
+
+    def _hide_review(self, business, member):
+        classification=PlatformBusinessOutreachClassification.objects.filter(business=business).values_list("kind",flat=True).first() or "UNCLASSIFIED"
+        blockers=[]
+        if classification not in ("TEST","DEMO","UNCLASSIFIED") and not business.is_demo:
+            blockers.append("This workspace is not classified as a test or demo.")
+        if business.accepts_marketplace_tickets:
+            blockers.append("Marketplace requests are enabled. Hiding does not stop them.")
+        billing=PlatformBillingProfile.objects.filter(business=business).first()
+        if business.stripe_connect_account_id or (billing and (billing.stripe_customer_id or billing.stripe_default_payment_method_id or billing.stripe_subscription_id or billing.stripe_setup_complete or billing.subscription_status)):
+            blockers.append("Billing or payment setup requires review.")
+        members=BusinessMember.objects.filter(business=business).exclude(pk=member.pk).count()
+        if members:
+            blockers.append("Other team membership records are linked.")
+        # Conservative inventory: do not assume any other FK is safe to ignore.
+        # Metadata explicitly handled above is preserved, not deleted.
+        accepted_metadata={"user_accounts.businessmember","user_accounts.platformbillingprofile","user_accounts.platformbusinessoutreachclassification"}
+        linked=0
+        for relation in Business._meta.get_fields():
+            if not relation.auto_created or not relation.is_relation or not (relation.one_to_many or relation.one_to_one):
+                continue
+            model=relation.related_model
+            if model._meta.label_lower in accepted_metadata:
+                continue
+            linked+=model._base_manager.filter(**{relation.field.name:business}).count()
+        if linked:
+            blockers.append("Linked records require support review before hiding.")
+        return {"business_id":business.pk,"name":business.name,"hidden":member.workspace_hidden,
+                "eligible":not blockers,"blockers":blockers,"other_members":members,"linked_records":linked,
+                "service_categories":business.services_offered.count(),"test_classification":classification,
+                "notice":"Hiding only changes your workspace list. It does not close the business, cancel billing, stop Marketplace requests or erase records."}
+
+    @action(detail=True,methods=["get","post"],url_path="workspace-visibility")
+    @transaction.atomic
+    def workspace_visibility(self,request,pk=None):
+        target=self._hide_target(request.user,pk,lock=request.method=="POST")
+        if not target:
+            return Response({"detail":"Owned workspace not found."},status=status.HTTP_404_NOT_FOUND)
+        business,member=target
+        if request.method=="GET":
+            return Response(self._hide_review(business,member),headers={"Cache-Control":"private, no-store"})
+        action=request.data.get("action")
+        if action=="restore":
+            if member.workspace_hidden:
+                member.workspace_hidden=False
+                member.save(update_fields=["workspace_hidden"])
+                AuditLog.objects.create(actor=request.user,action="BUSINESS_WORKSPACE_RESTORED",metadata={"business_id":business.pk})
+            return Response({"business_id":business.pk,"hidden":False})
+        if action!="hide" or request.data.get("confirm_name")!=business.name or request.data.get("confirm_test_workspace") is not True:
+            return Response({"detail":"Confirm the exact company name and that this is your test workspace."},status=status.HTTP_400_BAD_REQUEST)
+        review=self._hide_review(business,member)
+        if not review["eligible"]:
+            return Response(review,status=status.HTTP_409_CONFLICT)
+        if not member.workspace_hidden:
+            member.workspace_hidden=True
+            member.save(update_fields=["workspace_hidden"])
+            AuditLog.objects.create(actor=request.user,action="BUSINESS_WORKSPACE_HIDDEN",metadata={"business_id":business.pk,"test_confirmed":True})
+        return Response({"business_id":business.pk,"hidden":True})
 
     @action(detail=False, methods=["post"], url_path="create")
     @transaction.atomic
