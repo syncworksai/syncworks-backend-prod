@@ -1501,6 +1501,7 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(response.status_code,200,response.data)
         account=response.data["account"]
         self.assertEqual(account["balance_scope"],"TENANT_ONLY")
+        self.assertIsNone(account["verified_next_rent_date"])
         self.assertEqual(account["amount_due"],"950.00")
         self.assertEqual(account["current_balance"],"950.00")
         self.assertEqual(account["last_payment_amount"],"100.00")
@@ -1539,3 +1540,22 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(set(records), {linked.id, unscheduled.id})
         self.assertIsNotNone(records[linked.id]["scheduled_for"])
         self.assertIsNone(records[unscheduled.id]["scheduled_for"])
+
+    def test_resident_weekly_rent_uses_explicit_verified_terms_not_default(self):
+        from pm_workspace.billing_views import _verified_resident_due_date
+        from pm_workspace.lease_billing_engine import normalize_setup, PACKET
+        lease = self.create_active_lease()
+        today = timezone.localdate()
+        lease.start_date = today.replace(day=1)
+        lease.end_date = today + timedelta(days=365)
+        lease.section8 = False
+        lease.save()
+        self.assertIsNone(_verified_resident_due_date(self.tenant, today))
+        config = normalize_setup({"active": True, "billing_start_date": str(lease.start_date), "due_day": 10, "source_note": "Verified signed lease monthly rent"}, lease)
+        packet = PMDocumentPacket.objects.create(workspace=self.workspace, tenant=self.tenant, lease=lease, packet_type=PACKET, template_name="Lease schedule", field_data=config)
+        due = _verified_resident_due_date(self.tenant, today)
+        self.assertIsNotNone(due)
+        self.assertTrue(due.endswith("-10"))
+        packet.field_data = {**config, "active": False}
+        packet.save(update_fields=["field_data"])
+        self.assertIsNone(_verified_resident_due_date(self.tenant, today))
