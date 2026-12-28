@@ -24,32 +24,50 @@ class FinanceConnectionSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
-class FinanceAccountSerializer(serializers.ModelSerializer):
+class OwnerScopedFinanceSerializer(serializers.ModelSerializer):
+    owner_relations = ()
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        for name in self.owner_relations:
+            field = fields.get(name)
+            if field is not None and field.queryset is not None:
+                field.queryset = field.queryset.filter(user=user) if getattr(user, "is_authenticated", False) else field.queryset.none()
+        return fields
+
+
+class FinanceAccountSerializer(OwnerScopedFinanceSerializer):
+    owner_relations = ("connection",)
     class Meta:
         model = FinanceAccount
         fields = "__all__"
-        read_only_fields = ["user", "created_at", "updated_at"]
+        read_only_fields = ["user", "provider_account_id", "created_at", "updated_at"]
 
 
-class FinanceLiabilitySerializer(serializers.ModelSerializer):
+class FinanceLiabilitySerializer(OwnerScopedFinanceSerializer):
+    owner_relations = ("account",)
     class Meta:
         model = FinanceLiability
         fields = "__all__"
         read_only_fields = ["user", "created_at", "updated_at"]
 
 
-class FinanceObligationSerializer(serializers.ModelSerializer):
+class FinanceObligationSerializer(OwnerScopedFinanceSerializer):
+    owner_relations = ("linked_account",)
     class Meta:
         model = FinanceObligation
         fields = "__all__"
         read_only_fields = ["user", "created_at", "updated_at"]
 
 
-class FinanceTransactionSerializer(serializers.ModelSerializer):
+class FinanceTransactionSerializer(OwnerScopedFinanceSerializer):
+    owner_relations = ("account",)
     class Meta:
         model = FinanceTransaction
         fields = "__all__"
-        read_only_fields = ["user", "created_at", "updated_at"]
+        read_only_fields = ["user", "provider_transaction_id", "created_at", "updated_at"]
 
 
 class FinanceIncomeSourceSerializer(serializers.ModelSerializer):

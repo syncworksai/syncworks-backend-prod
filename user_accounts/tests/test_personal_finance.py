@@ -344,3 +344,24 @@ class PersonalFinanceFoundationTests(APITestCase):
             self.assertEqual(self.client.post(prefix+"sync/", {}, format="json").status_code, 502)
             self.assertEqual(self.client.post(prefix+"disconnect/", {"confirmed":True}, format="json").status_code, 200)
             provider.assert_not_called()
+
+    def test_manual_finance_relationships_reject_other_owner_ids(self):
+        other = User.objects.create_user(username="foreign-finance", password="test-password-123")
+        connection = FinanceConnection.objects.create(user=other, provider_item_id="foreign")
+        account = FinanceAccount.objects.create(user=other, name="Private account", kind=FinanceAccount.Kind.CHECKING)
+        own = FinanceAccount.objects.create(user=self.user, name="Own account", kind=FinanceAccount.Kind.CHECKING)
+        base="/api/v1/personal-finance/"
+        attempts=[
+            ("accounts", {"name":"Foreign link","kind":"CHECKING","connection":connection.pk}),
+            ("liabilities", {"name":"Foreign debt","kind":"PERSONAL_LOAN","account":account.pk}),
+            ("obligations", {"name":"Foreign bill","category":"UTILITIES","linked_account":account.pk}),
+            ("transactions", {"account":account.pk,"amount":"10.00","date":"2026-12-01"}),
+        ]
+        for route, payload in attempts:
+            self.assertEqual(self.client.post(base+route+"/", payload, format="json").status_code, 400, route)
+        self.assertEqual(self.client.patch(base+f"accounts/{own.pk}/", {"connection":connection.pk}, format="json").status_code, 400)
+        own.refresh_from_db()
+        self.assertIsNone(own.connection)
+        response=self.client.post(base+"accounts/",{"name":"Manual","kind":"CHECKING","provider_account_id":"forged-provider-id"},format="json")
+        self.assertEqual(response.status_code,201)
+        self.assertEqual(response.data["provider_account_id"],"")
