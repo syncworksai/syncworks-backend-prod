@@ -1,5 +1,6 @@
 from datetime import timedelta
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import serializers, status, viewsets
@@ -69,7 +70,7 @@ class PersonalCalendarEventViewSet(viewsets.ModelViewSet):
         # don't serialize audit rows, addresses or descriptions.
         task_qs = base.filter(metadata__entity_type__iexact="TASK")
         tasks = list(task_qs.order_by("id").values(*fields)[:1001])
-        events = list(base.exclude(metadata__entity_type__iexact="TASK").exclude(metadata__entity_type__iexact="PROJECT")
+        events = list(base.filter(Q(metadata__entity_type__isnull=True)|(~Q(metadata__entity_type__iexact="TASK")&~Q(metadata__entity_type__iexact="PROJECT")))
             .filter(start_at__gte=start, start_at__lt=end+timedelta(days=14)).order_by("start_at","id").values(*fields)[:501])
         return Response({"user_id": request.user.pk, "tasks":[row for row in tasks[:1000] if str((row.get("metadata") or {}).get("task_status","OPEN")).upper() not in ("DONE","ARCHIVED")], "tasks_complete":len(tasks)<=1000,
                          "events":events[:500], "events_complete":len(events)<=500,
