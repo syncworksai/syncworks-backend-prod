@@ -211,3 +211,35 @@ class SydneyQuickChatBoundaryTests(APITestCase):
             self.assertEqual(self.client.post(self.url,{"message":"Synthetic only"},format="json").status_code,503)
             provider.assert_not_called()
         self.assertEqual(AuditLog.objects.filter(actor=owner).count(),before)
+
+    def test_recognized_today_tasks_are_read_only_exact_scope_and_no_provider(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from django.utils import timezone
+        from personal_calendar.models import PersonalCalendarEvent
+        from user_accounts.models import AuditLog
+        from sync_ai.sydney_quick_read import quick_task_intent
+        owner=User.objects.create_user(username="quick-tasks-owner",email="quick-tasks-owner@example.com")
+        other=User.objects.create_user(username="quick-tasks-other",email="quick-tasks-other@example.com")
+        now=timezone.now()
+        def item(who,title,delta,**meta):
+            return PersonalCalendarEvent.objects.create(owner=who,title=title,start_at=now+timedelta(days=delta),metadata={"entity_type":"TASK","task_deadline":(now+timedelta(days=delta)).isoformat(),**meta})
+        item(owner,"Due today",0);item(owner,"Earlier saved task",-2);item(owner,"Not due yet",2)
+        item(owner,"Finished",-1,task_status="DONE");item(owner,"Archived",-1,task_status="ARCHIVED")
+        item(owner,"Unscheduled placeholder",-1,task_deadline="",task_unscheduled=True)
+        item(other,"Foreign record",0)
+        before=AuditLog.objects.count()
+        self.client.force_authenticate(owner)
+        self.assertTrue(quick_task_intent("What’s today’s tasks?"))
+        self.assertFalse(quick_task_intent("What’s today’s tasks? Also delete them."))
+        with patch.dict("os.environ",{"SYNC_ASSISTANT_TEST_EMAILS":owner.email,"OPENAI_API_KEY":"synthetic-not-real"}),patch("sync_ai.views.create_sync_response") as provider:
+            self.assertTrue(self.client.get(self.url).data["quick_tasks_ready"])
+            result=self.client.post(self.url,{"message":"What’s today’s tasks?","time_zone":"UTC","user_id":other.pk},format="json")
+            self.assertEqual(result.status_code,200,result.data);self.assertEqual(result.data["user_id"],owner.pk);self.assertEqual(result.data["reply_kind"],"QUICK_TASKS");self.assertIn("2 saved tasks",result.data["message"]);self.assertIn("1 overdue",result.data["message"])
+            for title in ("Due today","Earlier saved task"):self.assertIn(title,result.data["message"])
+            for title in ("Not due yet","Finished","Archived","Unscheduled placeholder","Foreign record"):self.assertNotIn(title,result.data["message"])
+            self.assertEqual(self.client.post(self.url,{"message":"What are my tasks today","time_zone":"invalid/timezone"},format="json").status_code,400)
+            self.assertEqual(self.client.post(self.url,{"message":"What’s today’s tasks? Also delete them.","time_zone":"UTC"},format="json").status_code,503)
+            provider.assert_not_called()
+        self.assertEqual(AuditLog.objects.count(),before)
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=owner).count(),6)

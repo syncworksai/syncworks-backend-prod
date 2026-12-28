@@ -47,12 +47,18 @@ class UserSydneyQuickChatView(APIView):
         access=has_sydney_bubble_access(request.user)
         provider_ready=bool(ai_enabled() and (os.getenv("OPENAI_API_KEY") or "").strip())
         return Response({"user_id":request.user.pk,"access":access,"provider_ready":provider_ready if access else False,
-            "history_available":bool(access and founder_authorized(request.user)), "chat_ready":False,
+            "history_available":bool(access and founder_authorized(request.user)), "chat_ready":False, "quick_tasks_ready":access,
             "reason":"PERSONAL_USAGE_METERING_NOT_READY" if access else "SYDNEY_ACCESS_REQUIRED"},headers={"Cache-Control":"private, no-store"})
 
     def post(self, request):
         if not has_sydney_bubble_access(request.user):
             return Response({"detail":"Verified Sydney access is required."},status=403)
+        from .sydney_quick_read import quick_task_intent, saved_tasks_today
+        if quick_task_intent(request.data.get("message")):
+            try:answer=saved_tasks_today(request.user,request.data.get("time_zone"))
+            except ValueError:return Response({"detail":"Choose your current local time zone."},status=400)
+            except Exception:return Response({"detail":"Saved tasks are temporarily unavailable. No message was sent to an AI provider."},status=503)
+            return Response(answer,headers={"Cache-Control":"private, no-store"})
         # No personal monthly usage reservation currently exists. Never forward
         # a quick chat to the legacy unmetered provider endpoint.
         return Response({"detail":"Personal chat usage limits are not verified. No message was sent."},status=503)
