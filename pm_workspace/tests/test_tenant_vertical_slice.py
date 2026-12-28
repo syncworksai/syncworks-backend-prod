@@ -1476,3 +1476,48 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.client.force_authenticate(other_owner)
         self.assertEqual(self.client.get(resident).status_code,404)
         self.assertIn(self.client.get(owner,HTTP_X_PM_WORKSPACE_ID=str(other_workspace.id)).status_code,(403,404))
+
+    def test_resident_home_tenant_only_current_balance_and_no_checkout(self):
+        lease = self.create_active_lease()
+        self.tenant.user = self.tenant_user
+        self.tenant.status = PMTenant.Status.CONNECTED
+        self.tenant.save(update_fields=["user", "status"])
+        day = timezone.localdate()
+        row = lambda kind, category, amount, method="", when=day: PMLedgerEntry.objects.create(
+            workspace=self.workspace, tenant=self.tenant, lease=lease,
+            entry_date=when, entry_type=kind, category=category, amount=Decimal(amount),
+            payment_method=method)
+        row("CHARGE", "RENT_TENANT", "1000.00")
+        row("PAYMENT", "RENT_TENANT", "100.00", "OTHER", day-timedelta(days=1))
+        row("CHARGE", "RENT_HOUSING", "400.00")
+        row("PAYMENT", "RENT", "80.00", "HOUSING_AUTHORITY")
+        row("CHARGE", "SECURITY_DEPOSIT", "250.00")
+        row("CHARGE", "LATE_FEE", "50.00")
+        row("CHARGE", "RENT_TENANT", "1000.00", when=day+timedelta(days=31))
+        row("PAYMENT", "RENT_TENANT", "500.00", "OTHER", day+timedelta(days=30))
+        before=list(self.tenant.ledger_entries.values())
+        self.client.force_authenticate(self.tenant_user)
+        response=self.client.get("/api/v1/pm-hub/billing/my-account/")
+        self.assertEqual(response.status_code,200,response.data)
+        account=response.data["account"]
+        self.assertEqual(account["balance_scope"],"TENANT_ONLY")
+        self.assertEqual(account["amount_due"],"950.00")
+        self.assertEqual(account["current_balance"],"950.00")
+        self.assertEqual(account["last_payment_amount"],"100.00")
+        self.assertEqual(account["last_payment_date"],(day-timedelta(days=1)).isoformat())
+        self.assertFalse(response.data["payment_collection"]["online_enabled"])
+        communication=self.client.get("/api/v1/pm-hub/tenant-portal/communications/")
+        self.assertEqual(communication.status_code,200)
+        self.assertEqual(communication.data["tenant"]["id"],self.tenant.id)
+        order_count=PMWorkOrder.objects.count()
+        self.assertEqual(self.client.post("/api/v1/pm-hub/tenant-portal/communications/",{"action":"MAINTENANCE","tenant_id":self.tenant.id+999,"description":"Synthetic scope rejection"},format="json").status_code,409)
+        self.assertEqual(self.client.post("/api/v1/pm-hub/tenant-portal/communications/",{"action":"MAINTENANCE","tenant_id":self.tenant.id,"occupancy_id":999999,"description":"Synthetic scope rejection"},format="json").status_code,409)
+        self.assertEqual(PMWorkOrder.objects.count(),order_count)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertEqual(before,list(self.tenant.ledger_entries.values()))
+        from pm_workspace.billing_views import _tenant_account
+        self.assertEqual(_tenant_account(self.tenant)["amount_due"],"1270.00")
+        self.workspace.is_active=False
+        self.workspace.save(update_fields=["is_active"])
+        self.assertEqual(self.client.get("/api/v1/pm-hub/billing/my-account/").status_code,404)
+        self.assertEqual(self.client.get("/api/v1/pm-hub/tenant-portal/communications/").status_code,404)
