@@ -261,20 +261,13 @@ class RegisterSerializer(serializers.ModelSerializer):
         promo = None
 
         if promo_code:
-            promo = (
-                PromoCode.objects
-                .filter(code__iexact=promo_code)
-                .first()
-            )
-
-            if not promo or not promo.is_valid_now():
-                raise serializers.ValidationError(
-                    {
-                        "promo_code": (
-                            "Promo code is invalid, inactive, or expired."
-                        )
-                    }
-                )
+            matches=list(PromoCode.objects.filter(code__iexact=promo_code)[:2])
+            promo=matches[0] if len(matches)==1 else None
+            enabled=str(getattr(settings,"SW_PROMO_UPGRADE_ENABLED",True)).lower() in ("1","true","yes","y","on")
+            if not enabled or not promo or not promo.is_valid_now():
+                raise serializers.ValidationError({"promo_code":"Promo code is invalid, inactive, or expired."})
+            if promo.max_redemptions is not None:
+                raise serializers.ValidationError({"promo_code":"Create your account without this limited code, then apply it to your specific business."})
 
         attrs["email"] = email
         attrs["affiliate_code"] = affiliate_code
@@ -320,6 +313,16 @@ class RegisterSerializer(serializers.ModelSerializer):
             "_verification_bypassed",
             False,
         )
+
+        if promo:
+            # Recheck under the promo row lock before creating an account or
+            # granting access. A capped or now-disabled code must not bypass
+            # business-specific redemption through registration.
+            matches=list(PromoCode.objects.select_for_update().filter(code__iexact=promo_code)[:2])
+            enabled=str(getattr(settings,"SW_PROMO_UPGRADE_ENABLED",True)).lower() in ("1","true","yes","y","on")
+            if not enabled or len(matches)!=1 or matches[0].pk!=promo.pk or not matches[0].is_valid_now() or matches[0].max_redemptions is not None:
+                raise serializers.ValidationError({"promo_code":"Promo eligibility changed. Register without the code, then review it for your business."})
+            promo=matches[0]
 
         user = User(
             **validated_data,

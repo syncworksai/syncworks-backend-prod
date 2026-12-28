@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from django.conf import settings
+from django.db import transaction
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -17,45 +18,53 @@ def _legacy_promo_code() -> str:
 
 
 def _apply_user_private_access_to_business(user, business: Business) -> None:
+    """Inherit only an active unlimited pre-business grant onto a new owned business.
+    Existing exemptions on any business are never revoked by this check.
+    A capped code always requires a separate explicit owner redemption.
     """
-    If the user previously unlocked SBO/private access BEFORE creating a business,
-    inherit that waiver onto the new business here.
-    """
-    prof = UserBillingProfile.objects.filter(user=user).first()
-    if not prof or not getattr(prof, "beta_access_granted", False):
+    if business.owner_id != user.id or str(getattr(settings,"SW_PROMO_UPGRADE_ENABLED",True)).lower() not in ("1","true","yes","y","on"):
         return
+    prof=UserBillingProfile.objects.filter(user=user,beta_access_granted=True).first()
+    code=str(getattr(prof,"beta_access_code","") or "").strip() if prof else ""
+    if not prof or not code:
+        return
+    matches=list(PromoCode.objects.select_for_update().filter(code__iexact=code)[:2])
+    if len(matches)>1:
+        return
+    promo=matches[0] if matches else None
+    if promo:
+        if not promo.is_valid_now() or promo.max_redemptions is not None:
+            return
+        # An old user-level grant cannot acquire broader terms merely because
+        # someone changed the promo record after the original grant.
+        billing_exempt=bool(prof.beta_billing_exempt and promo.billing_exempt)
+        subscriptions_waived=bool(prof.beta_subscriptions_waived and promo.waive_subscriptions)
+        if PromoRedemption.objects.filter(promo=promo,business=business).exists():
+            return
+    else:
+        if code!=_legacy_promo_code():
+            return
+        # The documented legacy fallback waives base subscriptions only.
+        billing_exempt=False
+        subscriptions_waived=bool(prof.beta_subscriptions_waived)
 
-    changed = []
-
-    if getattr(prof, "beta_billing_exempt", False) and not getattr(business, "billing_exempt", False):
-        business.billing_exempt = True
-        business.billing_exempt_reason = "Private access code"
-        business.billing_exempt_until = None
-        changed.extend(["billing_exempt", "billing_exempt_reason", "billing_exempt_until"])
-
-    if getattr(prof, "beta_subscriptions_waived", False) and not getattr(business, "subscriptions_exempt", False):
-        business.subscriptions_exempt = True
-        business.subscriptions_exempt_reason = "Private access code"
-        business.subscriptions_exempt_until = None
-        changed.extend(["subscriptions_exempt", "subscriptions_exempt_reason", "subscriptions_exempt_until"])
-
+    changed=[]
+    if billing_exempt and not business.billing_exempt:
+        business.billing_exempt=True
+        business.billing_exempt_reason="Private access code"
+        business.billing_exempt_until=None
+        changed.extend(["billing_exempt","billing_exempt_reason","billing_exempt_until"])
+    if subscriptions_waived and not business.subscriptions_exempt:
+        business.subscriptions_exempt=True
+        business.subscriptions_exempt_reason="Private access code"
+        business.subscriptions_exempt_until=None
+        changed.extend(["subscriptions_exempt","subscriptions_exempt_reason","subscriptions_exempt_until"])
     if changed:
         business.save(update_fields=changed)
-
-    code = str(getattr(prof, "beta_access_code", "") or "").strip()
-    if not code:
-        return
-
-    promo = PromoCode.objects.filter(code__iexact=code).first()
     if promo:
-        already = PromoRedemption.objects.filter(promo=promo, business=business).exists()
-        if not already:
-            PromoRedemption.objects.create(promo=promo, user=user, business=business)
-            promo.redemption_count = (promo.redemption_count or 0) + 1
-            promo.save(update_fields=["redemption_count"])
-    elif code == _legacy_promo_code():
-        # legacy code path intentionally has no PromoCode row to attach
-        pass
+        PromoRedemption.objects.create(promo=promo,user=user,business=business)
+        promo.redemption_count=(promo.redemption_count or 0)+1
+        promo.save(update_fields=["redemption_count"])
 
 
 class MeBusinessesViewSet(viewsets.ViewSet):
@@ -107,6 +116,7 @@ class MeBusinessesViewSet(viewsets.ViewSet):
         return Response(out)
 
     @action(detail=False, methods=["post"], url_path="create")
+    @transaction.atomic
     def create_business(self, request):
         user = request.user
         data = request.data or {}
@@ -114,6 +124,10 @@ class MeBusinessesViewSet(viewsets.ViewSet):
         name = (data.get("name") or "").strip()
         if not name:
             return Response({"detail": "name is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        consent=data.get("accepts_marketplace_tickets",False)
+        if not isinstance(consent,bool):
+            return Response({"detail":"Choose yes or no for Marketplace requests."},status=status.HTTP_400_BAD_REQUEST)
 
         b = Business.objects.create(
             owner=user,
@@ -123,7 +137,7 @@ class MeBusinessesViewSet(viewsets.ViewSet):
             phone=(data.get("phone") or "").strip(),
             base_zip=(data.get("base_zip") or "").strip(),
             service_radius_miles=int(data.get("service_radius_miles") or 25),
-            accepts_marketplace_tickets=bool(data.get("accepts_marketplace_tickets", True)),
+            accepts_marketplace_tickets=consent,
         )
 
         services = data.get("services_offered")
