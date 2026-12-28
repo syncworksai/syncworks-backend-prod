@@ -44,6 +44,28 @@ class HomeForecastTests(APITestCase):
         ]}})
 
     @patch("user_accounts.views.home_forecast.requests.get")
+    def test_saved_profile_city_fallback_is_exact_coarse_and_no_settings_write(self, get):
+        identity=PersonalIdentity.objects.create(user=self.owner,public_city="Montgomery",public_state="AL")
+        get.side_effect=[
+            response({"features":[{"attributes":{"BASENAME":"Montgomery","STATE":"01","INTPTLAT":"+32.35","INTPTLON":"-86.28"}}]}),
+            response({"properties":{"gridId":"BMX","gridX":90,"gridY":80}}),
+            self.forecast_response(),
+        ]
+        self.client.force_authenticate(self.owner)
+        result=self.client.get(URL)
+        self.assertTrue(result.data["available"],result.data)
+        self.assertEqual(result.data["location_type"],"SAVED_PROFILE_CITY")
+        self.assertEqual(get.call_args_list[0].args[0],nws.CENSUS_PLACES)
+        self.assertIn("MONTGOMERY",get.call_args_list[0].kwargs["params"]["where"])
+        self.assertNotIn("Authorization",get.call_args_list[0].kwargs["headers"])
+        self.assertEqual(get.call_args_list[1].args[0],"https://api.weather.gov/points/32.4,-86.3")
+        self.assertFalse(UserLocation.objects.filter(user=self.owner).exists())
+        identity.refresh_from_db()
+        self.assertEqual(identity.public_city,"Montgomery")
+        self.assertEqual(self.client.get(URL).data,result.data)
+        self.assertEqual(get.call_count,3)
+
+    @patch("user_accounts.views.home_forecast.requests.get")
     def test_authenticated_saved_home_only_and_shared_public_cache(self, get):
         self.home(self.owner)
         self.home(self.other, latitude="38.923459", longitude="-77.031234")
