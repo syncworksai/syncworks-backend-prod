@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -259,24 +259,32 @@ def inbox_reply(request, conversation_id):
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def tenant_portal_communications(request):
-    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED).order_by("-updated_at").first()
+    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED, workspace__is_active=True).order_by("-updated_at", "-id").first()
     if not tenant:
         return Response({"detail": "No tenant profile is connected to this account."}, status=status.HTTP_404_NOT_FOUND)
-    occupancy = PMOccupancy.objects.filter(tenant=tenant, status__in=[PMOccupancy.Status.ACTIVE, PMOccupancy.Status.NOTICE_GIVEN]).select_related("property", "unit").first()
+    occupancy = PMOccupancy.objects.filter(tenant=tenant, workspace=tenant.workspace, property__workspace=tenant.workspace, status__in=[PMOccupancy.Status.ACTIVE, PMOccupancy.Status.NOTICE_GIVEN]).filter(Q(unit__isnull=True) | Q(unit__workspace=tenant.workspace, unit__property_id=F("property_id"))).filter(Q(lease__isnull=True) | Q(lease__tenant=tenant, lease__workspace=tenant.workspace)).select_related("property", "unit").first()
     if request.method == "GET":
-        conversations = PMConversation.objects.filter(tenant=tenant, internal_only=False).select_related("property", "work_order").prefetch_related("messages", "messages__sender")
-        work_orders = PMWorkOrder.objects.filter(tenant=tenant).select_related("property", "unit")
+        conversations = PMConversation.objects.filter(tenant=tenant, workspace=tenant.workspace, internal_only=False).filter(Q(property__isnull=True) | Q(property__workspace=tenant.workspace)).select_related("property", "work_order").prefetch_related("messages", "messages__sender")
+        work_orders = PMWorkOrder.objects.filter(tenant=tenant, workspace=tenant.workspace, property__workspace=tenant.workspace).filter(Q(unit__isnull=True) | Q(unit__workspace=tenant.workspace, unit__property_id=F("property_id"))).select_related("property", "unit")
         return Response({
             "tenant": {"id": tenant.id, "name": f"{tenant.first_name} {tenant.last_name}".strip()},
             "occupancy": _occupancy_data(occupancy) if occupancy else None,
             "conversations": [_conversation_data(item) for item in conversations],
             "maintenance": [{"id": item.id, "property_name": item.property.name, "title": item.title, "category": item.category, "priority": item.priority, "status": item.status, "description": item.description, "created_at": item.created_at} for item in work_orders],
         })
+    # New resident UI sends the exact linked record it displayed. Legacy clients
+    # remain scoped by the same authenticated active tenant, never by payload.
+    expected_tenant = request.data.get("tenant_id")
+    if expected_tenant is not None and str(expected_tenant) != str(tenant.id):
+        return Response({"detail": "Your linked tenant changed. Reload before sending."}, status=status.HTTP_409_CONFLICT)
     action = str(request.data.get("action") or "MESSAGE").upper()
     body = str(request.data.get("body") or request.data.get("description") or "").strip()
     if not body:
         return Response({"detail": "Enter details."}, status=status.HTTP_400_BAD_REQUEST)
     if action == "MAINTENANCE":
+        expected_occupancy = request.data.get("occupancy_id")
+        if expected_occupancy is not None and (not occupancy or str(expected_occupancy) != str(occupancy.id)):
+            return Response({"detail": "Your linked occupancy changed. Reload before sending."}, status=status.HTTP_409_CONFLICT)
         if not occupancy:
             return Response({"detail": "No active property occupancy is connected to this tenant."}, status=status.HTTP_400_BAD_REQUEST)
         order = PMWorkOrder.objects.create(

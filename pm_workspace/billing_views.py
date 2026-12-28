@@ -390,7 +390,7 @@ def portfolio_billing_summary(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def my_tenant_account(request):
-    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED, workspace__is_active=True).prefetch_related("ledger_entries", "leases", "document_packets").order_by("-updated_at").first()
+    tenant = PMTenant.objects.filter(user=request.user, status=PMTenant.Status.CONNECTED, workspace__is_active=True).prefetch_related("ledger_entries", "leases", "document_packets").order_by("-updated_at", "-id").first()
     if not tenant:
         return Response({"detail": "No connected tenant account was found."}, status=status.HTTP_404_NOT_FOUND)
     lease = _active_lease(tenant)

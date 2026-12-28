@@ -1506,6 +1506,13 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.assertEqual(account["last_payment_amount"],"100.00")
         self.assertEqual(account["last_payment_date"],(day-timedelta(days=1)).isoformat())
         self.assertFalse(response.data["payment_collection"]["online_enabled"])
+        communication=self.client.get("/api/v1/pm-hub/tenant-portal/communications/")
+        self.assertEqual(communication.status_code,200)
+        self.assertEqual(communication.data["tenant"]["id"],self.tenant.id)
+        order_count=PMWorkOrder.objects.count()
+        self.assertEqual(self.client.post("/api/v1/pm-hub/tenant-portal/communications/",{"action":"MAINTENANCE","tenant_id":self.tenant.id+999,"description":"Synthetic scope rejection"},format="json").status_code,409)
+        self.assertEqual(self.client.post("/api/v1/pm-hub/tenant-portal/communications/",{"action":"MAINTENANCE","tenant_id":self.tenant.id,"occupancy_id":999999,"description":"Synthetic scope rejection"},format="json").status_code,409)
+        self.assertEqual(PMWorkOrder.objects.count(),order_count)
         self.assertEqual(response["Cache-Control"],"private, no-store")
         self.assertEqual(before,list(self.tenant.ledger_entries.values()))
         from pm_workspace.billing_views import _tenant_account
@@ -1513,3 +1520,4 @@ class PMTenantVerticalSliceTests(APITestCase):
         self.workspace.is_active=False
         self.workspace.save(update_fields=["is_active"])
         self.assertEqual(self.client.get("/api/v1/pm-hub/billing/my-account/").status_code,404)
+        self.assertEqual(self.client.get("/api/v1/pm-hub/tenant-portal/communications/").status_code,404)
