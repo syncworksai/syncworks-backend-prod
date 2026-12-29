@@ -197,13 +197,25 @@ def _load_hourly_moisture(grid):
     return {"periods": rows, "fetched_at": timezone.now().isoformat()}
 
 
-def _hourly_moisture(grid, deadline):
-    # Optional only: keep the ordinary forecast if this data or the remaining
-    # request time is unavailable. Share the same cache/rate/redirect policy.
-    if time.monotonic() >= deadline:
-        return None
+def _hourly_moisture(grid, deadline, allow_fetch=False):
+    # Optional only: never delay a cached ordinary forecast with extra I/O.
+    # Fetch on cold primary grids only, within the remaining request budget.
+    key = ("hourly-moisture", *grid)
+    with _lock:
+        cached = _cache.get(key)
+        checked = time.monotonic()
+        # The hourly load usually finishes a little after the daily load.
+        # Refresh near-expiry hourly data alongside the next cold daily grid,
+        # not on a later cached Home request.
+        if allow_fetch and checked < deadline and cached is not None and cached[1] is not None and cached[0] - checked <= 60:
+            _cache.pop(key, None)
+            cached = None
+        result = cached[1] if cached is not None and cached[0] > checked else None
     try:
-        result = _cached(("hourly-moisture", *grid), FORECAST_TTL, lambda: _load_hourly_moisture(grid))
+        if result is None:
+            if not allow_fetch or time.monotonic() >= deadline:
+                return None
+            result = _cached(key, FORECAST_TTL, lambda: _load_hourly_moisture(grid))
         now = timezone.now()
         period = next((row for row in result["periods"] if _date(row["start"]) <= now < _date(row["end"])), None)
         return {**period, "fetched_at": result["fetched_at"]} if period else None
@@ -250,13 +262,18 @@ def _locality_point(city, state):
 
 def _forecast(latitude, longitude, deadline):
     grid, city = _cached(("point", latitude, longitude), POINT_TTL, lambda: _grid_for_point(latitude, longitude))
-    result = _cached(("grid", *grid), FORECAST_TTL, lambda: _load_grid_forecast(grid))
+    cold_grid = False
+    def load_grid():
+        nonlocal cold_grid
+        cold_grid = True
+        return _load_grid_forecast(grid)
+    result = _cached(("grid", *grid), FORECAST_TTL, load_grid)
     now = timezone.now()
     period = next((row for row in result["periods"] if _date(row["end"]) > now), None)
     if period is None:
         raise ForecastUnavailable()
     return {"available": True, "source": "NWS", "kind": "FORECAST", "location_type": "SAVED_HOME_COARSE",
-            "forecast": period, "hourly_moisture": _hourly_moisture(grid, deadline), "location_city": city, "fetched_at": result["fetched_at"], "issued_at": result["issued_at"]}
+            "forecast": period, "hourly_moisture": _hourly_moisture(grid, deadline, allow_fetch=cold_grid), "location_city": city, "fetched_at": result["fetched_at"], "issued_at": result["issued_at"]}
 
 
 def _weather_enabled(user):

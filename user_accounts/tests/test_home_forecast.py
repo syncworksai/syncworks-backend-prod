@@ -188,7 +188,12 @@ class HomeForecastTests(APITestCase):
         group = ("LWX", 90, 80)
         with nws._lock:
             nws._cache.pop(("hourly-moisture", *group))
-        get.side_effect = [self.hourly_response(0, 0)]
+        get.side_effect = [self.forecast_response(), self.hourly_response(0, 0)]
+        # A cached primary forecast never triggers an extra network request.
+        self.assertIsNone(self.client.get(URL).data["hourly_moisture"])
+        self.assertEqual(get.call_count, 3)
+        with nws._lock:
+            nws._cache.pop(("grid", *group))
         actual = self.client.get(URL).data["hourly_moisture"]
         self.assertEqual(actual["humidity_percent"], 0)
         self.assertEqual(actual["dew_point_f"], 32)
@@ -206,7 +211,7 @@ class HomeForecastTests(APITestCase):
         self.assertIsNone(result["hourly_moisture"])
 
     def test_hourly_deadline_skips_optional_provider(self):
-        self.assertIsNone(nws._hourly_moisture(("LWX", 90, 80), -1))
+        self.assertIsNone(nws._hourly_moisture(("LWX", 90, 80), -1, allow_fetch=True))
 
     def test_city_label_rejects_coordinate_or_street_like_provider_values(self):
         for value in (None, {"city":"Town"}, "123 Main St", "32.4,-86.3", "https://private.example"):
