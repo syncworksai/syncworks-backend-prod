@@ -850,6 +850,8 @@ def _infer_live_mode() -> bool:
 
 
 STRIPE_IS_LIVE_MODE = _infer_live_mode()
+# Explicit opt-in for isolated test-mode invoice checkout only. No live mode.
+STRIPE_INVOICE_TEST_CHECKOUT_ENABLED = (env("STRIPE_INVOICE_TEST_CHECKOUT_ENABLED", "") or "").strip().lower() == "true"
 
 
 # -------------------------------------------------
