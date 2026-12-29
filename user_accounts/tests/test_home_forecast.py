@@ -211,6 +211,37 @@ class HomeForecastTests(APITestCase):
         self.assertTrue(result["available"])
         self.assertIsNone(result["hourly_moisture"])
 
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_seven_day_periods_reuse_cached_grid_and_explicit_day_night(self, get):
+        self.home(self.owner)
+        now=timezone.now().replace(minute=0, second=0, microsecond=0)
+        rows=[]
+        for i in range(14):
+            start=now+timedelta(hours=12*i-1)
+            rows.append({"name": "Synthetic day" if i % 2 == 0 else "Synthetic night",
+                         "startTime": start.isoformat(), "endTime": (start+timedelta(hours=12)).isoformat(),
+                         "temperature": 70-i, "temperatureUnit": "F", "isDaytime": i % 2 == 0,
+                         "shortForecast": "Cloudy", "windSpeed": "5 mph",
+                         "probabilityOfPrecipitation": {"value": 0}})
+        rows[1]["isDaytime"]="false"
+        rows.append({**rows[-1], "name": "Outside provider bound"})
+        get.side_effect=[response({"properties":{"gridId":"LWX","gridX":90,"gridY":80}}),
+                         response({"properties":{"updated":now.isoformat(),"periods":rows}}),self.hourly_response()]
+        self.client.force_authenticate(self.owner)
+        first=self.client.get(URL).data
+        self.assertTrue(first["available"], first)
+        self.assertEqual(len(first["forecast_periods"]),14)
+        self.assertEqual(first["forecast"],first["forecast_periods"][0])
+        self.assertIs(first["forecast_periods"][0]["is_daytime"],True)
+        self.assertIsNone(first["forecast_periods"][1]["is_daytime"])
+        self.assertIs(first["forecast_periods"][3]["is_daytime"],False)
+        self.assertEqual(first["forecast_periods"][0]["precipitation_probability"],0)
+        self.assertEqual(first["forecast_periods"][0]["wind_mph"],"5 mph")
+        self.assertNotIn("latitude",str(first))
+        self.assertEqual(self.client.get(URL).data,first)
+        self.assertEqual(get.call_count,3)
+
     def test_wind_speed_validation(self):
         for raw, expected in (("0 mph", "0 mph"), ("12 mph", "12 mph"), ("5 to 10 mph", "5–10 mph"), ("8 to 8 mph", "8 mph")):
             self.assertEqual(nws._wind_mph(raw), expected)

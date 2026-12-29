@@ -27,6 +27,18 @@ def command(kind, event_id, member):
     return {"id": event_id, "type": kind, "household": "home-demo", "actor": "alex", "member": member}
 
 
+def invite(kind, event_id, actor="alex", **changes):
+    return {"id": event_id, "type": kind, "household": "home-demo", "actor": actor, **changes}
+
+
+def join_new_member():
+    return [
+        invite("invite_issue", "e2", member="pending"),
+        invite("invite_accept", "e3", actor="pending", invite_id="e2"),
+        invite("invite_admit", "e4", invite_id="e2"),
+    ]
+
+
 def member(rows, name):
     return next((row for row in rows if row["person"] == name), None)
 
@@ -77,14 +89,14 @@ class HouseholdFinanceSimulationTests(SimpleTestCase):
         change = {"id": "e2", "type": "preference", "household": "home-demo", "actor": "sam", "owner": "sam",
                   "scopes": flags(bills=True, income=True, with_ai=True)}
         self.assertIsNone(member(self.run_case([first, change])["whitney"]["members"], "sam"))
-        new_member = command("join", "e2", "pending")
-        expanded = self.run_case([first, new_member])
+        new_membership = [first, *join_new_member()]
+        expanded = self.run_case(new_membership)
         self.assertEqual(expanded["audience_revision"], 2)
         self.assertEqual(member(expanded["members"], "sam")["details"], {})
-        self.assertIsNone(member(self.run_case([first, new_member], viewer="pending")["whitney"]["members"], "sam"))
+        self.assertIsNone(member(self.run_case(new_membership, viewer="pending")["whitney"]["members"], "sam"))
         with self.assertRaises(LabError):
-            self.run_case([first, new_member, grant("e3", revision=1, bills=True)])
-        reconfirmed = self.run_case([first, new_member, grant("e3", revision=2, bills=True, with_ai=True)])
+            self.run_case([*new_membership, grant("e5", revision=1, bills=True)])
+        reconfirmed = self.run_case([*new_membership, grant("e5", revision=2, bills=True, with_ai=True)])
         self.assertIn("bills", member(reconfirmed["whitney"]["members"], "sam")["details"])
         removed = command("remove", "e2", "sam")
         with self.assertRaises(LabError) as caught:
@@ -109,6 +121,53 @@ class HouseholdFinanceSimulationTests(SimpleTestCase):
             self.run_case([grant(), grant()])  # duplicate event id
         with self.assertRaises(LabError):
             preview({**BASE, "user_id": 123})
+
+    def test_invite_issue_target_accept_manager_approval_revocation_and_expiry(self):
+        issue = invite("invite_issue", "e1", member="pending")
+        accept = invite("invite_accept", "e2", actor="pending", invite_id="e1")
+        approve = invite("invite_admit", "e3", invite_id="e1")
+        initial = self.run_case([issue])
+        self.assertEqual(initial["invite"], {"id": "e1", "target": "pending", "status": "ISSUED",
+                                               "hours_remaining": 24, "simulated": True, "shareable_token": False})
+        requested = self.run_case([issue, accept])
+        self.assertEqual(requested["invite"]["status"], "REQUESTED")
+        self.assertEqual(requested["audience_revision"], 1)
+        with self.assertRaises(LabError):
+            self.run_case([issue, accept], viewer="pending")
+        # Manager approval admits the target, but no existing sharing grant
+        # carries forward. An invitation status is not a financial receipt.
+        admitted = self.run_case([issue, accept, approve], viewer="pending")
+        self.assertEqual(admitted["audience_revision"], 2)
+        self.assertEqual(member(admitted["members"], "alex")["details"], {})
+        self.assertIsNone(admitted["invite"])
+        owner = self.run_case([issue, accept, approve])
+        self.assertEqual(owner["invite"]["status"], "USED")
+        self.assertEqual(member(owner["members"], "pending")["details"], {})
+        for events in (
+            [invite("invite_issue", "e1", actor="sam", member="pending")],
+            [issue, invite("invite_accept", "e2", actor="visitor", invite_id="e1")],
+            [issue, invite("invite_accept", "e2", actor="pending", invite_id="fake")],
+            [issue, invite("invite_admit", "e2", invite_id="e1")],
+            [issue, accept, invite("invite_admit", "e3", actor="sam", invite_id="e1")],
+            [issue, accept, invite("invite_accept", "e3", actor="pending", invite_id="e1")],
+            [issue, accept, approve, invite("invite_accept", "e4", actor="pending", invite_id="e1")],
+            [command("join", "e1", "pending")],
+            [command("remove", "e1", "pending"), command("join", "e2", "pending")],
+        ):
+            with self.assertRaises(LabError):
+                self.run_case(events)
+        revoke = invite("invite_revoke", "e3", invite_id="e1")
+        self.assertEqual(self.run_case([issue, accept, revoke])["invite"]["status"], "REVOKED")
+        with self.assertRaises(LabError):
+            self.run_case([issue, accept, revoke, invite("invite_admit", "e4", invite_id="e1")])
+        advance = invite("invite_advance_time", "e2")
+        self.assertEqual(self.run_case([issue, advance])["invite"]["status"], "EXPIRED")
+        self.assertEqual(self.run_case([issue, advance])["invite"]["hours_remaining"], 0)
+        with self.assertRaises(LabError):
+            self.run_case([issue, advance, invite("invite_accept", "e3", actor="pending", invite_id="e1")])
+        self.assertEqual(self.run_case([issue, command("remove", "e2", "sam")])["invite"]["status"], "AUDIENCE_CHANGED")
+        with self.assertRaises(LabError):
+            self.run_case([issue, command("remove", "e2", "sam"), invite("invite_accept", "e3", actor="pending", invite_id="e1")])
 
     def test_invalid_and_ambiguous_receipts_fail_closed(self):
         with self.assertRaises(LabError):
@@ -145,6 +204,10 @@ class HouseholdFinanceLabAccessTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["viewer_account_id"], founder.pk)
         self.assertEqual(member(response.data["whitney"]["members"], "sam")["details"]["next_recorded_paycheck"]["date"], "2026-12-30")
+        issued = client.post(route, {**BASE, "events": [invite("invite_issue", "e1", member="pending")]}, format="json")
+        self.assertEqual(issued.status_code, 200)
+        self.assertEqual(issued.data["invite"]["status"], "ISSUED")
+        self.assertFalse(issued.data["invite"]["shareable_token"])
         denied = client.post(route, {**BASE, "viewer": "pending"}, format="json")
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(counts, (FinanceAccount.objects.count(), FinanceIncomeSource.objects.count(), HouseholdProfile.objects.count(), HouseholdMemberSettings.objects.count(), AuditLog.objects.count()))

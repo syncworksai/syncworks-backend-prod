@@ -91,3 +91,52 @@ creates a provider connection, sends messages, charges money, or adds a schedule
 
 The lab is a usable design and permission-test prototype, **not production
 sharing authorization** and not an automatic live Sydney integration.
+
+
+## Finance-native invitation demonstration
+
+The founder Finance > Household tab now has an explicit **Preview household
+invite link** control, alongside the unchanged Family settings route. It opens
+`/private?tab=household-finance-lab&view=invite`. The demo accepts no real
+email/name, does not invoke the legacy Social invitation endpoint, and issues
+no actual token. Copy demo entry link copies only the authenticated founder
+preview address; it contains no member or scenario history and opens a fresh
+demo, not a shareable household invitation.
+
+The backend stateless event history demonstrates manager issue to a specific
+fictional addressee, a 24-hour deadline using a simulated clock, recipient
+request to join, manager approval, expiry, explicit revoke, one-use status, and
+audience revision invalidation. A recipient who requested membership still
+cannot read the selected household until manager approval. Admission increments
+the audience revision; every previously granted category fails closed until
+its owner explicitly confirms the expanded audience. The newly admitted
+person's records remain separate and private by default. This simulates
+recipient authentication under the founder's isolated session; it does not
+replace actual recipient authentication.
+
+### Real invite release blockers
+
+- Design a dedicated household invitation record: random high-entropy secret
+  generated server-side, stored as a one-way digest, bound to household,
+  issuer, recipient verified account/email, intended role, audience revision,
+  expiry and status. Never expose the raw token in public previews, server
+  logs or analytics. A signed-in recipient must independently authenticate as
+  the intended verified account before they see a neutral accept screen.
+- Require a separate explicit request to join and approval by an active
+  manager. Validate current issuer/manager and recipient identity, revision,
+  expiration, revocation and status inside a transaction with row-level locks
+  and uniqueness constraints; reject token replay and race between approval,
+  expiry and revocation. A manager may revoke a pending invite; accepted
+  membership removal is a distinct operation. Invitation creation, preview,
+  accept and approval never copy a bank connection or grant any category.
+- Integrate audience-bound durable consent authority described above before
+  enabling a new Invite Finance route. All actual read paths (including the
+  legacy household finance summary, assistant, cache and export) must enforce
+  the same current audience/version/recipient scopes; existing broad booleans
+  cannot silently confer access to a newly joined or rejoined person.
+- Verify using distinct synthetic actors, unrelated households, revoked and
+  expired links, mismatched recipients, concurrent consumption, logout/login,
+  consent withdrawal, and old receipt/cache invalidation. Then run authenticated
+  device acceptance in a no-real-data sandbox. Only after separate founder
+  approval should a real shareable invite be enabled; the existing general
+  Family route is unchanged, and this lab does not use that legacy invite API.

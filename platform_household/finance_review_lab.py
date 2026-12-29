@@ -79,10 +79,76 @@ def _receipt(records, key, house):
     return record
 
 
+def _invite_status(house):
+    invite = house["invite"]
+    if invite is None:
+        return "NONE"
+    if invite["status"] in ("USED", "REVOKED"):
+        return invite["status"]
+    if house["clock_hours"] >= invite["expires_hour"]:
+        return "EXPIRED"
+    if invite["revision"] != house["revision"]:
+        return "AUDIENCE_CHANGED"
+    return invite["status"]
+
+
+def _apply_invite_event(house, hid, actor, event, audit):
+    """Fictional event replay only. This is not a token or authorization service."""
+    kind, eid = event["type"], event["id"]
+    base_fields = {"id", "type", "household", "actor"}
+    owner = house["owner"]
+    if kind == "invite_issue":
+        if actor != owner:
+            raise LabError("Only the fictional household owner may issue a demo invitation.", forbidden=True)
+        if set(event) != base_fields | {"member"}:
+            raise LabError("Unexpected invitation fields.")
+        member = event.get("member")
+        if type(member) is not str or member == owner or house["members"].get(member) not in ("INVITED", "REMOVED"):
+            raise LabError("Choose a fictional person who is not an active member.")
+        if _invite_status(house) in ("ISSUED", "REQUESTED"):
+            raise LabError("Revoke the previous demo invitation first.")
+        house["invite"] = {"id": eid, "target": member, "status": "ISSUED", "revision": house["revision"],
+                           "expires_hour": house["clock_hours"] + 24}
+    elif kind == "invite_advance_time":
+        if actor != owner or set(event) != base_fields:
+            raise LabError("Only the fictional owner may advance the demo clock.", forbidden=True)
+        house["clock_hours"] += 25
+    else:
+        if set(event) != base_fields | {"invite_id"}:
+            raise LabError("Unexpected invitation action fields.")
+        invite = house["invite"]
+        if invite is None or event["invite_id"] != invite["id"]:
+            raise LabError("Unknown demo invitation.")
+        state = _invite_status(house)
+        if kind == "invite_accept":
+            if actor != invite["target"]:
+                raise LabError("Only the signed-in fictional addressee may request to join.", forbidden=True)
+            if state != "ISSUED" or house["members"].get(actor) not in ("INVITED", "REMOVED"):
+                raise LabError("This demo invitation is not usable.")
+            invite["status"] = "REQUESTED"
+        elif kind == "invite_admit":
+            if actor != owner:
+                raise LabError("Only the fictional manager may approve a join request.", forbidden=True)
+            if state != "REQUESTED":
+                raise LabError("An accepted, unexpired demo invitation is required.")
+            invite["status"] = "USED"
+            house["members"][invite["target"]] = "ACTIVE"
+            house["revision"] += 1
+        elif kind == "invite_revoke":
+            if actor != owner:
+                raise LabError("Only the fictional owner may revoke this invitation.", forbidden=True)
+            if state not in ("ISSUED", "REQUESTED"):
+                raise LabError("Only a current pending invitation may be revoked.")
+            invite["status"] = "REVOKED"
+    audit.append({"id": eid, "household": hid, "actor": actor, "action": kind.upper(), "revision": house["revision"]})
+
+
 def replay(events):
     if not isinstance(events, list) or len(events) > 40:
         raise LabError("Preview accepts up to forty fictional events.")
     houses, records, audit, event_ids = deepcopy(INITIAL), {}, [], set()
+    for house in houses.values():
+        house.update(invite=None, clock_hours=0)
     for event in events:
         if type(event) is not dict:
             raise LabError("Invalid fictional event.")
@@ -93,8 +159,11 @@ def replay(events):
         if type(hid) is not str or hid not in houses or type(actor) is not str or actor not in PEOPLE:
             raise LabError("Unknown fictional household or person.")
         house = houses[hid]
-        _assert_active(house, actor)
-        if kind in ("grant", "revoke", "preference"):
+        if kind != "invite_accept":
+            _assert_active(house, actor)
+        if kind in ("invite_issue", "invite_accept", "invite_admit", "invite_revoke", "invite_advance_time"):
+            _apply_invite_event(house, hid, actor, event, audit)
+        elif kind in ("grant", "revoke", "preference"):
             owner = event.get("owner")
             if owner != actor:
                 raise LabError("Only the data owner can choose or revoke their fictional finance sharing; managers and admins cannot grant it.", forbidden=True)
@@ -128,6 +197,12 @@ def replay(events):
                 raise LabError("Only the fictional household owner can manage demo membership.", forbidden=True)
             if type(member) is not str or member not in house["members"] or member == house["owner"]:
                 raise LabError("Choose a fictional invited or removable member.")
+            # Existing audience-drift control may rejoin a removed fixture partner.
+            # A previously invited new person must use the tested invitation flow.
+            if kind == "join" and not (hid == "home-demo" and member == "sam" and house["members"][member] == "REMOVED"):
+                raise LabError("New fictional members require an accepted demo invitation.", forbidden=True)
+            if kind == "remove" and house["members"][member] != "ACTIVE":
+                raise LabError("Only an active fictional member may be removed.")
             new_state = "ACTIVE" if kind == "join" else "REMOVED"
             if house["members"][member] == new_state:
                 raise LabError("Duplicate membership state change.")
@@ -218,6 +293,9 @@ def preview(payload):
         "demo_date": AS_OF.isoformat(), "through": through.isoformat(),
         "audience_revision": house["revision"], "audience": [{"person": member, "name": PEOPLE[member], "status": status} for member, status in house["members"].items()],
         "own_preferences": owner_record["scopes"] if owner_record else empty_scopes(), "own_consent_current": bool(receipt),
+        "invite": ({"id": house["invite"]["id"], "target": house["invite"]["target"], "status": _invite_status(house),
+                    "hours_remaining": max(0, house["invite"]["expires_hour"] - house["clock_hours"]),
+                    "simulated": True, "shareable_token": False} if viewer == house["owner"] and house["invite"] else None),
         "members": all_rows,
         "whitney": {"source": "FICTIONAL_RECORDED_SCHEDULES", "recipient": "SYDNEY_REVIEW_ONLY", "period": period,
                     "members": assistant_rows, "draft_reminders": reminders,
