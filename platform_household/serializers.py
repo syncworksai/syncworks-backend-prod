@@ -9,6 +9,11 @@ from .models import HouseholdGoal, HouseholdMemberSettings, HouseholdProfile, Me
 class HouseholdMemberSettingsSerializer(serializers.ModelSerializer):
     user_detail = SocialUserSerializer(source="user", read_only=True)
 
+    def validate(self, attrs):
+        if self.instance is not None and "household" in attrs and attrs["household"].pk != self.instance.household_id:
+            raise serializers.ValidationError({"household": "Sharing settings cannot move to another household."})
+        return attrs
+
     class Meta:
         model = HouseholdMemberSettings
         fields = (
@@ -33,8 +38,10 @@ class HouseholdProfileSerializer(serializers.ModelSerializer):
         read_only_fields = ("id", "created_by", "member_settings", "created_at", "updated_at")
 
     def validate_group(self, value):
-        if value.kind != SocialGroup.Kind.HOUSEHOLD:
-            raise serializers.ValidationError("Only an explicit HOUSEHOLD group can become a Household workspace.")
+        if value.kind != SocialGroup.Kind.HOUSEHOLD or not value.is_active or value.visibility not in (SocialGroup.Visibility.PRIVATE, SocialGroup.Visibility.INVITE_ONLY):
+            raise serializers.ValidationError("Only an active private or invite-only HOUSEHOLD group can become a Household workspace.")
+        if self.instance is not None and self.instance.group_id != value.pk:
+            raise serializers.ValidationError("A household cannot be moved to another group.")
         return value
 
 
