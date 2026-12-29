@@ -3,7 +3,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 
-from user_accounts.permissions.god_mode import IsGodMode
+from user_accounts.permissions import IsGodMode
 
 from .finance_review_lab import LabError, preview
 
