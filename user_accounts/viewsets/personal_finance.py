@@ -86,7 +86,7 @@ class FinanceTransactionViewSet(UserScopedModelViewSet):
     serializer_class = FinanceTransactionSerializer
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = super().get_queryset().filter(account__user=self.request.user)
         start = self.request.query_params.get("start")
         end = self.request.query_params.get("end")
         category = self.request.query_params.get("category")
@@ -238,10 +238,10 @@ class FinanceDashboardViewSet(viewsets.ViewSet):
             payment_date__lte=today,
         )
 
-        cash = accounts.filter(kind__in=[FinanceAccount.Kind.CHECKING, FinanceAccount.Kind.SAVINGS]).aggregate(v=Sum("current_balance"))["v"] or ZERO
+        cash = accounts.filter(currency="USD", kind__in=[FinanceAccount.Kind.CHECKING, FinanceAccount.Kind.SAVINGS]).aggregate(v=Sum("current_balance"))["v"] or ZERO
         debt = liabilities.aggregate(v=Sum("outstanding_balance"))["v"] or ZERO
 
-        credit_accounts = list(accounts.filter(kind=FinanceAccount.Kind.CREDIT_CARD))
+        credit_accounts = list(accounts.filter(currency="USD", kind=FinanceAccount.Kind.CREDIT_CARD))
         active_credit_accounts = [
             item for item in credit_accounts
             if str((item.metadata or {}).get("account_status", "OPEN")).upper() != "CLOSED"
@@ -300,6 +300,7 @@ class FinanceDashboardViewSet(viewsets.ViewSet):
                 "spending": spend,
                 "cash_flow": income - spend,
                 "recorded_spending_only": True,
+                "coverage_verified": False,
                 "categorized_refunds": recorded["categorized_refunds"],
                 "excluded_pending_count": recorded["excluded_pending_count"],
                 "review_activity": recorded["review_activity"],

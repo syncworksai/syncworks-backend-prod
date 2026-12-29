@@ -209,7 +209,7 @@ def _upsert_accounts(connection: FinanceConnection, accounts: list[dict]) -> dic
                 "official_name": item.get("official_name") or "",
                 "kind": _account_kind(item),
                 "mask": item.get("mask") or "",
-                "currency": balances.get("iso_currency_code") or "USD",
+                "currency": balances.get("iso_currency_code") or balances.get("unofficial_currency_code") or "UNKNOWN",
                 "current_balance": _decimal(balances.get("current")),
                 "available_balance": _decimal(balances.get("available")),
                 "credit_limit": _decimal(balances.get("limit")),

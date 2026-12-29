@@ -118,6 +118,12 @@ class BankSandboxSpendingTests(APITestCase):
         self.assertFalse(data["coverage_verified"])
         self.assertEqual(self.client.get(self.base+"transactions/spending-summary/?days=10000").status_code,400)
         self.assertEqual(self.client.get(url+"&user="+str(self.other.pk)).data["gross_categorized_purchases"],"120.00")
+        cad.kind=FinanceAccount.Kind.CHECKING
+        cad.current_balance=Decimal("900.00")
+        cad.save(update_fields=["kind","current_balance"])
+        account.current_balance=Decimal("100.00")
+        account.save(update_fields=["current_balance"])
+        self.assertEqual(self.client.get(self.base+"dashboard/").data["net_position"]["cash"],Decimal("100.00"))
         imported=FinanceTransaction.objects.get(user=self.owner,provider_transaction_id="synthetic-1")
         self.assertEqual(self.client.patch(self.base+f"transactions/{imported.pk}/",{"amount":"1.00"},format="json").status_code,400)
         self.assertEqual(self.client.delete(self.base+f"transactions/{imported.pk}/").status_code,400)
@@ -143,6 +149,10 @@ class BankSandboxSpendingTests(APITestCase):
         self.assertEqual(data["gross_categorized_purchases"],"0.00")
         self.assertEqual(data["transfer_activity"],"9.00")
         self.assertEqual(classify_flow(Decimal("-10"),"GENERAL_MERCHANDISE",""),"refund")
+        FinanceTransaction.objects.create(user=self.owner,account=account,date=timezone.localdate(),amount=Decimal("9.00"),category_primary="GENERAL_MERCHANDISE")
+        manual_review=self.client.get(self.base+"transactions/spending-summary/").data
+        self.assertEqual(manual_review["gross_categorized_purchases"],"0.00")
+        self.assertEqual(manual_review["review_activity"],"9.00")
 
     def test_transaction_only_sync_never_calls_liabilities(self):
         conn=FinanceConnection.objects.create(user=self.owner,provider_item_id="synthetic-item",encrypted_access_token="opaque",metadata={"provider_products":["transactions"]})
