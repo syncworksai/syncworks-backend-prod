@@ -412,16 +412,18 @@ class TicketViewSet(viewsets.ModelViewSet):
         qs = self._apply_archive_filter(self._base_queryset())
         action = getattr(self, "action", None)
 
-        # Explicit customer list scope is independent of the global account role.
-        # It must narrow even platform-admin/business accounts to their own visible requests.
-        if action == "list" and self.request.method == "GET" and self.request.query_params.get("scope") == "customer":
+        # Personal list and detail use the identical, explicit customer scope.
+        # Narrow even global platform-admin/business accounts to their own visible requests.
+        if action in {"list", "retrieve"} and self.request.method == "GET" and self.request.query_params.get("scope") == "customer":
             return qs.filter(customer_id=u.id, customer_visible=True).distinct().order_by("-created_at")
 
         if getattr(u, "is_superuser", False) or getattr(u, "is_platform_admin", False):
             return qs
 
         if role_is(u, "CUSTOMER"):
-            return qs.filter(customer_id=u.id).distinct().order_by("-created_at")
+            # This also protects a native customer who hand-crafts the URL
+            # without the frontend scope, including object writes and actions.
+            return qs.filter(customer_id=u.id, customer_visible=True).distinct().order_by("-created_at")
 
         if action == "marketplace":
             return qs.none()

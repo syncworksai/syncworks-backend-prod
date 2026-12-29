@@ -130,3 +130,19 @@ class TicketConversationScopeTests(TestCase):
         force_authenticate(request, user=self.tech)
         response = self.messages_view(request, ticket_id=self.other_ticket.id)
         self.assertEqual(response.status_code, 404)
+
+    def test_personal_inbox_excludes_hidden_and_other_customer_rows_even_with_business_header(self):
+        hidden = Ticket.objects.create(customer=self.customer, assigned_business=self.business, customer_visible=False)
+        other = Ticket.objects.create(customer=self.owner, assigned_business=self.business)
+        for user in (self.customer, self.owner):
+            response = self.list_call(user, "PERSONAL", business_header=True)
+            self.assertEqual(response.status_code, 200)
+            ids = {row["id"] for row in response.data["results"]}
+            self.assertNotIn(hidden.pk, ids)
+            self.assertEqual(ids, {self.assigned_ticket.pk, self.other_ticket.pk} if user == self.customer else {other.pk})
+        for ticket_id in (hidden.pk, other.pk):
+            request = self.factory.get(f"/api/v1/ticket-conversations/{ticket_id}/messages/?scope=PERSONAL", HTTP_X_BUSINESS_ID=str(self.business.pk))
+            force_authenticate(request, user=self.customer)
+            self.assertEqual(self.messages_view(request, ticket_id=ticket_id).status_code, 404)
+        business = self.list_call(self.owner, "BUSINESS", business_header=True)
+        self.assertIn(hidden.pk, {row["id"] for row in business.data["results"]})
