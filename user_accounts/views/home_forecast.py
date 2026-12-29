@@ -135,6 +135,20 @@ def _grid_for_point(latitude, longitude):
     return (office, x, y), city
 
 
+def _wind_mph(value):
+    # NWS forecast windSpeed is a bounded mph value/range. Do not parse arbitrary
+    # provider strings, infer a zero reading, or introduce a new provider read.
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"\s*(\d{1,3})(?:\s+to\s+(\d{1,3}))?\s+mph\s*", value, flags=re.I)
+    if not match:
+        return None
+    low, high = int(match.group(1)), int(match.group(2) or match.group(1))
+    if not 0 <= low <= high <= 150:
+        return None
+    return f"{low} mph" if low == high else f"{low}–{high} mph"
+
+
 def _load_grid_forecast(grid):
     office, x, y = grid
     properties = _provider_get(f"/gridpoints/{office}/{x},{y}/forecast").get("properties")
@@ -157,7 +171,8 @@ def _load_grid_forecast(grid):
         if temp is None and not description:
             continue
         periods.append({"name": _clean_text(period.get("name"), 80), "start": start.isoformat(), "end": end.isoformat(), "temp_f": temp,
-                        "description": description, "precipitation_probability": round(probability) if probability is not None else None})
+                        "description": description, "precipitation_probability": round(probability) if probability is not None else None,
+                        "wind_mph": _wind_mph(period.get("windSpeed"))})
     if not periods:
         raise ForecastUnavailable()
     updated = _date(properties.get("updated") or properties.get("updateTime"))
