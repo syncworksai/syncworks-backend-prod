@@ -275,7 +275,7 @@ class HouseholdProfileViewSet(viewsets.ModelViewSet):
             )
 
             briefing = build_finance_briefing(member) if (
-                share_summary or share_bills or share_income or share_transactions
+                share_summary or share_income or share_transactions
             ) else None
             visible_summary = {}
             if briefing and share_summary:
