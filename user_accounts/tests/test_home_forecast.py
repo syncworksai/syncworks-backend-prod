@@ -43,6 +43,14 @@ class HomeForecastTests(APITestCase):
              "shortForecast": "Partly Cloudy", "probabilityOfPrecipitation": {"value": probability}}
         ]}})
 
+    def hourly_response(self, humidity=63, dewpoint=-5, humidity_unit="wmoUnit:percent", dew_unit="wmoUnit:degC"):
+        now = timezone.now()
+        return response({"properties": {"periods": [
+            {"startTime": (now-timedelta(minutes=5)).isoformat(), "endTime": (now+timedelta(minutes=55)).isoformat(),
+             "relativeHumidity": {"value": humidity, "unitCode": humidity_unit},
+             "dewpoint": {"value": dewpoint, "unitCode": dew_unit}}
+        ]}})
+
     @patch("user_accounts.views.home_forecast.requests.get")
     def test_saved_profile_city_fallback_is_exact_coarse_and_no_settings_write(self, get):
         identity=PersonalIdentity.objects.create(user=self.owner,public_city="Montgomery",public_state="AL")
@@ -50,6 +58,7 @@ class HomeForecastTests(APITestCase):
             response({"features":[{"attributes":{"BASENAME":"Montgomery","STATE":"01","INTPTLAT":"+32.35","INTPTLON":"-86.28"}}]}),
             response({"properties":{"gridId":"BMX","gridX":90,"gridY":80,"relativeLocation":{"properties":{"city":"Different nearby city"}}}}),
             self.forecast_response(),
+            self.hourly_response(),
         ]
         self.client.force_authenticate(self.owner)
         result=self.client.get(URL)
@@ -64,7 +73,7 @@ class HomeForecastTests(APITestCase):
         identity.refresh_from_db()
         self.assertEqual(identity.public_city,"Montgomery")
         self.assertEqual(self.client.get(URL).data,result.data)
-        self.assertEqual(get.call_count,3)
+        self.assertEqual(get.call_count,4)
 
     @patch("user_accounts.views.home_forecast.requests.get")
     def test_authenticated_saved_home_only_and_shared_public_cache(self, get):
@@ -75,6 +84,7 @@ class HomeForecastTests(APITestCase):
         get.side_effect = [
             response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80, "forecast": "https://unexpected.invalid/private", "relativeLocation":{"properties":{"city":"Washington"}}}}),
             self.forecast_response(),
+            self.hourly_response(),
         ]
         self.client.force_authenticate(self.owner)
         first = self.client.get(URL, {"latitude": "0", "longitude": "0"})
@@ -86,19 +96,22 @@ class HomeForecastTests(APITestCase):
         self.assertNotIn("Unrelated saved city", str(first.data))
         self.assertEqual(first.data["forecast"]["temp_f"], 62)
         self.assertEqual(first.data["forecast"]["precipitation_probability"], 40)
+        self.assertEqual(first.data["hourly_moisture"]["humidity_percent"], 63)
+        self.assertEqual(first.data["hourly_moisture"]["dew_point_f"], 23)
         self.assertNotIn("latitude", str(first.data))
         self.assertNotIn("Synthetic address", str(first.data))
         self.assertEqual(get.call_args_list[0].args[0], "https://api.weather.gov/points/38.9,-77.0")
         self.assertEqual(get.call_args_list[1].args[0], "https://api.weather.gov/gridpoints/LWX/90,80/forecast")
-        for call in get.call_args_list:
+        self.assertEqual(get.call_args_list[2].args[0], "https://api.weather.gov/gridpoints/LWX/90,80/forecast/hourly")
+        for index, call in enumerate(get.call_args_list):
             self.assertEqual(call.kwargs["allow_redirects"], False)
-            self.assertEqual(call.kwargs["timeout"], (2, 4))
+            self.assertEqual(call.kwargs["timeout"], (1, 2) if index == 2 else (2, 4))
             self.assertNotIn("Authorization", call.kwargs["headers"])
             self.assertIn("SyncWorks", call.kwargs["headers"]["User-Agent"])
         self.client.force_authenticate(self.other)
         other = self.client.get(URL)
         self.assertEqual(other.data, first.data)
-        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_count, 3)
 
     @patch("user_accounts.views.home_forecast.requests.get")
     def test_no_provisioning_or_provider_read_for_missing_disabled_foreign_or_no_coordinates(self, get):
@@ -145,10 +158,55 @@ class HomeForecastTests(APITestCase):
     def test_missing_probability_is_not_zero(self, get):
         self.home(self.owner)
         self.client.force_authenticate(self.owner)
-        get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(None)]
+        get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(None), self.hourly_response(None, None)]
         result = self.client.get(URL).data
         self.assertIsNone(result["forecast"]["precipitation_probability"])
         self.assertEqual(result["location_city"], "")
+        self.assertIsNone(result["hourly_moisture"])
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_hourly_moisture_optional_and_failure_cached(self, get):
+        self.home(self.owner)
+        self.client.force_authenticate(self.owner)
+        get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(), response({}, code=503)]
+        first = self.client.get(URL).data
+        self.assertTrue(first["available"])
+        self.assertIsNone(first["hourly_moisture"])
+        self.assertEqual(self.client.get(URL).data, first)
+        self.assertEqual(get.call_count, 3)
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_hourly_moisture_partial_data_and_valid_units(self, get):
+        self.home(self.owner)
+        self.client.force_authenticate(self.owner)
+        get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(),
+                           self.hourly_response(0, 32, humidity_unit="bad", dew_unit="wmoUnit:degF")]
+        data = self.client.get(URL).data
+        self.assertTrue(data["available"])
+        self.assertIsNone(data["hourly_moisture"]["humidity_percent"])
+        self.assertEqual(data["hourly_moisture"]["dew_point_f"], 32)
+        group = ("LWX", 90, 80)
+        with nws._lock:
+            nws._cache.pop(("hourly-moisture", *group))
+        get.side_effect = [self.hourly_response(0, 0)]
+        actual = self.client.get(URL).data["hourly_moisture"]
+        self.assertEqual(actual["humidity_percent"], 0)
+        self.assertEqual(actual["dew_point_f"], 32)
+
+    @patch("user_accounts.views.home_forecast.requests.get")
+    def test_future_hour_does_not_imply_current_hourly_values(self, get):
+        self.home(self.owner)
+        self.client.force_authenticate(self.owner)
+        future = timezone.now() + timedelta(hours=2)
+        get.side_effect = [response({"properties": {"gridId": "LWX", "gridX": 90, "gridY": 80}}), self.forecast_response(),
+            response({"properties": {"periods": [{"startTime": future.isoformat(), "endTime": (future+timedelta(hours=1)).isoformat(),
+                "relativeHumidity": {"unitCode": "wmoUnit:percent", "value": 95}}]}})]
+        result = self.client.get(URL).data
+        self.assertTrue(result["available"])
+        self.assertIsNone(result["hourly_moisture"])
+
+    def test_hourly_deadline_skips_optional_provider(self):
+        self.assertIsNone(nws._hourly_moisture(("LWX", 90, 80), -1))
 
     def test_city_label_rejects_coordinate_or_street_like_provider_values(self):
         for value in (None, {"city":"Town"}, "123 Main St", "32.4,-86.3", "https://private.example"):
