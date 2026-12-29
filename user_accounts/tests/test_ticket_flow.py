@@ -550,6 +550,7 @@ class CustomerTicketScopeTests(APITestCase):
         self.assertEqual(response.status_code, 200, response.data)
 
     def test_business_owner_personal_retrieve_matches_list(self):
+        from user_accounts.models import Business, Ticket
         sbo = User.objects.create_user(username="scope-sbo", email="scope-sbo@example.com", role=Roles.SBO)
         own_business = Business.objects.create(name="Scope SBO provider", owner=sbo)
         own_ticket = Ticket.objects.create(customer=sbo, work_title="Personal SBO fixture")
