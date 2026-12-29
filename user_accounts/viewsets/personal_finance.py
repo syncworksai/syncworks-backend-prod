@@ -8,6 +8,7 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -32,6 +33,7 @@ from user_accounts.serializers.personal_finance import (
     FinanceObligationSerializer,
     FinanceTransactionSerializer,
 )
+from user_accounts.services.finance_spending import summarize_spending
 from user_accounts.services.plaid_finance import create_link_token, exchange_public_token, plaid_is_configured, sync_connection, create_reconnect_token, disconnect_connection, FinanceConnectionUnavailable
 
 
@@ -97,6 +99,38 @@ class FinanceTransactionViewSet(UserScopedModelViewSet):
         return qs
 
 
+    def perform_update(self, serializer):
+        if serializer.instance.provider_transaction_id:
+            raise ValidationError({"detail": "Linked provider transaction history is read-only."})
+        super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        if instance.provider_transaction_id:
+            raise ValidationError({"detail": "Linked provider transaction history is read-only."})
+        super().perform_destroy(instance)
+
+    @action(detail=False, methods=["get"], url_path="spending-summary")
+    def spending_summary(self, request):
+        days = request.query_params.get("days", "30")
+        if days not in {"7", "30", "90"}:
+            return Response({"detail": "Choose 7, 30 or 90 days."}, status=status.HTTP_400_BAD_REQUEST)
+        end = timezone.localdate()
+        start = end - timedelta(days=int(days) - 1)
+        # No household parameter, account ids or user ids accepted. Existing
+        # imported history and manual transactions are scoped to the owner.
+        rows = FinanceTransaction.objects.filter(
+            user=request.user, account__user=request.user, account__is_hidden=False,
+            date__gte=start, date__lte=end,
+        ).select_related("account").order_by("date", "id")
+        summary = summarize_spending(rows.iterator(chunk_size=500), start, end)
+        summary["last_successful_sync"] = FinanceConnection.objects.filter(
+            user=request.user, last_synced_at__isnull=False,
+        ).order_by("-last_synced_at").values_list("last_synced_at", flat=True).first()
+        summary["scope"] = "personal_recorded_history"
+        summary["coverage_verified"] = False
+        return Response(summary)
+
+
 class FinanceIncomeSourceViewSet(UserScopedModelViewSet):
     queryset = FinanceIncomeSource.objects.all()
     serializer_class = FinanceIncomeSourceSerializer
@@ -122,13 +156,17 @@ class FinanceConnectionViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=["get"], url_path="plaid/status")
     def plaid_status(self, request):
         return Response({
-            "configured": plaid_is_configured(),
+            "configured": plaid_is_configured(request.user),
             "provider": "PLAID",
-            "environment": (os.getenv("PLAID_ENV") or "sandbox").lower(),
+            "environment": "sandbox",
+            "sandbox_only": True,
+            "read_only": True,
         })
 
     @action(detail=False, methods=["post"], url_path="plaid/link-token")
     def plaid_link_token(self, request):
+        if request.data.get("confirmed") is not True:
+            return Response({"detail": "Confirm read-only sandbox consent first."}, status=status.HTTP_400_BAD_REQUEST)
         try:
             return Response(create_link_token(request.user), status=status.HTTP_200_OK)
         except Exception:
@@ -139,9 +177,11 @@ class FinanceConnectionViewSet(viewsets.ReadOnlyModelViewSet):
         public_token = request.data.get("public_token")
         if not public_token:
             return Response({"detail": "public_token is required."}, status=status.HTTP_400_BAD_REQUEST)
-        institution = request.data.get("institution") or {}
+        consent_intent = request.data.get("consent_intent")
+        if not isinstance(consent_intent, str) or not consent_intent:
+            return Response({"detail": "Link consent is required."}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            connection = exchange_public_token(request.user, public_token, institution=institution)
+            connection = exchange_public_token(request.user, public_token, consent_intent=consent_intent)
         except Exception:
             return Response({"detail": "Bank connection could not be completed. Review connection status before retrying."}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(FinanceConnectionSerializer(connection).data, status=status.HTTP_201_CREATED)
@@ -212,9 +252,9 @@ class FinanceDashboardViewSet(viewsets.ViewSet):
         credit_balance = sum((max(item.current_balance or ZERO, ZERO) for item in active_credit_accounts), ZERO)
         utilization = float((credit_balance / credit_limit) * 100) if credit_limit else None
 
-        spend = tx.filter(amount__gt=0, is_transfer=False).aggregate(v=Sum("amount"))["v"] or ZERO
-        income_raw = tx.filter(amount__lt=0, is_transfer=False).aggregate(v=Sum("amount"))["v"] or ZERO
-        income = abs(income_raw)
+        recorded = summarize_spending(tx.filter(account__user=user, account__is_hidden=False).select_related("account").iterator(chunk_size=500), month_start, today)
+        spend = Decimal(recorded["gross_categorized_purchases"])
+        income = Decimal(recorded["recorded_income"])
         manual_debt_paid = manual_payments.aggregate(v=Sum("amount"))["v"] or ZERO
         estimated_interest_saved = manual_payments.aggregate(v=Sum("estimated_interest_saved_next_30_days"))["v"] or ZERO
 
@@ -240,7 +280,7 @@ class FinanceDashboardViewSet(viewsets.ViewSet):
         due_total = due.aggregate(v=Sum("expected_amount"))["v"] or ZERO
         liability_due = liabilities.filter(next_payment_date__gte=today, next_payment_date__lte=next_30)
         liability_due_total = liability_due.aggregate(v=Sum("next_payment_amount"))["v"] or ZERO
-        category_rows = tx.filter(amount__gt=0, is_transfer=False).values("category_primary").annotate(total=Sum("amount")).order_by("-total")[:8]
+        category_rows = [{"category_primary": row["category"], "total": row["amount"]} for row in recorded["categories"][:8]]
         connections = FinanceConnection.objects.filter(user=user)
         last_synced = connections.exclude(last_synced_at=None).order_by("-last_synced_at").values_list("last_synced_at", flat=True).first()
 
@@ -259,6 +299,10 @@ class FinanceDashboardViewSet(viewsets.ViewSet):
                 "income": income,
                 "spending": spend,
                 "cash_flow": income - spend,
+                "recorded_spending_only": True,
+                "categorized_refunds": recorded["categorized_refunds"],
+                "excluded_pending_count": recorded["excluded_pending_count"],
+                "review_activity": recorded["review_activity"],
                 "manual_debt_payments": manual_debt_paid,
                 "estimated_interest_saved_next_30_days": estimated_interest_saved,
                 "remaining_debt_minimums": remaining_minimums_this_month,
