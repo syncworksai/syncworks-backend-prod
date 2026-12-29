@@ -116,13 +116,19 @@ def build_ticket_workflow(ticket: Ticket, request=None) -> dict[str, Any]:
 
     user = _request_user(request)
     status = _upper(ticket.status) or "NEW"
-    active_business = _active_business(request)
+    # Explicit read-only personal scope must not carry elevated business capabilities.
+    personal_scope = bool(
+        request is not None
+        and request.method == "GET"
+        and request.query_params.get("scope") == "customer"
+    )
+    active_business = None if personal_scope else _active_business(request)
     member = _membership(user, active_business)
     latest_quote = _latest_quote(ticket)
     latest_invoice = _latest_invoice(ticket)
 
     is_platform = bool(
-        user
+        user and not personal_scope
         and (getattr(user, "is_superuser", False) or getattr(user, "is_platform_admin", False))
     )
     is_customer = bool(user and ticket.customer_id == getattr(user, "id", None))

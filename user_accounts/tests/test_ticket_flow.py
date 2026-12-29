@@ -525,3 +525,41 @@ class CustomerTicketScopeTests(APITestCase):
         response=self.client.get("/api/v1/tickets/")
         self.assertEqual(response.status_code,200)
         self.assertTrue({self.customer_ticket.pk,self.admin_ticket.pk,self.other_ticket.pk,self.hidden.pk}.issubset({row["id"] for row in response.data["results"]}))
+
+    def test_personal_retrieve_requires_same_visible_customer_and_ignores_stale_business(self):
+        for user, own, denied in (
+            (self.customer, self.customer_ticket, [self.admin_ticket, self.other_ticket, self.hidden]),
+            (self.other, self.other_ticket, [self.customer_ticket, self.admin_ticket, self.hidden]),
+            (self.admin, self.admin_ticket, [self.customer_ticket, self.other_ticket, self.hidden]),
+        ):
+            self.client.force_authenticate(user)
+            detail = self.client.get(f"/api/v1/tickets/{own.pk}/?scope=customer", HTTP_X_BUSINESS_ID=str(self.business.pk))
+            self.assertEqual(detail.status_code, 200, detail.data)
+            self.assertEqual(detail.data["id"], own.pk)
+            self.assertEqual(detail.data["customer"], user.pk)
+            permissions = detail.data["workflow"]["permissions"]
+            self.assertTrue(permissions["is_customer"])
+            self.assertFalse(permissions["is_business_actor"])
+            self.assertFalse(permissions["can_manage"])
+            for ticket in denied:
+                response = self.client.get(f"/api/v1/tickets/{ticket.pk}/?scope=customer", HTTP_X_BUSINESS_ID=str(self.business.pk))
+                self.assertEqual(response.status_code, 404, response.data)
+        # No changes to the separate authorized admin route.
+        self.client.force_authenticate(self.admin)
+        response = self.client.get(f"/api/v1/tickets/{self.other_ticket.pk}/")
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_business_owner_personal_retrieve_matches_list(self):
+        from user_accounts.models import Business, Ticket
+        sbo = User.objects.create_user(username="scope-sbo", email="scope-sbo@example.com", role=Roles.SBO)
+        own_business = Business.objects.create(name="Scope SBO provider", owner=sbo)
+        own_ticket = Ticket.objects.create(customer=sbo, work_title="Personal SBO fixture")
+        assigned_ticket = Ticket.objects.create(customer=self.other, assigned_business=own_business, work_title="Business only fixture")
+        self.assertEqual(self.personal_ids(sbo, HTTP_X_BUSINESS_ID=str(own_business.pk)), {own_ticket.pk})
+        detail = self.client.get(f"/api/v1/tickets/{own_ticket.pk}/?scope=customer", HTTP_X_BUSINESS_ID=str(own_business.pk))
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.data["customer"], sbo.pk)
+        denied = self.client.get(f"/api/v1/tickets/{assigned_ticket.pk}/?scope=customer", HTTP_X_BUSINESS_ID=str(own_business.pk))
+        self.assertEqual(denied.status_code, 404, denied.data)
+        business_detail = self.client.get(f"/api/v1/tickets/{assigned_ticket.pk}/", HTTP_X_BUSINESS_ID=str(own_business.pk))
+        self.assertEqual(business_detail.status_code, 200, business_detail.data)
