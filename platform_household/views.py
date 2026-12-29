@@ -20,7 +20,10 @@ from .serializers import HouseholdGoalSerializer, HouseholdMemberSettingsSeriali
 
 
 def active_household_ids(user):
-    group_ids = GroupMembership.objects.filter(user=user, status=GroupMembership.Status.ACTIVE).values_list("group_id", flat=True)
+    group_ids = GroupMembership.objects.filter(
+        user=user, status=GroupMembership.Status.ACTIVE, group__kind=SocialGroup.Kind.HOUSEHOLD,
+        group__is_active=True, group__visibility__in=[SocialGroup.Visibility.PRIVATE, SocialGroup.Visibility.INVITE_ONLY],
+    ).values_list("group_id", flat=True)
     return HouseholdProfile.objects.filter(group_id__in=group_ids).values_list("id", flat=True)
 
 
@@ -34,7 +37,9 @@ def can_manage_household(user, household):
 
 
 def is_active_member(user, household):
-    return GroupMembership.objects.filter(group=household.group, user=user, status=GroupMembership.Status.ACTIVE).exists()
+    return GroupMembership.objects.filter(group=household.group, user=user, status=GroupMembership.Status.ACTIVE,
+        group__kind=SocialGroup.Kind.HOUSEHOLD, group__is_active=True,
+        group__visibility__in=[SocialGroup.Visibility.PRIVATE, SocialGroup.Visibility.INVITE_ONLY]).exists()
 
 
 def ensure_assignee(household, user):
@@ -229,13 +234,11 @@ class HouseholdProfileViewSet(viewsets.ModelViewSet):
                 status=GroupMembership.Status.ACTIVE,
             ).select_related("user")
         )
-        settings_by_user = {}
-        for membership in memberships:
-            settings_obj, _ = HouseholdMemberSettings.objects.get_or_create(
-                household=household,
-                user=membership.user,
-            )
-            settings_by_user[membership.user_id] = settings_obj
+        # This financial read must not initialize another member's profile.
+        # Missing settings are private by default.
+        settings_by_user = {row.user_id: row for row in HouseholdMemberSettings.objects.filter(
+            household=household, user_id__in=[membership.user_id for membership in memberships],
+        )}
 
         owner_labels = {}
         members_payload = []
@@ -251,7 +254,7 @@ class HouseholdProfileViewSet(viewsets.ModelViewSet):
 
         for membership in memberships:
             member = membership.user
-            member_settings = settings_by_user[member.id]
+            member_settings = settings_by_user.get(member.id)
             display_name = (
                 f"{getattr(member, 'first_name', '')} {getattr(member, 'last_name', '')}".strip()
                 or getattr(member, "email", "")
@@ -260,19 +263,19 @@ class HouseholdProfileViewSet(viewsets.ModelViewSet):
             owner_labels[member.id] = display_name
             is_self = member.id == request.user.id
 
-            share_summary = is_self or member_settings.share_finance_summary
-            share_accounts = is_self or member_settings.share_finance_accounts
-            share_bills = is_self or member_settings.share_finance_bills
-            share_income = is_self or member_settings.share_finance_income
-            share_transactions = is_self or member_settings.share_finance_transactions
-            share_budgets = is_self or member_settings.share_finance_budgets
+            share_summary = is_self or bool(getattr(member_settings, "share_finance_summary", False))
+            share_accounts = is_self or bool(getattr(member_settings, "share_finance_accounts", False))
+            share_bills = is_self or bool(getattr(member_settings, "share_finance_bills", False))
+            share_income = is_self or bool(getattr(member_settings, "share_finance_income", False))
+            share_transactions = is_self or bool(getattr(member_settings, "share_finance_transactions", False))
+            share_budgets = is_self or bool(getattr(member_settings, "share_finance_budgets", False))
             share_with_ai = is_self or (
-                member_settings.share_finance_summary
-                and member_settings.share_finance_with_ai
+                bool(getattr(member_settings, "share_finance_summary", False))
+                and bool(getattr(member_settings, "share_finance_with_ai", False))
             )
 
             briefing = build_finance_briefing(member) if (
-                share_summary or share_income or share_transactions
+                share_summary or share_bills or share_income or share_transactions
             ) else None
             visible_summary = {}
             if briefing and share_summary:
@@ -336,13 +339,13 @@ class HouseholdProfileViewSet(viewsets.ModelViewSet):
                 "is_self": is_self,
                 "privacy_status": "MY_FINANCE" if is_self else ("SHARED" if share_summary else "PRIVATE"),
                 "sharing": {
-                    "summary": member_settings.share_finance_summary,
-                    "accounts": member_settings.share_finance_accounts,
-                    "bills": member_settings.share_finance_bills,
-                    "income": member_settings.share_finance_income,
-                    "transactions": member_settings.share_finance_transactions,
-                    "budgets": member_settings.share_finance_budgets,
-                    "with_ai": member_settings.share_finance_with_ai,
+                    "summary": bool(getattr(member_settings, "share_finance_summary", False)),
+                    "accounts": bool(getattr(member_settings, "share_finance_accounts", False)),
+                    "bills": bool(getattr(member_settings, "share_finance_bills", False)),
+                    "income": bool(getattr(member_settings, "share_finance_income", False)),
+                    "transactions": bool(getattr(member_settings, "share_finance_transactions", False)),
+                    "budgets": bool(getattr(member_settings, "share_finance_budgets", False)),
+                    "with_ai": bool(getattr(member_settings, "share_finance_with_ai", False)),
                 },
                 "summary": visible_summary if visible_summary else None,
                 "details": details,
@@ -372,7 +375,7 @@ class HouseholdProfileViewSet(viewsets.ModelViewSet):
             },
             "plan_1": plan_1,
             "members": members_payload,
-            "privacy_note": "Each finance record stays owned by its user. Household totals only include data that user chose to share; your own data is always visible to you.",
+            "privacy_note": "Each finance record stays owned by its user. Household totals are recorded planning figures, not verified bank balances. Your own data is visible to you; existing household-wide preferences are not permission to forward another member's records to an assistant.",
         })
 
 
