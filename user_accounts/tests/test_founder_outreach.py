@@ -321,3 +321,61 @@ class FounderOutreachTests(TestCase):
         self.assertEqual(self.first.owner_id,self.owner.pk)
         self.assertEqual(self.preview(data)["recipient_count"],1)
         self.assertEqual(Notification.objects.count(),0)
+
+    def test_selected_multiple_users_sends_exact_eligible_recipients_once(self):
+        data = self.payload(ids=[self.owner.pk, self.other.pk, self.owner.pk,
+                                 self.optout.pk, self.test_account.pk])
+        receipt = self.preview(data)
+        self.assertEqual(receipt["target_count"], 4)
+        self.assertEqual(receipt["recipient_count"], 2)
+        self.assertEqual(receipt["excluded_count"], 2)
+        expected = {self.owner.pk, self.other.pk}
+        self.assertEqual({row["id"] for row in receipt["recipient_sample"]}, expected)
+        self.assertEqual({row["id"] for row in receipt["excluded_sample"]},
+                         {self.optout.pk, self.test_account.pk})
+        changed = {**data, "ids": data["ids"] + [self.member.pk]}
+        self.assertEqual(self.send(changed, receipt["preview_token"]).status_code, 400)
+        self.assertEqual(Notification.objects.count(), 0)
+        result = self.send(data, receipt["preview_token"])
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assertEqual(result.data["recipients"], 2)
+        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(set(Notification.objects.values_list("recipient_id", flat=True)), expected)
+        retry = self.send({**data, "ids": list(reversed(data["ids"]))}, receipt["preview_token"])
+        self.assertEqual(retry.status_code, 200)
+        self.assertTrue(retry.data["already_sent"])
+        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(AuditLog.objects.filter(action="FOUNDER_INBOX_BROADCAST").count(), 1)
+
+    def test_selected_multiple_businesses_dedupes_owners_and_excludes_demo(self):
+        data = self.payload("BUSINESSES", [self.first.pk, self.second.pk,
+                            self.third.pk, self.demo.pk, self.disabled.pk, self.first.pk])
+        receipt = self.preview(data)
+        self.assertEqual(receipt["target_count"], 5)
+        self.assertEqual(receipt["recipient_count"], 2)
+        self.assertEqual(receipt["duplicate_owner_count"], 1)
+        self.assertEqual(receipt["excluded_count"], 2)
+        expected = {self.owner.pk, self.other.pk}
+        self.assertEqual({row["id"] for row in receipt["recipient_sample"]}, expected)
+        self.assertEqual({row["id"] for row in receipt["excluded_sample"]},
+                         {self.demo.pk, self.disabled.pk})
+        result = self.send(data, receipt["preview_token"])
+        self.assertEqual(result.status_code, 201, result.data)
+        self.assertEqual(result.data["recipients"], 2)
+        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(set(Notification.objects.values_list("recipient_id", flat=True)), expected)
+        self.assertFalse(Notification.objects.filter(recipient=self.member).exists())
+        retry = self.send(data, receipt["preview_token"])
+        self.assertEqual(retry.status_code, 200)
+        self.assertTrue(retry.data["already_sent"])
+        self.assertEqual(Notification.objects.count(), 2)
+
+    def test_no_eligible_targets_refuses_even_confirmed_send(self):
+        data = self.payload(ids=[self.optout.pk, self.test_account.pk, self.unverified.pk])
+        receipt = self.preview(data)
+        self.assertEqual(receipt["recipient_count"], 0)
+        self.assertEqual(receipt["excluded_count"], 3)
+        result = self.send(data, receipt["preview_token"])
+        self.assertEqual(result.status_code, 400, result.data)
+        self.assertEqual(Notification.objects.count(), 0)
+        self.assertFalse(AuditLog.objects.filter(action="FOUNDER_INBOX_BROADCAST").exists())
