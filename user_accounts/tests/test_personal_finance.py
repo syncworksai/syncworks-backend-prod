@@ -112,6 +112,7 @@ class PersonalFinanceFoundationTests(APITestCase):
             name="Cash Flow Unlock",
             kind=FinanceLiability.Kind.PERSONAL_LOAN,
             outstanding_balance=Decimal("1103.69"),
+            apr=Decimal("10.00"),
             minimum_payment=Decimal("538.00"),
             is_manual=True,
         )
@@ -123,6 +124,56 @@ class PersonalFinanceFoundationTests(APITestCase):
         self.assertEqual(Decimal(str(response.data["plan_1"]["known_minimum_payments"])), Decimal("813.00"))
         self.assertEqual(response.data["plan_1"]["priority"][1]["name"], "Cash Flow Unlock")
         self.assertEqual(response.data["plan_1"]["priority"][2]["name"], "Large High APR")
+
+    def test_plan_1_preserves_disputed_closed_collection_balances_and_withholds_unverified_target(self):
+        def debt(name, balance, apr=None, minimum=Decimal("25"), metadata=None, account=None):
+            return FinanceLiability.objects.create(
+                user=self.user, name=name, kind=FinanceLiability.Kind.CREDIT_CARD,
+                account=account, outstanding_balance=balance, apr=apr,
+                minimum_payment=minimum, metadata=metadata or {}, is_manual=True,
+            )
+        closed_account = FinanceAccount.objects.create(
+            user=self.user, name="Closed fixture", kind=FinanceAccount.Kind.CREDIT_CARD,
+            metadata={"account_status": "CLOSED"}, is_manual=True,
+        )
+        closed = debt("Closed fixture", Decimal("900"), Decimal("29"), account=closed_account)
+        disputed = debt("Card (disputed)", Decimal("700"), Decimal("35"))
+        collection = debt("Collection fixture", Decimal("600"), Decimal("19"), metadata={"account_status": "COLLECTION"})
+        unknown_apr = debt("Unverified APR", Decimal("500"), None)
+        unknown_minimum = debt("Unverified minimum", Decimal("400"), Decimal("30"), minimum=None)
+        unknown_balance = debt("Unverified balance", None, Decimal("20"))
+        known = debt("Documented card", Decimal("1000"), Decimal("23"))
+        response = self.client.get("/api/v1/personal-finance/automation/?extra_monthly=100")
+        self.assertEqual(response.status_code, 200)
+        plan = response.data["plan_1"]
+        self.assertEqual(Decimal(str(plan["total_debt"])), Decimal("4100"))
+        self.assertTrue(plan["comparison_incomplete"])
+        self.assertIsNone(plan["first_target"])
+        self.assertIsNone(plan["target_monthly_payment"])
+        self.assertEqual({row["id"] for row in plan["priority"]}, {known.id})
+        self.assertEqual({row["id"] for row in plan["review_only"]},
+                         {closed.id, disputed.id, collection.id, unknown_apr.id, unknown_minimum.id, unknown_balance.id})
+        self.assertEqual({row["id"] for row in plan["missing_data"]},
+                         {unknown_apr.id, unknown_minimum.id, unknown_balance.id, known.id})
+        self.assertEqual([row["id"] for row in response.data["debt_strategy"]["avalanche"]], [known.id])
+        self.assertNotIn("EXTRA_DEBT_PAYMENT", [row["code"] for row in response.data["actions"]])
+        self.assertNotIn("REVIEW_DEBT_PLAN", [row["code"] for row in response.data["actions"]])
+
+    def test_plan_1_excludes_review_only_accounts_even_with_complete_open_rates(self):
+        for name, metadata, apr in (
+            ("Closed fixture", {"account_status": "CLOSED"}, Decimal("30")),
+            ("Disputed fixture", {"disputed": True}, Decimal("35")),
+            ("Review open", {"account_status": "OPEN"}, Decimal("22")),
+        ):
+            FinanceLiability.objects.create(user=self.user, name=name, outstanding_balance=Decimal("1200"),
+                                           apr=apr, minimum_payment=Decimal("50"), metadata=metadata)
+        response = self.client.get("/api/v1/personal-finance/automation/")
+        self.assertEqual(response.status_code, 200)
+        plan = response.data["plan_1"]
+        self.assertEqual([row["name"] for row in plan["priority"]], ["Review open"])
+        self.assertEqual(plan["first_target"]["name"], "Review open")
+        self.assertEqual({row["name"] for row in plan["review_only"]}, {"Closed fixture", "Disputed fixture"})
+        self.assertEqual(Decimal(str(plan["total_debt"])), Decimal("3600"))
 
     def test_manual_card_endpoint_creates_account_and_liability_together(self):
         response = self.client.post(
