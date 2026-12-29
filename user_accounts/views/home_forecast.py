@@ -172,7 +172,8 @@ def _load_grid_forecast(grid):
             continue
         periods.append({"name": _clean_text(period.get("name"), 80), "start": start.isoformat(), "end": end.isoformat(), "temp_f": temp,
                         "description": description, "precipitation_probability": round(probability) if probability is not None else None,
-                        "wind_mph": _wind_mph(period.get("windSpeed"))})
+                        "wind_mph": _wind_mph(period.get("windSpeed")),
+                        "is_daytime": period.get("isDaytime") if type(period.get("isDaytime")) is bool else None})
     if not periods:
         raise ForecastUnavailable()
     updated = _date(properties.get("updated") or properties.get("updateTime"))
@@ -284,11 +285,12 @@ def _forecast(latitude, longitude, deadline):
         return _load_grid_forecast(grid)
     result = _cached(("grid", *grid), FORECAST_TTL, load_grid)
     now = timezone.now()
-    period = next((row for row in result["periods"] if _date(row["end"]) > now), None)
+    upcoming = sorted((row for row in result["periods"] if _date(row["end"]) > now), key=lambda row: _date(row["start"]))[:14]
+    period = upcoming[0] if upcoming else None
     if period is None:
         raise ForecastUnavailable()
     return {"available": True, "source": "NWS", "kind": "FORECAST", "location_type": "SAVED_HOME_COARSE",
-            "forecast": period, "hourly_moisture": _hourly_moisture(grid, deadline, allow_fetch=cold_grid), "location_city": city, "fetched_at": result["fetched_at"], "issued_at": result["issued_at"]}
+            "forecast": period, "forecast_periods": upcoming, "hourly_moisture": _hourly_moisture(grid, deadline, allow_fetch=cold_grid), "location_city": city, "fetched_at": result["fetched_at"], "issued_at": result["issued_at"]}
 
 
 def _weather_enabled(user):
