@@ -159,6 +159,22 @@ def _dollars_to_utilization(balance: Decimal, limit: Decimal | None, target_pct:
     return max(ZERO, balance - target_balance).quantize(CENT)
 
 
+def _payoff_review_reason(item: FinanceLiability) -> str | None:
+    """Do not turn a recorded disputed, closed, or collection balance into a payoff instruction."""
+    meta = item.metadata or {}
+    account_meta = (getattr(item.account, "metadata", None) or {}) if item.account_id else {}
+    statuses = {str(source.get("account_status") or "").strip().upper() for source in (meta, account_meta)}
+    if (any(source.get("disputed") is True or str(source.get("dispute_status") or "").strip().upper() in
+            {"DISPUTED", "OPEN", "PENDING", "UNDER_INVESTIGATION"} for source in (meta, account_meta))
+            or "DISPUTED" in statuses or re.search(r"\bdisputed\b", item.name or "", re.IGNORECASE)):
+        return "Disputed balance — kept in debt inventory; verify resolution before any payoff recommendation."
+    if "CLOSED" in statuses:
+        return "Closed account — balance is still recorded; verify account/payment status separately."
+    if statuses & {"COLLECTION", "COLLECTIONS"}:
+        return "Collection account — verify the current obligation separately."
+    return None
+
+
 def _debt_row(item: FinanceLiability, rank: int | None = None, owner_labels: dict[int, str] | None = None) -> dict:
     balance = item.outstanding_balance or ZERO
     limit = _credit_limit(item)
@@ -185,6 +201,7 @@ def _debt_row(item: FinanceLiability, rank: int | None = None, owner_labels: dic
         "to_30_percent": _dollars_to_utilization(balance, limit, 30),
         "promo_apr_end_date": promo_end,
         "account_status": (item.metadata or {}).get("account_status", ""),
+        "review_reason": _payoff_review_reason(item),
         "paid_this_cycle": bool((item.metadata or {}).get("paid_this_cycle", False)),
     }
 
@@ -203,14 +220,27 @@ def build_debt_plan_1(
     """
     today = timezone.localdate()
     extra_monthly = max(ZERO, _decimal(extra_monthly))
-    items = [item for item in liabilities if (item.outstanding_balance or ZERO) > 0]
+    all_items = list(liabilities)
+    items = [item for item in all_items if (item.outstanding_balance or ZERO) > 0]
+    unknown_balances = [item for item in all_items if item.outstanding_balance is None and _payoff_review_reason(item) is None]
     rows = [_debt_row(item, owner_labels=owner_labels) for item in items]
 
     known_minimums = sum((_decimal(row["minimum_payment"]) for row in rows if row["minimum_payment"] is not None), ZERO)
     total_debt = sum((_decimal(row["balance"]) for row in rows), ZERO)
 
+    review_only = []
+    eligible_rows = []
     missing_data = []
+    comparison_incomplete = bool(unknown_balances)
+    for item in unknown_balances:
+        row = {**_debt_row(item, owner_labels=owner_labels), "balance": None,
+               "review_reason": "Balance needs verification before ranking."}
+        review_only.append(row)
+        missing_data.append({"id": row["id"], "name": row["name"], "owner_name": row["owner_name"], "missing": ["balance"]})
     for row in rows:
+        if row["review_reason"]:
+            review_only.append(row.copy())
+            continue
         missing = []
         if row["apr"] is None:
             missing.append("APR")
@@ -218,6 +248,11 @@ def build_debt_plan_1(
             missing.append("minimum payment")
         if row["kind"] == FinanceLiability.Kind.CREDIT_CARD and row["credit_limit"] is None:
             missing.append("credit limit")
+        if row["apr"] is None or row["minimum_payment"] is None:
+            comparison_incomplete = True
+            review_only.append({**row, "review_reason": "APR or minimum payment needs verification before ranking."})
+        else:
+            eligible_rows.append(row)
         if missing:
             missing_data.append({
                 "id": row["id"],
@@ -226,9 +261,8 @@ def build_debt_plan_1(
                 "missing": missing,
             })
 
-    known_interest = [row for row in rows if row["apr"] is not None and _decimal(row["apr"]) > 0]
-    zero_interest = [row for row in rows if row["apr"] is not None and _decimal(row["apr"]) <= 0]
-    unknown_apr = [row for row in rows if row["apr"] is None]
+    known_interest = [row for row in eligible_rows if _decimal(row["apr"]) > 0]
+    zero_interest = [row for row in eligible_rows if _decimal(row["apr"]) <= 0]
 
     quick_wins = [
         row for row in known_interest
@@ -244,7 +278,7 @@ def build_debt_plan_1(
     # the amount may be a temporary past-due/catch-up payment rather than the
     # normal recurring minimum.
     cash_flow_unlocks = [
-        row for row in rows
+        row for row in eligible_rows
         if row["minimum_payment"] is not None
         and _decimal(row["balance"]) > 0
         and (_decimal(row["minimum_payment"]) / _decimal(row["balance"])) >= Decimal("0.20")
@@ -270,11 +304,6 @@ def build_debt_plan_1(
     priority.extend(row for row in interest_order if row["id"] not in used_ids)
     used_ids = {row["id"] for row in priority}
     priority.extend(
-        row for row in sorted(unknown_apr, key=lambda row: float(_decimal(row["balance"])))
-        if row["id"] not in used_ids
-    )
-    used_ids = {row["id"] for row in priority}
-    priority.extend(
         row for row in sorted(zero_interest, key=lambda row: float(_decimal(row["balance"])))
         if row["id"] not in used_ids
     )
@@ -282,24 +311,26 @@ def build_debt_plan_1(
     cash_flow_unlock_ids = {row["id"] for row in cash_flow_unlocks}
     for index, row in enumerate(priority, 1):
         row["rank"] = index
-        if quick_win and row["id"] == quick_win["id"]:
-            row["priority_reason"] = "Small high-interest balance: close it, then roll its payment forward."
+        if comparison_incomplete:
+            row["priority_reason"] = "Recorded-rate comparison only; verify missing rates and minimums before choosing an extra-payment target."
+        elif quick_win and row["id"] == quick_win["id"]:
+            row["priority_reason"] = "Small recorded high-interest balance to review after required payments and essentials."
         elif row["id"] in cash_flow_unlock_ids:
             ratio = round(float((_decimal(row["minimum_payment"]) / _decimal(row["balance"])) * 100), 1)
             row["priority_reason"] = (
                 f"Potential cash-flow unlock: the listed minimum is {ratio}% of the remaining balance. "
                 "Verify that minimum is recurring; if it is, payoff can free meaningful monthly cash."
             )
-        elif row["apr"] is None:
-            row["priority_reason"] = "Needs APR before SyncWorks can safely rank it against other extra-payment targets."
         elif _decimal(row["apr"]) > 0:
-            row["priority_reason"] = "Highest known APR remaining."
+            row["priority_reason"] = "Compared among recorded interest rates; review cash flow before deciding."
         else:
             row["priority_reason"] = "0%/no-interest balance is protected after interest-bearing debt unless a promo deadline requires more."
 
-    first_target = priority[0] if priority else None
+    first_target = priority[0] if priority and not comparison_incomplete else None
     promo_watch = []
     for row in rows:
+        if row["review_reason"]:
+            continue
         if not row["promo_apr_end_date"]:
             continue
         end_date = row["promo_apr_end_date"]
@@ -315,13 +346,13 @@ def build_debt_plan_1(
             "estimated_monthly_to_clear": monthly_to_clear,
         })
 
-    required_fields = max(1, len(rows) * 3)
+    required_fields = max(1, (len(rows) + len(unknown_balances)) * 3)
     complete_fields = 0
     for row in rows:
         complete_fields += int(row["balance"] is not None)
         complete_fields += int(row["apr"] is not None)
         complete_fields += int(row["minimum_payment"] is not None)
-    completeness = round((complete_fields / required_fields) * 100, 0) if rows else 100
+    completeness = round((complete_fields / required_fields) * 100, 0) if rows or unknown_balances else 100
 
     target_payment = None
     if first_target:
@@ -330,7 +361,9 @@ def build_debt_plan_1(
     return {
         "name": "Plan 1",
         "method": "STABILIZE_QUICK_WIN_AVALANCHE",
-        "status": "NEEDS_DATA" if missing_data else "READY",
+        "status": "NEEDS_DATA" if missing_data else "REVIEW_ONLY" if not first_target and review_only else "READY",
+        "comparison_incomplete": comparison_incomplete,
+        "review_only": review_only,
         "total_debt": total_debt,
         "known_minimum_payments": known_minimums,
         "extra_monthly": extra_monthly,
@@ -344,7 +377,8 @@ def build_debt_plan_1(
         "rules": [
             "Keep every required minimum current before sending extra money.",
             "Do not add new revolving balances while Plan 1 is active unless necessary.",
-            "Close the first target, then roll its old minimum plus the extra amount into the next target.",
+            "Review required bills, current cash and statement status before deciding whether any extra payment is affordable.",
+            "Closed, disputed, collection and incomplete-rate/minimum records are review-only, not extra-payment targets.",
             "Verify unusually large minimums; a true recurring minimum can make that balance a cash-flow unlock.",
             "Debts with missing APR or minimum data stay flagged until the ranking is trustworthy.",
             "Protect 0% promotional balances by tracking the expiration date and required payoff pace.",
@@ -416,15 +450,18 @@ def build_finance_briefing(user, extra_monthly=ZERO) -> dict:
     budget_headroom = sum((max(ZERO, row["remaining"]) for row in budget_rows), ZERO)
 
     active_debts = list(liabilities.exclude(outstanding_balance__isnull=True).filter(outstanding_balance__gt=0))
+    comparable_debts = [item for item in active_debts if _payoff_review_reason(item) is None and
+                        _liability_apr(item) is not None and
+                        (item.minimum_payment is not None or item.next_payment_amount is not None)]
     avalanche_items = sorted(
-        active_debts,
+        comparable_debts,
         key=lambda item: (
             -(float(_liability_apr(item)) if _liability_apr(item) is not None else -1),
             float(item.outstanding_balance or ZERO),
         ),
     )
     snowball_items = sorted(
-        active_debts,
+        comparable_debts,
         key=lambda item: (
             float(item.outstanding_balance or ZERO),
             -(float(_liability_apr(item) or ZERO)),
@@ -432,7 +469,7 @@ def build_finance_briefing(user, extra_monthly=ZERO) -> dict:
     )
     avalanche = [_debt_row(item, index) for index, item in enumerate(avalanche_items, 1)]
     snowball = [_debt_row(item, index) for index, item in enumerate(snowball_items, 1)]
-    plan_1 = build_debt_plan_1(active_debts, extra_monthly=extra_monthly)
+    plan_1 = build_debt_plan_1(liabilities, extra_monthly=extra_monthly)
 
     top_categories = list(
         transactions.filter(amount__gt=0, is_transfer=False)
@@ -503,14 +540,14 @@ def build_finance_briefing(user, extra_monthly=ZERO) -> dict:
     if plan_1["first_target"]:
         target = plan_1["first_target"]
         recommendations.append(
-            f"Plan 1 target: {target['name']}"
+            f"Plan 1 comparison candidate: {target['name']}"
             + (f" at {target['apr']}% APR." if target["apr"] is not None else ".")
         )
         actions.append({
             "priority": 3,
-            "code": "EXTRA_DEBT_PAYMENT",
-            "title": f"Direct extra debt payment to {target['name']}",
-            "detail": "Keep minimums current on all debts; roll every freed payment into the next Plan 1 target.",
+            "code": "REVIEW_DEBT_PLAN",
+            "title": f"Review debt plan candidate: {target['name']}",
+            "detail": "Verify essentials, payment status and available cash first. No payment is initiated or allocated.",
         })
 
     if plan_1["missing_data"]:
@@ -541,7 +578,7 @@ def build_finance_briefing(user, extra_monthly=ZERO) -> dict:
         },
         "budgets": budget_rows,
         "debt_strategy": {
-            "recommended_method": "PLAN_1",
+            "recommended_method": "PLAN_1" if plan_1["first_target"] else "REVIEW_ONLY",
             "avalanche": avalanche,
             "snowball": snowball,
         },
