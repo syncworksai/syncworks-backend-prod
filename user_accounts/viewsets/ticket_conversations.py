@@ -87,12 +87,12 @@ def _visible_tickets(request, scope):
 
     if getattr(user, "is_superuser", False) or getattr(user, "is_platform_admin", False):
         if scope == "PERSONAL":
-            return base.filter(customer=user)
+            return base.filter(customer=user, customer_visible=True)
         business, _, _ = _business_context(request)
         return base.filter(assigned_business=business)
 
     if scope == "PERSONAL":
-        return base.filter(customer=user)
+        return base.filter(customer=user, customer_visible=True)
 
     business, membership, has_oversight = _business_context(request)
     qs = base.filter(assigned_business=business)

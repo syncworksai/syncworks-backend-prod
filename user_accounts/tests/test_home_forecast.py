@@ -35,12 +35,12 @@ class HomeForecastTests(APITestCase):
         return UserLocation.objects.create(user=user, kind=UserLocation.Kind.HOME, address_line1="Synthetic address only",
                                            country=country, latitude=latitude, longitude=longitude)
 
-    def forecast_response(self, probability=40):
+    def forecast_response(self, probability=40, wind="5 to 10 mph"):
         now = timezone.now()
         return response({"properties": {"updated": now.isoformat(), "periods": [
             {"name": "Today", "startTime": (now-timedelta(minutes=1)).isoformat(),
              "endTime": (now+timedelta(hours=4)).isoformat(), "temperature": 62, "temperatureUnit": "F",
-             "shortForecast": "Partly Cloudy", "probabilityOfPrecipitation": {"value": probability}}
+             "shortForecast": "Partly Cloudy", "windSpeed": wind, "probabilityOfPrecipitation": {"value": probability}}
         ]}})
 
     def hourly_response(self, humidity=63, dewpoint=-5, humidity_unit="wmoUnit:percent", dew_unit="wmoUnit:degC"):
@@ -96,6 +96,7 @@ class HomeForecastTests(APITestCase):
         self.assertNotIn("Unrelated saved city", str(first.data))
         self.assertEqual(first.data["forecast"]["temp_f"], 62)
         self.assertEqual(first.data["forecast"]["precipitation_probability"], 40)
+        self.assertEqual(first.data["forecast"]["wind_mph"], "5–10 mph")
         self.assertEqual(first.data["hourly_moisture"]["humidity_percent"], 63)
         self.assertEqual(first.data["hourly_moisture"]["dew_point_f"], 23)
         self.assertNotIn("latitude", str(first.data))
@@ -209,6 +210,12 @@ class HomeForecastTests(APITestCase):
         result = self.client.get(URL).data
         self.assertTrue(result["available"])
         self.assertIsNone(result["hourly_moisture"])
+
+    def test_wind_speed_validation(self):
+        for raw, expected in (("0 mph", "0 mph"), ("12 mph", "12 mph"), ("5 to 10 mph", "5–10 mph"), ("8 to 8 mph", "8 mph")):
+            self.assertEqual(nws._wind_mph(raw), expected)
+        for raw in (None, 2, "5 knots", "50 to 3 mph", "151 mph", "Windy", "6 mph<script>"):
+            self.assertIsNone(nws._wind_mph(raw))
 
     def test_hourly_deadline_skips_optional_provider(self):
         self.assertIsNone(nws._hourly_moisture(("LWX", 90, 80), -1, allow_fetch=True))

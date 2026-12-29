@@ -222,8 +222,11 @@ class TicketParticipantRequired(BasePermission):
             return False
         if _is_platform_admin(user):
             return True
-        if ticket.customer_id == user.id:
+        if ticket.customer_id == user.id and ticket.customer_visible:
             return True
+        # A hidden internal ticket is not accessible merely because a user's
+        # ID matches the placeholder customer. Legitimate assigned business
+        # participation is evaluated below, independently of customer access.
         if not ticket.assigned_business_id:
             return False
         business = ticket.assigned_business

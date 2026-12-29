@@ -772,7 +772,11 @@ class TicketSerializer(serializers.ModelSerializer):
             request = self.context.get("request")
             user = getattr(request, "user", None)
             role = (getattr(user, "role", "") or "").upper()
-            return role == "CUSTOMER"
+            return role == "CUSTOMER" or (
+                request is not None
+                and request.method == "GET"
+                and request.query_params.get("scope") == "customer"
+            )
         except Exception:
             return False
 
