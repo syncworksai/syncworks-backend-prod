@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from user_accounts.models import Invoice, InvoiceEvent
 from user_accounts.serializers.tickets import InvoiceSerializer
+from user_accounts.services.invoice_checkout_policy import invoice_test_checkout_available
 
 
 def _money(value, default="0.00") -> Decimal:
@@ -66,7 +67,7 @@ def _payload(invoice: Invoice, include_events=False):
                 or getattr(getattr(ticket, "service_request", None), "title", "")
                 or invoice.title
             ) if ticket else invoice.title,
-            "can_pay": invoice.status not in {Invoice.Status.PAID, Invoice.Status.VOID} and balance > 0,
+            "can_pay": invoice.status == Invoice.Status.SENT and balance > 0 and invoice_test_checkout_available(),
         }
     )
     if include_events:

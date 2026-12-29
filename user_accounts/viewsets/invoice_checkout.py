@@ -16,6 +16,7 @@ from rest_framework.views import APIView
 from platform_affiliates.services.invoice_commission_service import record_invoice_platform_fee_commission
 from user_accounts.models import InvoiceEvent, Notification, Ticket, TicketMessage
 from user_accounts.models.billing import Invoice
+from user_accounts.services.invoice_checkout_policy import invoice_test_checkout_available
 
 
 def _money(value) -> Decimal:
@@ -175,7 +176,6 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
 
     @transaction.atomic
     def post(self, request, invoice_id: int):
-        stripe.api_key = settings.STRIPE_SECRET_KEY
         invoice = get_object_or_404(Invoice.objects.select_for_update(of=("self",)).select_related("ticket", "ticket__customer"), id=invoice_id)
 
         if not _user_can_pay_invoice(request.user, invoice):
@@ -191,6 +191,10 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
         amount_cents = _money_to_cents(balance)
         if amount_cents <= 0:
             return Response({"detail": "No balance remains on this invoice."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not invoice_test_checkout_available():
+            return Response({"detail": "Online invoice payment is not available during this pilot."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        stripe.api_key = settings.STRIPE_SECRET_KEY
 
         if invoice.stripe_checkout_session_id:
             try:

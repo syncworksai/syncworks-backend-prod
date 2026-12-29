@@ -7,11 +7,14 @@ from django.test import override_settings
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
-from user_accounts.models import Business, Invoice, Notification, ServiceRequest, Ticket
+from user_accounts.models import Business, Invoice, InvoiceEvent, Notification, ServiceRequest, Ticket
 
 
 @override_settings(
     STRIPE_SECRET_KEY="sk_test_build19",
+    STRIPE_INVOICE_TEST_CHECKOUT_ENABLED=True,
+    STRIPE_IS_LIVE_MODE=False,
+    STRIPE_INVOICE_WEBHOOK_SECRET="whsec_synthetic",
     PLATFORM_BASE_URL="https://syncworksapp.com",
     REST_FRAMEWORK={
         "DEFAULT_AUTHENTICATION_CLASSES": ["rest_framework.authentication.TokenAuthentication"],
@@ -81,3 +84,43 @@ class CustomerInvoicePaymentLoopTests(APITestCase):
         self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 10000)
         self.assertIn(f"invoice_id={invoice.id}", kwargs["success_url"])
         self.assertIn("/customer/invoices", kwargs["success_url"])
+
+    @patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.retrieve")
+    @patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.create")
+    def test_unreleased_or_unknown_checkout_never_calls_stripe_or_writes(self, create, retrieve):
+        invoice = self.make_invoice(amount_paid="25.00")
+        invoice.stripe_checkout_session_id = "cs_test_existing"
+        invoice.save(update_fields=["stripe_checkout_session_id"])
+        event_count = InvoiceEvent.objects.filter(invoice=invoice).count()
+        self.auth_customer()
+        for override in (
+            {"STRIPE_INVOICE_TEST_CHECKOUT_ENABLED": False},
+            {"STRIPE_INVOICE_TEST_CHECKOUT_ENABLED": None},
+            {"STRIPE_IS_LIVE_MODE": True},
+            {"STRIPE_IS_LIVE_MODE": None},
+            {"STRIPE_SECRET_KEY": "sk_live_never_call", "STRIPE_IS_LIVE_MODE": False},
+            {"STRIPE_SECRET_KEY": ""},
+            {"STRIPE_SECRET_KEY": "unknown"},
+            {"STRIPE_INVOICE_WEBHOOK_SECRET": "", "STRIPE_WEBHOOK_SECRET": ""},
+        ):
+            with self.subTest(override=override), override_settings(**override):
+                detail = self.client.get(f"/api/v1/sync-ai/customer/invoices/{invoice.id}/")
+                self.assertEqual(detail.status_code, 200)
+                self.assertIs(detail.data["can_pay"], False)
+                response = self.client.post(f"/api/v1/billing/invoices/{invoice.id}/checkout/", {}, format="json")
+                self.assertEqual(response.status_code, 503)
+        create.assert_not_called()
+        retrieve.assert_not_called()
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.stripe_checkout_session_id, "cs_test_existing")
+        self.assertEqual(invoice.amount_paid, Decimal("25.00"))
+        self.assertEqual(invoice.status, Invoice.Status.SENT)
+        self.assertEqual(InvoiceEvent.objects.filter(invoice=invoice).count(), event_count)
+
+    @patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.create")
+    def test_other_business_owner_cannot_pay_customer_invoice(self, create):
+        invoice = self.make_invoice()
+        self.auth_owner()
+        response = self.client.post(f"/api/v1/billing/invoices/{invoice.id}/checkout/", {}, format="json")
+        self.assertEqual(response.status_code, 403)
+        create.assert_not_called()
