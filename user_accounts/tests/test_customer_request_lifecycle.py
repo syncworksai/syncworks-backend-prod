@@ -87,6 +87,16 @@ class CustomerRequestLifecycleTests(Fixture,APITestCase):
         self.assertEqual(customer.post(url+'send-to-marketplace/',{},format='json').status_code,409)
         self.assertEqual(customer.get(url).data['customer_request_lifecycle']['state'],'active')
 
+    def test_completion_receipt_binds_business_service_and_request_ids(self):
+        t,url=self.request();p=self.provider(self.first,self.a)
+        for step in ("accept","start","complete"):
+            result=p.post(url+step+"/",{},format="json");self.assertEqual(result.status_code,200,result.data)
+        receipt=self.events(t,"completed").get().metadata
+        self.assertEqual((receipt["business_id"],receipt["service_id"],receipt["service_request_id"]),(self.a.pk,self.cat.pk,t.service_request_id))
+        public=self.personal().get(url).data["customer_request_lifecycle"]
+        self.assertNotIn("service_request_id",json.dumps(public))
+        self.assertEqual(public["state"],"completed")
+
     def test_marketplace_pass_idempotent_per_business(self):
         t,url=self.request(True);first=self.provider(self.first,self.a);second=self.provider(self.second,self.b)
         self.assertEqual(first.post(url+'decline_marketplace/',{'reason':'service'},format='json').status_code,200)

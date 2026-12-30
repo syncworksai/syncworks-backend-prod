@@ -40,7 +40,7 @@ def append_event(ticket, event, actor, *, previous_status="", business=None, rea
     business = business or ticket.assigned_business
     route_origin = "MARKETPLACE" if ticket.is_marketplace or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.pk).exists() else ("DIRECT" if business else "UNKNOWN")
     details = {
-        "ticket_id": ticket.pk, "event": event,
+        "ticket_id": ticket.pk, "event": event, "service_id": ticket.category_id, "service_request_id": ticket.service_request_id,
         "business_id": business.pk if business else None,
         "business_name": business.name if business else "",
         "previous_status": str(previous_status or ""), "new_status": str(ticket.status), "route_origin": route_origin,
