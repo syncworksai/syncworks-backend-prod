@@ -133,4 +133,5 @@ class FavoriteBusinessSerializer(serializers.ModelSerializer):
 
 class FavoriteBusinessClaimSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=64)
+    expected_business_id = serializers.IntegerField(min_value=1, required=False)
     nickname = serializers.CharField(max_length=80, required=False, allow_blank=True, default="")
