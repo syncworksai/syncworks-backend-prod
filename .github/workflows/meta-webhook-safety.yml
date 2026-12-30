@@ -1,0 +1,27 @@
+name: Signed Meta webhook boundary
+on:
+  pull_request:
+    paths:
+      - 'platform_growth/webhook_views.py'
+      - 'platform_growth/services/meta.py'
+      - 'platform_growth/services/automation_engine.py'
+      - 'platform_growth/tests/test_growth_attribution.py'
+      - '.github/workflows/meta-webhook-safety.yml'
+  workflow_dispatch:
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Signed fictional payload and existing attribution regression
+        env:
+          DJANGO_DEBUG: '1'
+          DJANGO_SECRET_KEY: test-only-not-for-production
+          DJANGO_EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+        run: python manage.py test platform_growth.tests.test_growth_attribution --verbosity 2
