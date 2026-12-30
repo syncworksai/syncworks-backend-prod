@@ -34,7 +34,9 @@ def _connection_for_entry(entry_id: str | None):
     return (
         GrowthChannelConnection.objects.filter(
             external_account_id=value,
+            provider=GrowthChannelConnection.Provider.META,
             status=GrowthChannelConnection.Status.CONNECTED,
+            created_by__is_active=True,
         )
         .select_related("created_by")
         .order_by("id")
@@ -135,7 +137,7 @@ def record_possible_message(change_payload: dict, *, entry_id: str | None = None
                     "social_connection_id": metadata.get("social_connection_id"),
                     "source_post_id": metadata.get("source_post_id"),
                 },
-                user=owner,
+                user=owner, owner_scoped=True,
             )
 
         convo, _ = PlatformConversation.objects.get_or_create(
