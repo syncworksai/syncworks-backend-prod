@@ -79,6 +79,11 @@ class CustomerSatisfactionTests(SatisfactionFixture, TestCase):
         ):
             self.assertFalse(self.request("get",self.customer,ticket).data["eligible"])
             self.assertEqual(self.request("post",self.customer,ticket,{"rating":4}).status_code,409)
+        wrong_provider=self.ticket()
+        wrong=Business.objects.create(owner=self.owner,name="Fictional different provider")
+        wrong_provider.assigned_business=wrong; wrong_provider.save(update_fields=["assigned_business"])
+        self.assertFalse(self.request("get",self.customer,wrong_provider).data["eligible"])
+        self.assertEqual(self.request("post",self.customer,wrong_provider,{"rating":4}).status_code,409)
         hidden=self.ticket(visible=False)
         self.assertEqual(self.request("post",self.customer,hidden,{"rating":4}).status_code,404)
         self.assertFalse(AuditLog.objects.filter(action=ACTION).exists())

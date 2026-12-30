@@ -60,7 +60,7 @@ def _existing(ticket):
     if not rows:
         return None
     m = rows[0].metadata
-    if (len(rows)!=1 or m.get("customer_id")!=ticket.customer_id
+    if (len(rows)!=1 or not isinstance(m,dict) or m.get("customer_id")!=ticket.customer_id
         or m.get("service_id")!=ticket.category_id or type(m.get("rating")) is not int
         or not 1<=m["rating"]<=5):
         return "conflict"
@@ -132,7 +132,10 @@ class BusinessSatisfactionAPIView(APIView):
         for m in rows:
             if not isinstance(m,dict):
                 continue
-            tid=m.get("ticket_id"); score=m.get("rating"); t=tickets.get(tid)
+            tid=m.get("ticket_id"); score=m.get("rating")
+            if type(tid) is not int:
+                continue
+            t=tickets.get(tid)
             if not t or not t.service_request_id or m.get("customer_id")!=t.customer_id or m.get("service_id")!=t.category_id:
                 continue
             if type(score) is not int or not 1<=score<=5:
