@@ -47,6 +47,7 @@ from user_accounts.serializers.tickets import (
 
 from user_accounts.services.permissions import get_active_membership
 from user_accounts.services import customer_request_lifecycle as lifecycle
+from user_accounts.services import ticket_archive as archive_policy
 from user_accounts.permissions import TicketParticipantRequired
 
 from user_accounts.services.tickets import (
@@ -413,13 +414,20 @@ class TicketViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         u = self.request.user
-        qs = self._apply_archive_filter(self._base_queryset())
+        base = self._base_queryset()
+        qs = self._apply_archive_filter(base)
         action = getattr(self, "action", None)
 
         # Personal list and detail use the identical, explicit customer scope.
         # Narrow even global platform-admin/business accounts to their own visible requests.
-        if action in {"list", "retrieve"} and self.request.method == "GET" and self.request.query_params.get("scope") == "customer":
-            return qs.filter(customer_id=u.id, customer_visible=True).distinct().order_by("-created_at")
+        if action in {"list", "retrieve"} and self.request.method == "GET" and (self.request.query_params.get("scope") == "customer" or (role_is(u, "CUSTOMER") and not getattr(u, "is_superuser", False) and not getattr(u, "is_platform_admin", False))):
+            history = str(self.request.query_params.get("history", "")).strip().lower() in {"1", "true", "yes", "on"}
+            # Archive is a provider organizational preference. Customer detail
+            # remains accessible even if a provider archived their copy.
+            own = base if action == "retrieve" or history else qs
+            if action == "list" and history:
+                own = own.filter(archive_policy.customer_history_q())
+            return own.filter(customer_id=u.id, customer_visible=True).distinct().order_by("-created_at")
 
         if getattr(u, "is_superuser", False) or getattr(u, "is_platform_admin", False):
             return qs
@@ -612,83 +620,43 @@ class TicketViewSet(viewsets.ModelViewSet):
             TicketSerializer(qs, many=True, context=serializer_context).data
         )
 
+    def _archive_action(self, request, pk, *, restore=False):
+        user = request.user
+        business = _get_active_business_from_request(request)
+        if not business:
+            return Response({"detail":"Selected business required."}, status=403)
+        ticket = Ticket.objects.select_for_update().filter(pk=pk,assigned_business_id=business.pk).first()
+        if not ticket or not archive_policy.authorized(ticket,user,business):
+            return Response({"detail":"Not authorized for this business ticket."}, status=404)
+        if restore:
+            if ticket.archived_at:
+                ticket.archived_at = None
+                ticket.archived_by = None
+                ticket.save(update_fields=["archived_at","archived_by"])
+                _system_msg(ticket,user,"Ticket restored from archive.")
+                lifecycle.append_event(ticket,"restored",user,previous_status=ticket.status,business=business)
+            detail = "Ticket restored."
+        else:
+            if not ticket.archived_at:
+                if not archive_policy.settled_terminal(ticket):
+                    return Response({"detail":"Only settled or cancelled/closed requests can be archived. Review unpaid work or reconciliation first."},status=409)
+                ticket.archived_at = timezone.now()
+                ticket.archived_by = user
+                ticket.save(update_fields=["archived_at","archived_by"])
+                _system_msg(ticket,user,"Ticket archived.")
+                lifecycle.append_event(ticket,"archived",user,previous_status=ticket.status,business=business)
+            detail = "Ticket archived."
+        return Response({"detail":detail,"ticket":TicketSerializer(ticket,context=self.get_serializer_context()).data})
+
     @action(detail=True, methods=["post"], url_path="archive")
+    @transaction.atomic
     def archive(self, request, pk=None):
-        ticket = self.get_object()
-        u = request.user
-
-        if role_is(u, "CUSTOMER"):
-            return Response({"detail": "Customers cannot archive tickets."}, status=403)
-
-        active_biz = _get_active_business_from_request(request)
-        if active_biz:
-            locked_resp = _enforce_business_not_locked(active_biz)
-            if locked_resp:
-                return locked_resp
-
-            if ticket.assigned_business_id and ticket.assigned_business_id != active_biz.id:
-                return Response({"detail": "Ticket belongs to a different business."}, status=403)
-
-        if ticket.archived_at:
-            return Response(
-                {
-                    "detail": "Ticket is already archived.",
-                    "ticket": TicketSerializer(ticket, context=self.get_serializer_context()).data,
-                },
-                status=status.HTTP_200_OK,
-            )
-
-        ticket.archived_at = timezone.now()
-        ticket.archived_by = u
-        ticket.save(update_fields=["archived_at", "archived_by"])
-
-        _system_msg(ticket, u, "Ticket archived.")
-        ticket.refresh_from_db()
-        return Response(
-            {
-                "detail": "Ticket archived.",
-                "ticket": TicketSerializer(ticket, context=self.get_serializer_context()).data,
-            }
-        )
+        return self._archive_action(request,pk)
 
     @action(detail=True, methods=["post"], url_path="unarchive")
+    @transaction.atomic
     def unarchive(self, request, pk=None):
-        ticket = self.get_object()
-        u = request.user
-
-        if role_is(u, "CUSTOMER"):
-            return Response({"detail": "Customers cannot unarchive tickets."}, status=403)
-
-        active_biz = _get_active_business_from_request(request)
-        if active_biz:
-            locked_resp = _enforce_business_not_locked(active_biz)
-            if locked_resp:
-                return locked_resp
-
-            if ticket.assigned_business_id and ticket.assigned_business_id != active_biz.id:
-                return Response({"detail": "Ticket belongs to a different business."}, status=403)
-
-        if not ticket.archived_at:
-            return Response(
-                {
-                    "detail": "Ticket is already active.",
-                    "ticket": TicketSerializer(ticket, context=self.get_serializer_context()).data,
-                },
-                status=status.HTTP_200_OK,
-            )
-
-        ticket.archived_at = None
-        ticket.archived_by = None
-        ticket.save(update_fields=["archived_at", "archived_by"])
-
-        _system_msg(ticket, u, "Ticket restored from archive.")
-        ticket.refresh_from_db()
-        return Response(
-            {
-                "detail": "Ticket restored.",
-                "ticket": TicketSerializer(ticket, context=self.get_serializer_context()).data,
-            }
-        )
+        return self._archive_action(request,pk,restore=True)
 
     @action(detail=True, methods=["get"], url_path="eligible-providers")
     def eligible_providers(self, request, pk=None):
