@@ -3,7 +3,7 @@ from __future__ import annotations
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from user_accounts.viewsets.advance_ride import (AdvanceRidePolicyView, AdvanceRideNamedBusinessView, AdvanceRideSubmitView, AdvanceRideCustomerHistoryView, AdvanceRideCustomerDetailView, AdvanceRideBusinessQueueView, AdvanceRideBusinessDecisionView)
+from user_accounts.viewsets.advance_ride import (AdvanceRidePolicyView, AdvanceRideCandidatesView, AdvanceRideCustomerHistoryView, AdvanceRideCustomerDetailView, AdvanceRideBusinessQueueView, AdvanceRideBusinessDecisionView)
 from user_accounts.viewsets.quick_intake_slots import QuickIntakeSlotsView
 from user_accounts.viewsets.customer_connection import CustomerConnectionClaimView
 from user_accounts.viewsets.technician_workflow import (
@@ -370,8 +370,7 @@ salesos_pipeline_detail = SalesPipelineViewSet.as_view({"get": "retrieve", "patc
 
 urlpatterns = [
     path("advance-ride/business/policy/", AdvanceRidePolicyView.as_view()),
-    path("advance-ride/businesses/<uuid:public_id>/", AdvanceRideNamedBusinessView.as_view()),
-    path("advance-ride/businesses/<uuid:public_id>/requests/", AdvanceRideSubmitView.as_view()),
+    path("advance-ride/candidates/", AdvanceRideCandidatesView.as_view()),
     path("advance-ride/requests/", AdvanceRideCustomerHistoryView.as_view()),
     path("advance-ride/requests/<uuid:request_id>/", AdvanceRideCustomerDetailView.as_view()),
     path("advance-ride/business/requests/", AdvanceRideBusinessQueueView.as_view()),

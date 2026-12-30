@@ -6,7 +6,7 @@ from django.db import IntegrityError,connection,connections,transaction
 from django.test import TransactionTestCase,override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase,APIClient
-from user_accounts.models import AdvanceRidePolicy,AdvanceRideRequest,Business,BusinessMember,BusinessVerification,Notification,PersonalIdentity,ServiceCategory,ServiceRequest,Ticket
+from user_accounts.models import AdvanceRidePolicy,AdvanceRideRequest,Business,BusinessMember,BusinessVerification,FavoriteBusiness,Notification,PersonalIdentity,ServiceCategory,ServiceRequest,Ticket
 from user_accounts.models.billing import Invoice
 from user_accounts.models.roles import Roles
 from user_accounts.services.tickets import marketplace_tickets_for_business
@@ -26,13 +26,14 @@ class Fixture:
         root=ServiceCategory.objects.create(name='Synthetic transport root',key='rideshare-delivery-mobility')
         group=ServiceCategory.objects.create(name='Synthetic ride group',key='rideshare-delivery-mobility--ride-share-driver',parent=root)
         self.leaf=ServiceCategory.objects.create(name='Synthetic scheduled ride',key='rideshare-delivery-mobility--ride-share-driver--scheduled-ride',parent=group)
-        self.business=Business.objects.create(owner=self.owner,name='Fictional Named Rides',business_email='private@example.invalid',base_zip='40202',accepts_marketplace_tickets=True)
+        self.business=Business.objects.create(owner=self.owner,name='Fictional Named Rides',business_email='private@example.invalid',base_zip='40202',accepts_marketplace_tickets=True,service_areas=[{'active':True,'area_type':'ZIP','values':['40202','40018'],'project_scope':'BOTH'}])
         self.business.services_offered.add(self.leaf)
         self.foreign_business=Business.objects.create(owner=self.foreign,name='Other Fictional Provider')
         self.second=Business.objects.create(owner=self.owner,name='Other owned provider')
         BusinessMember.objects.create(business=self.business,user=self.worker,is_active=True,can_manage_schedule=True)
         self.verification=BusinessVerification.objects.create(business=self.business,status=BusinessVerification.Status.VERIFIED,verified_at=timezone.now(),email_verified=True,identity_verified=True,business_details_verified=True,license_verified=True,insurance_verified=True)
-        self.policy=AdvanceRidePolicy.objects.create(business=self.business,pilot_approved=True,enabled=True,timezone_name='America/Kentucky/Louisville',preceding_day_cutoff=time(17,0))
+        self.policy=AdvanceRidePolicy.objects.create(business=self.business,pilot_approved=True,enabled=True,network_opt_in=True,timezone_name='America/Kentucky/Louisville',preceding_day_cutoff=time(17,0))
+        FavoriteBusiness.objects.create(customer=self.rider,business=self.business)
 
     def client_for(self,user=None,business=None):
         c=APIClient()
@@ -43,30 +44,36 @@ class Fixture:
     @property
     def named(self):return URL+f'businesses/{self.policy.public_id}/'
 
+    def candidates(self,user=None,pickup='40202',destination='40018'):
+        return self.client_for(user or self.rider).get(URL+'candidates/',{'pickup_zip':pickup,'destination_zip':destination})
+
     def trip(self,**kw):
-        data=dict(pickup_address='123 Fictional Street',dropoff_address='456 Example Boulevard',requested_date='2027-01-01',requested_time='08:00');data.update(kw);return data
+        data=dict(business_id=self.business.pk,policy_id=str(self.policy.public_id),policy_revision=self.policy.updated_at.isoformat(),pickup_zip='40202',destination_zip='40018',pickup_address='123 Fictional Street',dropoff_address='456 Example Boulevard',requested_date='2027-01-01',requested_time='08:00');data.update(kw);return data
 
     def submit(self,data=None,key=None,when=NOW,user=None):
         with patch('user_accounts.viewsets.advance_ride.timezone.now',return_value=when):
-            return self.client_for(user or self.rider).post(self.named+'requests/',data or self.trip(),format='json',HTTP_IDEMPOTENCY_KEY=str(key or uuid4()))
+            return self.client_for(user or self.rider).post(URL+'requests/',data or self.trip(),format='json',HTTP_IDEMPOTENCY_KEY=str(key or uuid4()))
 
 
 @override_settings(SYNCWORKS_ADVANCE_RIDE_ENABLED=True)
 class AdvanceRideTests(Fixture,APITestCase):
-    def test_named_link_requires_auth_and_exact_verification(self):
-        self.assertIn(self.client_for().get(self.named).status_code,(401,403))
-        rider=self.client_for(self.rider);r=rider.get(self.named);self.assertEqual(r.status_code,200,r.data)
-        self.assertEqual(r.data['business_name'],self.business.name)
-        self.assertNotIn('private@example.invalid',str(r.data));self.assertNotIn('business_id',r.data)
-        self.assertEqual(rider.get(URL+f'businesses/{uuid4()}/').status_code,404)
+    def test_candidate_requires_auth_and_exact_verification_old_token_held(self):
+        self.assertIn(self.client_for().get(URL+'candidates/',{'pickup_zip':'40202','destination_zip':'40018'}).status_code,(401,403))
+        r=self.candidates();self.assertEqual(r.status_code,200,r.data)
+        self.assertEqual(r.data['match_type'],'SAVED');candidate=r.data['candidates'][0]
+        self.assertEqual(candidate['business_name'],self.business.name);self.assertEqual(candidate['business_id'],self.business.pk)
+        self.assertNotIn('private@example.invalid',str(r.data));self.assertNotIn('pickup_address',str(r.data))
+        rider=self.client_for(self.rider)
+        self.assertEqual(rider.get(self.named).status_code,404)
+        self.assertEqual(rider.post(self.named+'requests/',self.trip(),format='json').status_code,404)
         self.verification.license_verified=False;self.verification.save(update_fields=['license_verified'])
-        self.assertEqual(rider.get(self.named).status_code,404);self.assertEqual(self.submit().status_code,404)
+        self.assertEqual(self.candidates().data['match_type'],'NONE');self.assertEqual(self.submit().status_code,404)
         self.verification.license_verified=True;self.verification.save(update_fields=['license_verified'])
-        self.business.services_offered.clear();self.assertEqual(rider.get(self.named).status_code,404)
+        self.business.services_offered.clear();self.assertEqual(self.candidates().data['candidates'],[])
         self.assertFalse(AdvanceRideRequest.objects.exists())
 
     def test_owner_policy_never_self_approves_and_global_gate(self):
-        self.policy.enabled=False;self.policy.pilot_approved=False;self.policy.save(update_fields=['enabled','pilot_approved'])
+        self.policy.enabled=False;self.policy.pilot_approved=False;self.policy.network_opt_in=False;self.policy.save(update_fields=['enabled','pilot_approved','network_opt_in'])
         policy_url=URL+'business/policy/'
         owner=self.client_for(self.owner,self.business);worker=self.client_for(self.worker,self.business)
         self.assertEqual(worker.get(policy_url).status_code,403)
@@ -81,12 +88,12 @@ class AdvanceRideTests(Fixture,APITestCase):
         self.policy.pilot_approved=True;self.policy.save(update_fields=['pilot_approved'])
         self.assertEqual(owner.patch(policy_url,data,format='json').status_code,200)
         with override_settings(SYNCWORKS_ADVANCE_RIDE_ENABLED=False):
-            self.assertEqual(self.client_for(self.rider).get(self.named).status_code,404)
+            self.assertEqual(self.candidates().status_code,404)
             self.assertEqual(self.submit().status_code,404)
 
     def test_preceding_local_day_cutoff_not_twenty_four_hours(self):
         r=self.submit();self.assertEqual(r.status_code,201,r.data)
-        self.assertEqual(r.data['requested_start'],'2027-01-01T13:00:00+00:00');self.assertFalse(r.data['booking_confirmed'])
+        self.assertEqual(r.data['requested_start'],'2027-01-01T13:00:00+00:00');self.assertFalse(r.data['booking_confirmed']);self.assertEqual(r.data['source'],'SAVED');self.assertEqual(r.data['business_id'],self.business.pk);self.assertEqual(r.data['pickup_zip'],'40202');self.assertEqual(r.data['destination_zip'],'40018')
         self.assertEqual(self.submit(when=datetime(2026,12,31,22,0,tzinfo=utc.utc)).status_code,400)
         # Same UTC instant is earlier than 17:00 in Central Kentucky.
         self.policy.timezone_name='America/Chicago';self.policy.save(update_fields=['timezone_name'])
@@ -152,12 +159,52 @@ class AdvanceRideTests(Fixture,APITestCase):
 
     def test_disable_blocks_new_and_accept_but_preserves_pending_history(self):
         r=self.submit();rid=r.data['request_id'];detail=URL+f'requests/{rid}/';decision=URL+f'business/requests/{rid}/decision/'
-        self.policy.enabled=False;self.policy.save(update_fields=['enabled'])
+        self.policy.enabled=False;self.policy.network_opt_in=False;self.policy.save(update_fields=['enabled','network_opt_in'])
         self.assertEqual(self.submit().status_code,404)
         owner=self.client_for(self.owner,self.business);self.assertEqual(owner.get(URL+'business/requests/').data['count'],1)
         self.assertEqual(self.client_for(self.rider).get(detail).status_code,200)
         self.assertEqual(owner.post(decision,{'decision':'ACCEPTED'},format='json').status_code,409)
         self.assertEqual(owner.post(decision,{'decision':'DECLINED'},format='json').status_code,200)
+
+    def test_saved_first_exact_network_fallback_and_selected_identity(self):
+        net=self.foreign_business;net.service_areas=[{'active':True,'area_type':'ZIP','values':['40202','40018'],'project_scope':'BOTH'}];net.save(update_fields=['service_areas']);net.services_offered.add(self.leaf)
+        BusinessVerification.objects.create(business=net,status=BusinessVerification.Status.VERIFIED,verified_at=timezone.now(),email_verified=True,identity_verified=True,business_details_verified=True,license_verified=True,insurance_verified=True)
+        np=AdvanceRidePolicy.objects.create(business=net,pilot_approved=True,enabled=True,network_opt_in=True,timezone_name='America/Chicago',preceding_day_cutoff=time(17,0))
+        # The rider's compatible favorite wins; the other rider has no saved provider.
+        saved=self.candidates().data;self.assertEqual(saved['match_type'],'SAVED');self.assertEqual([p['business_id'] for p in saved['candidates']],[self.business.pk])
+        network=self.candidates(self.other).data;self.assertEqual(network['match_type'],'NETWORK');self.assertEqual({p['business_id'] for p in network['candidates']},{self.business.pk,net.pk})
+        self.policy.network_opt_in=False;self.policy.save(update_fields=['network_opt_in'])
+        self.assertEqual([p['business_id'] for p in self.candidates(self.other).data['candidates']],[net.pk])
+        selected=self.trip(business_id=net.pk,policy_id=str(np.public_id),policy_revision=np.updated_at.isoformat())
+        self.assertEqual(self.submit(selected).status_code,404)  # eligible saved route exists
+        r=self.submit(selected,user=self.other);self.assertEqual(r.status_code,201,r.data);self.assertEqual(r.data['source'],'NETWORK');self.assertEqual(r.data['business_id'],net.pk)
+        self.assertEqual(self.submit(self.trip(business_id=net.pk)).status_code,404)
+        self.assertEqual(self.submit(self.trip(policy_id=str(np.public_id))).status_code,404)
+        self.assertEqual(self.submit({**self.trip(),'source':'NETWORK'}).status_code,400)
+
+    def test_both_exact_manual_zips_and_no_inferred_coverage(self):
+        self.assertEqual(self.candidates(pickup='40202',destination='40202').data['match_type'],'SAVED')
+        self.assertEqual(self.candidates(destination='99999').data['match_type'],'NONE')
+        self.assertEqual(self.candidates(pickup='40202-1234').status_code,400)
+        self.assertEqual(self.client_for(self.rider).get(URL+'candidates/',{'pickup_zip':'40202','destination_zip':'40018','pickup_address':'private'}).status_code,400)
+        self.business.service_areas=[{'active':True,'area_type':'NATIONWIDE','values':[]},{'active':True,'area_type':'STATE','values':['KY']},{'active':True,'area_type':'ZIP','values':['40202','40018'],'project_scope':'COMMERCIAL'},{'active':True,'area_type':'ZIP','values':['40202','40018'],'minimum_project_amount':'10'},{'active':False,'area_type':'ZIP','values':['40202','40018']}];self.business.save(update_fields=['service_areas'])
+        self.assertEqual(self.candidates().data['candidates'],[]);self.assertEqual(self.submit().status_code,404)
+        self.business.service_areas=[{'active':True,'area_type':'ZIP','values':['40202']}];self.business.save(update_fields=['service_areas'])
+        self.assertEqual(self.candidates().data['match_type'],'NONE')  # destination missing; base ZIP cannot fill it
+        r=self.submit(self.trip(destination_zip='40202'));self.assertEqual(r.status_code,201,r.data)
+        self.assertEqual(r.data['pickup_zip'],r.data['destination_zip']);self.assertFalse(r.data['coverage_availability_verified'])
+
+    def test_policy_revision_and_scope_rechecked_on_submit_and_accept(self):
+        snapshot=self.trip();owner=self.client_for(self.owner,self.business)
+        result=owner.patch(URL+'business/policy/',{'enabled':True,'timezone':'America/Kentucky/Louisville','preceding_day_cutoff':'18:00','network_opt_in':True},format='json');self.assertEqual(result.status_code,200,result.data)
+        self.assertEqual(self.submit(snapshot).status_code,409)
+        self.policy.refresh_from_db();r=self.submit();self.assertEqual(r.status_code,201,r.data);rid=r.data['request_id']
+        self.assertEqual(r.data['policy_revision'],self.policy.updated_at.isoformat());self.assertEqual(r.data['policy_id'],str(self.policy.public_id))
+        self.business.service_areas=[{'active':True,'area_type':'ZIP','values':['40202']}];self.business.save(update_fields=['service_areas'])
+        decision=URL+f'business/requests/{rid}/decision/'
+        with patch('user_accounts.viewsets.advance_ride.timezone.now',return_value=NOW):
+            self.assertEqual(owner.post(decision,{'decision':'ACCEPTED'},format='json').status_code,409)
+            self.assertEqual(owner.post(decision,{'decision':'DECLINED'},format='json').status_code,200)
 
     def test_exact_delivery_and_courier_routing_remains_unchanged(self):
         rider=self.client_for(self.rider);root=self.leaf.parent.parent
@@ -203,7 +250,7 @@ class AdvanceRideConcurrencyTests(Fixture,TransactionTestCase):
         if connection.vendor!='postgresql':self.skipTest('PostgreSQL row lock required')
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
-        key=uuid4();barrier=Barrier(2);url=self.named+'requests/'
+        key=uuid4();barrier=Barrier(2);url=URL+'requests/'
         def submit():
             try:
                 client=self.client_for(self.rider);barrier.wait(timeout=10)
