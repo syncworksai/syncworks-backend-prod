@@ -74,6 +74,11 @@ class FounderPublishTests(TestCase):
         self.assertEqual(pub.publish_due(now=self.first)["published"],0);self.assertEqual(self.dispatch.call_count,2)
         self.assertEqual(FounderPublishEntry.objects.filter(status="PUBLISHED").count(),2)
         self.assertEqual(FounderPublishEntry.objects.filter(status="PENDING").count(),12)
+        stop=self.client.post(BASE+f"batches/{b.data['batch_id']}/revoke/",{},format="json")
+        self.assertEqual(stop.data["canceled_unattempted"],12)
+        self.assertEqual(stop.data["preserved_attempted_or_manual"],2)
+        self.assertEqual(pub.prepare_due(now=self.first+timedelta(days=7))["ready"],0)
+        self.assertEqual(self.dispatch.call_count,2)
 
     def test_revoked_and_edit_invalidates_approval(self):
         b=self.preview();self.assertEqual(self.approve(b.data).status_code,200)
