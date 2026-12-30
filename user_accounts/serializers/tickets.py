@@ -171,7 +171,18 @@ class ServiceRequestCreateSerializer(serializers.Serializer):
                         intake = json.loads(raw[first:last + 1])
                     except (ValueError, TypeError):
                         pass
+            if isinstance(intake, dict) and "concierge_verified_leaf" in intake and intake.get("schema") != "syncworks_universal_ticket_intake_v1":
+                raise serializers.ValidationError({"description": "Invalid Concierge intake schema."})
             if isinstance(intake, dict) and intake.get("schema") == "syncworks_universal_ticket_intake_v1":
+                if "concierge_verified_leaf" in intake:
+                    leaf = intake.get("concierge_verified_leaf")
+                    fulfillment = intake.get("concierge_fulfillment_preference", "")
+                    if not isinstance(leaf, str) or not leaf.strip() or len(leaf) > 400:
+                        raise serializers.ValidationError({"category": "Choose an exact verified Concierge service."})
+                    if not isinstance(fulfillment, str) or fulfillment not in ("", "Mobile / at my location", "Mobile visit", "On-site / venue"):
+                        raise serializers.ValidationError({"description": "This fulfillment preference is not yet supported for dispatch."})
+                    attrs["_concierge_verified_leaf"] = leaf
+                    attrs["_concierge_fulfillment_preference"] = fulfillment
                 preference = intake.get("contact_preference")
                 if preference not in ("call", "text", "either", "email"):
                     raise serializers.ValidationError({"description": "Choose a supported contact preference."})

@@ -17,7 +17,7 @@ from user_accounts.serializers import (
     ServiceRequestCreateSerializer,
     ServiceRequestSerializer,
 )
-from user_accounts.services.tickets import create_request_and_ticket
+from user_accounts.services.tickets import create_request_and_ticket, concierge_direct_business_eligible, valid_marketplace_zip, assign_ticket_to_business
 
 
 def _coerce_bool(v):
@@ -147,6 +147,20 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
             if target_business is None:
                 raise serializers.ValidationError({"target_business": "Selected business is unavailable."})
 
+        verified_leaf = ser.validated_data.get("_concierge_verified_leaf")
+        if verified_leaf:
+            if verified_leaf != category.key or category.key == "syncworks-demo-hvac" or category.children.filter(is_active=True).exists():
+                raise serializers.ValidationError({"category": "The verified Concierge service no longer matches an active leaf."})
+            if not valid_marketplace_zip(raw_zip) or not str(raw_addr or "").strip():
+                raise serializers.ValidationError({"service_address": "Confirm the service address and ZIP."})
+            if not target_business and not raw_is_marketplace:
+                raise serializers.ValidationError({"target_business": "Choose a compatible saved company or Marketplace."})
+            if target_business and not concierge_direct_business_eligible(
+                request.user, category, target_business, str(raw_zip).strip(),
+                ser.validated_data.get("_concierge_fulfillment_preference", ""),
+            ):
+                raise serializers.ValidationError({"target_business": "Saved company is no longer eligible for this service, preference or area."})
+
         # Create base SR + Ticket
         sr = create_request_and_ticket(
             customer=request.user,
@@ -166,15 +180,15 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
             sr.save(update_fields=["target_business"])
 
             t = sr.ticket
-            t.assigned_business = target_business
-            t.is_marketplace = False
-
-            if hasattr(t, "assigned_at") and getattr(t, "assigned_at", None) is None:
-                from django.utils import timezone
-
-                t.assigned_at = timezone.now()
-
-            t.save()
+            if verified_leaf:
+                assign_ticket_to_business(t, target_business)
+            else:
+                t.assigned_business = target_business
+                t.is_marketplace = False
+                if hasattr(t, "assigned_at") and getattr(t, "assigned_at", None) is None:
+                    from django.utils import timezone
+                    t.assigned_at = timezone.now()
+                t.save()
 
         if receipt is not None:
             receipt.request = sr
