@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from django.db import transaction
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -56,12 +57,13 @@ class MeFavoriteBusinessViewSet(
         return Response(FavoriteBusinessSerializer(obj).data, status=status.HTTP_201_CREATED)
 
     @action(detail=False, methods=["post"], url_path="claim")
+    @transaction.atomic
     def claim(self, request):
         """
         Claim a business card by QR/paste code.
 
         POST /me/favorites/businesses/claim/
-        { "code": "SW-xxxx", "nickname": "" }
+        { "code": "SW-xxxx", "expected_business_id": 123, "nickname": "" }
         """
         ser = FavoriteBusinessClaimSerializer(data=request.data)
         ser.is_valid(raise_exception=True)
@@ -69,9 +71,16 @@ class MeFavoriteBusinessViewSet(
         code = (ser.validated_data.get("code") or "").strip()
         nickname = ser.validated_data.get("nickname", "") or ""
 
-        try:
-            business = Business.objects.get(business_card_code=code)
-        except Business.DoesNotExist:
+        expected = ser.validated_data.get("expected_business_id")
+        # Lock the actual current code row; a reviewed card must still resolve
+        # to the exact active business the customer saw. The expected ID is a
+        # precondition, never a separate target lookup or an authorization bypass.
+        business = Business.objects.select_for_update().filter(business_card_code=code).first()
+        if expected is not None:
+            if not business or not business.is_active or business.pk != expected:
+                return Response({"detail": "Business card changed. Review the card again before saving."}, status=status.HTTP_409_CONFLICT)
+        elif not business:
+            # Preserve legacy code-only callers' prior error contract.
             return Response({"detail": "Invalid business card code."}, status=status.HTTP_400_BAD_REQUEST)
 
         obj, created = FavoriteBusiness.objects.get_or_create(
