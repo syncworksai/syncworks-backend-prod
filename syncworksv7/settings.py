@@ -903,3 +903,15 @@ LOGGING = {
         },
     },
 }
+
+# Founder-approved lead capture remains off until separate activation.
+SYNCWORKS_PILOT_INTEREST_ENABLED = os.getenv("SYNCWORKS_PILOT_INTEREST_ENABLED", "").strip().lower() == "true"
+
+# Separate explicit privacy / destructive retention approval; no credentials configured by code.
+SYNCWORKS_PILOT_INTEREST_PRIVACY_APPROVED = os.getenv("SYNCWORKS_PILOT_INTEREST_PRIVACY_APPROVED", "").strip().lower() == "true"
+SYNCWORKS_PILOT_INTEREST_SUPPRESSION_KEY = os.getenv("SYNCWORKS_PILOT_INTEREST_SUPPRESSION_KEY", "")
+SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED = os.getenv("SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED", "").strip().lower() == "true"
+
+# Dedicated opt-in verification channel; no sender or activation configured by code.
+SYNCWORKS_PILOT_PRIVACY_VERIFICATION_ENABLED = os.getenv("SYNCWORKS_PILOT_PRIVACY_VERIFICATION_ENABLED", "").strip().lower() == "true"
+SYNCWORKS_PILOT_PRIVACY_FROM_EMAIL = os.getenv("SYNCWORKS_PILOT_PRIVACY_FROM_EMAIL", "")
