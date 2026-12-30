@@ -14,10 +14,10 @@ from user_accounts.services.tickets import business_routing_unlocked, marketplac
 
 ACTION = "customer_request.lifecycle.v1"
 KNOWN = {
-    "created", "marketplace_submitted", "direct_assigned", "marketplace_passed",
+    "created", "marketplace_submitted", "direct_assigned", "provider_assigned", "marketplace_passed",
     "provider_accepted", "provider_declined", "customer_rerouted", "customer_cancelled",
     "scheduled", "en_route", "on_site", "started", "completed", "invoice_sent",
-    "needs_quote", "quote_sent", "quote_approved", "quote_rejected",
+    "quote_requested", "quote_sent", "quote_approved", "quote_rejected", "awaiting_approval",
 }
 DURATIONS = {
     "assignment_to_accept": ("direct_assigned", "provider_accepted"),
@@ -57,7 +57,7 @@ def summarize_recorded_events(rows, *, business_id, starts_at, ends_at):
         attempt = attempts[ticket_id]
         # A duplicate identical observed transition does not create a second
         # sample. Explicit reassignment/reroute can start a new observed attempt.
-        if event == "direct_assigned":
+        if event in {"direct_assigned", "provider_assigned"}:
             if attempt.get("last_event") == event:
                 continue
             attempt.clear()
@@ -127,7 +127,7 @@ def owner_lifecycle_snapshot(business, *, days=30, now=None):
         action=ACTION, metadata__business_id=business.pk, created_at__gte=starts,
         created_at__lt=now,
     ).order_by("created_at", "pk").values("id", "created_at", "metadata")
-    rows = list(events)
+    rows = [] if business.is_demo or business.exclude_from_kpis else list(events)
     ids = {
         row["metadata"].get("ticket_id") for row in rows
         if isinstance(row.get("metadata"), dict) and isinstance(row["metadata"].get("ticket_id"), int)
