@@ -54,6 +54,8 @@ from user_accounts.services.tickets import (
     send_ticket_to_marketplace,
     marketplace_tickets_for_business,
     is_ticket_eligible_for_business,
+    concierge_direct_business_eligible,
+    _ticket_intake,
     provider_accept,
     provider_schedule,
     provider_mark_en_route,
@@ -493,7 +495,7 @@ class TicketViewSet(viewsets.ModelViewSet):
             if action in provider_list_actions:
                 return qs.filter(assigned_business_id=business.id).distinct().order_by("-created_at")
 
-            if action in provider_detailish_actions:
+            if action in {"retrieve", "mark_viewed", "decline_marketplace", "accept"}:
                 return self._provider_visible_queryset_for_business(qs, business)
 
             return qs.filter(assigned_business_id=business.id).distinct().order_by("-created_at")
@@ -538,7 +540,19 @@ class TicketViewSet(viewsets.ModelViewSet):
         return qs.none()
 
     def perform_create(self, serializer):
+        if serializer.validated_data.get("is_marketplace"):
+            raise PermissionDenied("Create Marketplace opportunities through a service request.")
         serializer.save(customer=self.request.user)
+
+    def perform_update(self, serializer):
+        ticket = serializer.instance
+        intake = _ticket_intake(ticket)
+        guarded = ticket.is_marketplace or intake.get("concierge_verified_leaf") or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()
+        if guarded and set(serializer.validated_data) & {"assigned_business", "assigned_member", "category", "service_request", "service_zip", "service_address", "is_marketplace", "status"}:
+            raise PermissionDenied("Use the explicit ticket routing and workflow actions.")
+        if serializer.validated_data.get("is_marketplace"):
+            raise PermissionDenied("Use the explicit send-to-Marketplace action.")
+        serializer.save()
 
     @action(detail=False, methods=["get"], url_path="my")
     def my(self, request):
@@ -576,6 +590,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         if not active_biz:
             return Response({"detail": "X-Business-Id required."}, status=400)
 
+        if active_biz.owner_id != u.id and not (getattr(u, "is_superuser", False) or getattr(u, "is_platform_admin", False)):
+            return Response({"detail": "Marketplace queue requires the selected business owner."}, status=403)
         locked_resp = _enforce_business_not_locked(active_biz)
         if locked_resp:
             return locked_resp
@@ -679,8 +695,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(EligibleBusinessSerializer(businesses, many=True).data)
 
     @action(detail=True, methods=["post"], url_path="assign-sbo")
+    @transaction.atomic
     def assign_sbo(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         if not (
             role_is(request.user, "CUSTOMER")
             or getattr(request.user, "is_superuser", False)
@@ -692,14 +710,33 @@ class TicketViewSet(viewsets.ModelViewSet):
         if not business_id:
             return Response({"detail": "business_id required"}, status=400)
 
-        business = Business.objects.get(id=business_id, is_active=True)
+        try:
+            business_id = int(business_id)
+        except (TypeError, ValueError):
+            return Response({"detail": "Invalid business_id."}, status=400)
+        business = Business.objects.filter(id=business_id, is_active=True).first()
+        if not business:
+            return Response({"detail": "Selected business is unavailable."}, status=400)
+        intake = _ticket_intake(ticket)
+        claimed_marketplace = AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()
+        if (claimed_marketplace or intake.get("concierge_verified_leaf")) and ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED):
+            return Response({"detail": "Accepted or closed tickets cannot be reassigned."}, status=409)
+        if ticket.is_marketplace:
+            if ticket.assigned_business_id or ticket.status != Ticket.Status.NEW or not marketplace_tickets_for_business(business).filter(pk=ticket.pk).exists():
+                return Response({"detail": "Selected business is not eligible for this Marketplace opportunity."}, status=403)
+        elif isinstance(intake, dict) and intake.get("concierge_verified_leaf"):
+            if not concierge_direct_business_eligible(ticket.customer, ticket.category, business, ticket.service_zip,
+                intake.get("concierge_fulfillment_preference", "")):
+                return Response({"detail": "Selected saved business is not eligible for this Concierge request."}, status=403)
         assign_ticket_to_business(ticket, business, assigned_member=None)
         ticket.refresh_from_db()
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="send-to-marketplace")
+    @transaction.atomic
     def send_to_marketplace(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         if not (
             role_is(request.user, "CUSTOMER")
             or getattr(request.user, "is_superuser", False)
@@ -707,6 +744,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         ):
             return Response({"detail": "Only customer can send to marketplace."}, status=403)
 
+        if (_ticket_intake(ticket).get("concierge_verified_leaf") or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()) and ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED):
+            return Response({"detail": "Accepted or closed tickets cannot be sent back to Marketplace."}, status=409)
         try:
             send_ticket_to_marketplace(ticket)
         except ValueError as e:
