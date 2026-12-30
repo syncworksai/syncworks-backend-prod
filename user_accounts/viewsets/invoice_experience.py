@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+import re
 
 from django.db import transaction
 from django.utils import timezone
@@ -13,6 +14,7 @@ from rest_framework.views import APIView
 
 from user_accounts.models import Business, BusinessMember, Invoice, InvoiceAutomationSettings, InvoiceEvent, Notification, Ticket
 from user_accounts.serializers.tickets import InvoiceSerializer
+from user_accounts.services.marketplace_payment_policy import PILOT_FEE_PREVIEW_VERSION
 
 
 CLOSED_INVOICE_STATUSES = {Invoice.Status.PAID, Invoice.Status.VOID}
@@ -440,41 +442,105 @@ class BusinessInvoiceActionView(APIView):
             invoice.save(update_fields=["status", "updated_at"])
             InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.VOIDED, actor=request.user, message=str(request.data.get("reason") or "Invoice voided."))
         elif action_name == "record-payment":
-            if invoice.status in {Invoice.Status.VOID, Invoice.Status.PAID}:
-                return Response({"detail": "Cannot record payment on a closed invoice."}, status=409)
-            amount = _money(request.data.get("amount"))
-            if amount <= 0:
-                return Response({"detail": "Payment amount must be greater than zero."}, status=400)
+            # Serialize business-scoped reference checks and invoice balance
+            # updates. No external processor, fee charge, or payment request.
+            business = Business.objects.select_for_update().get(pk=business.pk)
+            member = BusinessMember.objects.filter(business=business, user=request.user, is_active=True).first()
+            if not business.is_active or not _can_manage_invoices(business, member, request.user):
+                return Response({"detail": "Invoice management permission required."}, status=403)
+            invoice = Invoice.objects.select_for_update().filter(pk=invoice_id, ticket__assigned_business=business).first()
+            if not invoice:
+                return Response({"detail": "Invoice not found for this Business."}, status=404)
+            try:
+                raw_amount = Decimal(str(request.data.get("amount") or "0"))
+                if not raw_amount.is_finite() or raw_amount <= 0 or raw_amount != raw_amount.quantize(Decimal("0.01")):
+                    raise ValueError("Invalid decimal.")
+                amount = raw_amount.quantize(Decimal("0.01"))
+            except (InvalidOperation, ValueError, TypeError):
+                return Response({"detail": "Enter a positive payment amount in cents."}, status=400)
             source = str(request.data.get("source") or "OTHER").upper()
-            if source not in {"CASH","CHECK","VENMO","EXTERNAL_POS","OTHER"}:
-                return Response({"detail": "Only external payment methods can be manually recorded. Card payments must be confirmed by Stripe."}, status=400)
-            reference = str(request.data.get("reference") or "").strip()[:255]
-            if source in {"CHECK","VENMO","EXTERNAL_POS"} and not reference:
+            if source not in {"CASH","CHECK","VENMO","CASH_APP","EXTERNAL_POS","OTHER"}:
+                return Response({"detail": "Only independently arranged external payments may be recorded here. SyncWorks checkout must be confirmed by its processor."}, status=400)
+            reference = str(request.data.get("reference") or "").strip()
+            key = str(request.data.get("idempotency_key") or request.headers.get("Idempotency-Key") or "").strip()
+            if len(reference) > 120 or len(key) > 120 or (key and not re.fullmatch(r"[A-Za-z0-9:_.-]+", key)):
+                return Response({"detail": "Use a short receipt or transaction identifier and a valid retry key; never enter card details."}, status=400)
+            if reference and re.fullmatch(r"[0-9 -]{12,25}", reference):
+                return Response({"detail": "Do not enter card/account numbers. Use a receipt identifier instead."}, status=400)
+            if source in {"CHECK","VENMO","CASH_APP","EXTERNAL_POS"} and not reference:
                 return Response({"detail": "A receipt or transaction reference is required for this payment method."}, status=400)
+            if not reference and not key:
+                return Response({"detail": "Use the receipt reference or a stable cash receipt retry key before recording payment."}, status=400)
+            generated_reference = not reference
+            if reference.startswith("recorded-receipt:"):
+                return Response({"detail": "Use the original receipt ID or retry key, not the reserved generated-reference prefix."}, status=400)
+            reference = reference or ("recorded-receipt:" + key)
+            prior = InvoiceEvent.objects.filter(
+                invoice__ticket__assigned_business=business,
+                event_type__in=(InvoiceEvent.EventType.PAID, InvoiceEvent.EventType.PAYMENT_RECORDED),
+            )
+            from django.db.models import Q
+            identity = Q(payment_source=source, external_reference__iexact=reference)
+            if key:
+                identity |= Q(invoice=invoice, metadata__idempotency_key=key)
+            existing = prior.filter(identity).first()
+            if existing:
+                same = (
+                    existing.invoice_id == invoice.id and existing.payment_source == source
+                    and existing.amount == amount and existing.external_reference.lower() == reference.lower()
+                )
+                if not same:
+                    return Response({"detail": "This receipt or retry key already belongs to a different recorded payment."}, status=409)
+                payload = _invoice_payload(invoice, include_events=True, request=request)
+                payload["payment_record_status"] = "ALREADY_RECORDED"
+                payload["recorded_receipt_id"] = existing.id
+                payload["fee_preview_if_eligible_cents"] = None
+                payload["fee_preview_status"] = "HELD_ENTITLEMENT_NOT_VERIFIED"
+                return Response(payload)
+            if invoice.status != Invoice.Status.SENT:
+                return Response({"detail": "External payments can only be recorded on issued, open invoices."}, status=409)
+            if invoice.stripe_checkout_session_id or invoice.stripe_payment_intent_id or invoice.stripe_charge_id or invoice.platform_fee_collected:
+                return Response({"detail": "A processor payment record exists. Reconcile it before recording an external payment."}, status=409)
             balance = max(Decimal("0.00"), _money(invoice.total) - _money(invoice.amount_paid))
             if amount > balance:
                 return Response({"detail": "Payment exceeds the outstanding balance."}, status=400)
-            new_paid = min(_money(invoice.total), _money(invoice.amount_paid) + amount)
+            new_paid = _money(invoice.amount_paid) + amount
             invoice.amount_paid = new_paid
             fully_paid = _money(invoice.total) > 0 and new_paid >= _money(invoice.total)
             if fully_paid:
-                method = Invoice.PaymentMethod.CASH if source == "CASH" else Invoice.PaymentMethod.OTHER
-                if source == "SYNC_CARD":
-                    method = Invoice.PaymentMethod.CARD
-                invoice.mark_paid(method=method)
-                if source != "SYNC_CARD":
-                    invoice.platform_fee_collected = False
-                    invoice.platform_fee_collected_at = None
+                invoice.mark_paid(method=Invoice.PaymentMethod.CASH if source == "CASH" else Invoice.PaymentMethod.OTHER)
+                invoice.platform_fee_collected = False
+                invoice.platform_fee_collected_at = None
             else:
                 invoice.status = Invoice.Status.SENT
             invoice.save()
-            InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.PAID if fully_paid else InvoiceEvent.EventType.PAYMENT_RECORDED, actor=request.user, message="Payment recorded in SyncWorks." if source == "SYNC_CARD" else "External payment recorded for reconciliation; SyncWorks did not process this payment.", amount=amount, payment_source=source, external_reference=reference)
-            _notify_customer(invoice, title=f"Payment recorded · Invoice #{invoice.id}", body=("Your invoice is paid in full." if fully_paid else f"A ${amount} payment was recorded. Remaining balance: ${max(Decimal('0.00'), _money(invoice.total) - new_paid)}."), event="PAYMENT_RECORDED", actor=request.user)
+            evidence = "BUSINESS_REPORTED_CASH_RECEIPT_ID" if generated_reference else "BUSINESS_REPORTED_REFERENCE"
+            # The new Full+percentage plan and flat plan entitlements are not
+            # yet verified. Do not assign any actual fee or preview liability.
+            fee_preview = None
+            event = InvoiceEvent.objects.create(
+                invoice=invoice, event_type=InvoiceEvent.EventType.PAID if fully_paid else InvoiceEvent.EventType.PAYMENT_RECORDED,
+                actor=request.user, message="External payment recorded for reconciliation; SyncWorks did not process this payment.",
+                amount=amount, payment_source=source, external_reference=reference,
+                metadata={"idempotency_key": key, "payment_evidence": evidence,
+                          "processor_verified": False, "fee_preview_if_eligible_cents": fee_preview,
+                          "fee_preview_policy": PILOT_FEE_PREVIEW_VERSION, "fee_status": "HELD_ENTITLEMENT_NOT_VERIFIED"},
+            )
+            _notify_customer(invoice, title=f"Payment reported · Invoice #{invoice.id}",
+                body=("Your business provider has recorded the invoice as paid in full; SyncWorks did not process the payment."
+                      if fully_paid else f"Your business provider recorded a payment of ${amount}. Remaining balance: ${max(Decimal('0.00'), _money(invoice.total)-new_paid)}. SyncWorks did not process this payment."),
+                event="PAYMENT_RECORDED", actor=request.user)
+
         else:
             return Response({"detail": "Unknown invoice action."}, status=404)
 
         invoice.refresh_from_db()
         payload = _invoice_payload(invoice, include_events=True, request=request)
+        if action_name == "record-payment":
+            payload["payment_record_status"] = "BUSINESS_REPORTED_NOT_PROCESSOR_VERIFIED"
+            payload["recorded_receipt_id"] = event.id
+            payload["fee_preview_if_eligible_cents"] = fee_preview
+            payload["fee_preview_status"] = "HELD_ENTITLEMENT_NOT_VERIFIED"
         if action_name == "email":
             payload["email_status"] = "PROVIDER_ACCEPTED_NOT_CONFIRMED_DELIVERED"
         return Response(payload)

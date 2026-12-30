@@ -1,0 +1,48 @@
+name: Manual payment receipt concurrency (disposable PostgreSQL)
+on:
+  pull_request:
+    paths:
+      - 'user_accounts/viewsets/invoice_experience.py'
+      - 'sync_ai/test_manual_payment_recording_guard.py'
+      - '.github/workflows/manual-payment-race-ci.yml'
+  workflow_dispatch:
+jobs:
+  synthetic-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: syncworks_test
+          POSTGRES_USER: syncworks
+          POSTGRES_PASSWORD: fixture-local-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U syncworks -d syncworks_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DJANGO_DEBUG: '1'
+      DJANGO_SECRET_KEY: payment-race-fixture-only
+      DB_ENGINE: postgres
+      DJANGO_SETTINGS_MODULE: syncworksv7.settings_pm
+      POSTGRES_DB: syncworks_test
+      POSTGRES_USER: syncworks
+      POSTGRES_PASSWORD: fixture-local-only
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: '5432'
+      EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Apply checked-in schema to disposable database
+        run: python manage.py migrate --noinput
+      - name: Check payment recording concurrency against disposable database
+        run: python manage.py test sync_ai.test_manual_payment_recording_guard --noinput -v 2
