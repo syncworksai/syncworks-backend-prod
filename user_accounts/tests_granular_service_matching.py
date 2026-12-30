@@ -52,12 +52,12 @@ class GranularServiceMatchingTests(TestCase):
             service_zip="36104",
         )
 
-    def test_legacy_broad_group_matches_all_descendants(self):
+    def test_legacy_broad_group_never_entitles_marketplace_descendants(self):
         self.business.services_offered.set([self.plumbing])
         self.business.detailed_services_enabled = False
         self.business.save(update_fields=["detailed_services_enabled"])
-        self.assertTrue(is_ticket_eligible_for_business(self.make_ticket(self.water_heaters), self.business))
-        self.assertTrue(is_ticket_eligible_for_business(self.make_ticket(self.leaky_pipes), self.business))
+        self.assertFalse(is_ticket_eligible_for_business(self.make_ticket(self.water_heaters), self.business))
+        self.assertFalse(is_ticket_eligible_for_business(self.make_ticket(self.leaky_pipes), self.business))
 
     def test_detailed_mode_only_matches_selected_leaf(self):
         self.business.services_offered.set([self.water_heaters])
