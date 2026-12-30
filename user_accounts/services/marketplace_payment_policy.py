@@ -19,7 +19,9 @@ class MarketplacePaymentQuote:
 
 
 def proposed_marketplace_quote(service_subtotal, platform_fee_bps=100):
-    """Cents-accurate preview of a uniform platform-service fee, never a card surcharge.
+    """Historical uncapped quote, retained for comparison (not current pilot pricing).
+
+    A platform-service fee is never a card surcharge.
 
     Assumes connected business receives service subtotal through destination
     charges and platform collects customer fee as Stripe application fee.
@@ -64,3 +66,21 @@ def approved_platform_fee_cents(amount_cents, *, transaction_kind):
         return 100
     # Integer half-up rounding of one percent, then per-transaction bounds.
     return min(2000, max(50, (amount_cents + 50) // 100))
+
+
+# Dec 29 founder direction: 1% per eligible transaction, capped at $50.
+# The earlier Dec 3 fee preview remains a historical comparison only.
+PILOT_FEE_PREVIEW_VERSION = "2026-12-29-pilot-review"
+
+
+def pilot_platform_fee_preview_cents(amount_cents):
+    """Preview 1% of eligible USD principal, rounded half-up, capped at $50.
+
+    No minimum is assumed in this preview pending the founder's decision.
+    This deliberately does not assign a payer, charge tax/processing costs,
+    determine transaction eligibility, add invoice lines, or record collection.
+    It is not a checkout or settlement authority.
+    """
+    if type(amount_cents) is not int or amount_cents < 0:
+        raise ValueError("Non-negative integer USD cents required.")
+    return min(5000, (amount_cents + 50) // 100)
