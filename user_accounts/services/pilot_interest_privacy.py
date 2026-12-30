@@ -43,6 +43,10 @@ def privacy_ready():
     return getattr(settings, "SYNCWORKS_PILOT_INTEREST_PRIVACY_APPROVED", False) is True
 
 
+def retention_ready():
+    return privacy_ready() and getattr(settings, "SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED", False) is True
+
+
 def locked_founder():
     """Call inside an atomic block; serializes the small pilot's contact mutations."""
     founder = get_verified_founder()
@@ -168,7 +172,7 @@ def retention_sweep(*, apply=False, at=None, limit=500):
     expired_receipts = PilotInterestPrivacyReceipt.objects.filter(created_at__lt=at - RECEIPT_TTL).order_by("pk")
     if not apply:
         return {"dry_run": True, "due_contacts": due.count(), "expired_suppressions": expired_suppression.count(), "expired_buckets": expired_buckets.count(), "expired_receipts": expired_receipts.count()}
-    if not privacy_ready() or getattr(settings, "SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED", False) is not True:
+    if not retention_ready():
         raise PrivacyUnavailable("Retention application not enabled.")
     result = {"dry_run": False, "erased": 0, "reduced": 0}
     with transaction.atomic():
