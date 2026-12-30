@@ -59,6 +59,8 @@ class CustomerInvoicePaymentLoopTests(APITestCase):
     def test_business_send_creates_customer_billing_notification(self):
         invoice = self.make_invoice(status=Invoice.Status.DRAFT)
         self.auth_owner()
+        review=self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"},format="json")
+        self.assertEqual(review.status_code,200,review.data)
         response = self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/send/", {}, format="json")
         self.assertEqual(response.status_code, 200)
         invoice.refresh_from_db()
