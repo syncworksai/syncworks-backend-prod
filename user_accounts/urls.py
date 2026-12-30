@@ -367,7 +367,11 @@ salesos_pipeline_list = SalesPipelineViewSet.as_view({"get": "list", "post": "cr
 salesos_pipeline_detail = SalesPipelineViewSet.as_view({"get": "retrieve", "patch": "partial_update", "delete": "destroy"})
 
 
+from user_accounts.views.pilot_interest import PilotInterestSubmitView, PilotInterestReviewView
+
 urlpatterns = [
+    path("public/pilot-interest/", PilotInterestSubmitView.as_view(), name="pilot-interest-submit"),
+    path("platform/pilot-interest/", PilotInterestReviewView.as_view(), name="pilot-interest-review"),
     path("business/quick-intake/", BusinessQuickIntakeView.as_view(), name="business-quick-intake"),
     path("business/tech-board/", BusinessTechBoardView.as_view(), name="business-tech-board"),
     path("platform/businesses/<int:business_id>/assist/customers/", FounderBusinessAssistCustomersView.as_view(), name="founder-assist-customers"),
