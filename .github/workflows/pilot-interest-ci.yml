@@ -1,0 +1,29 @@
+name: Private pilot interest intake
+on:
+  pull_request:
+    paths:
+      - 'user_accounts/models/platform_pilot_interest.py'
+      - 'user_accounts/models/__init__.py'
+      - 'user_accounts/views/pilot_interest.py'
+      - 'user_accounts/migrations/0147_platform_pilot_interest.py'
+      - 'user_accounts/urls.py'
+      - 'user_accounts/tests/test_pilot_interest.py'
+      - '.github/workflows/pilot-interest-ci.yml'
+  workflow_dispatch:
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Isolated intake tests (no mail or provider)
+        env:
+          DJANGO_DEBUG: '1'
+          DJANGO_SECRET_KEY: test-only-not-for-production
+          DJANGO_EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+        run: python manage.py test user_accounts.tests.test_pilot_interest --verbosity 2
