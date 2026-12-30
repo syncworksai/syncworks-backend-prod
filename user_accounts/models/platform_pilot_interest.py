@@ -24,7 +24,11 @@ class PilotInterest(models.Model):
     campaign = models.CharField(max_length=64, blank=True, default="")
     consent_version = models.CharField(max_length=24)
     consented_at = models.DateTimeField(auto_now_add=True)
+    pilot_contact_allowed = models.BooleanField(default=True)
+    pilot_withdrawn_at = models.DateTimeField(null=True, blank=True)
     marketing_opt_in = models.BooleanField(default=False)
+    marketing_consented_at = models.DateTimeField(null=True, blank=True)
+    marketing_withdrawn_at = models.DateTimeField(null=True, blank=True)
     next_follow_up_at = models.DateTimeField(null=True, blank=True, db_index=True)
     stage = models.CharField(max_length=16, choices=Stage.choices, default=Stage.NEW, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -38,3 +42,18 @@ class PilotInterestRateBucket(models.Model):
     key = models.CharField(max_length=64, unique=True)
     started_at = models.DateTimeField(db_index=True)
     count = models.PositiveIntegerField(default=0)
+
+
+class PilotInterestSuppression(models.Model):
+    """Time-limited keyed email digest only, never the address or contact details."""
+    email_key = models.CharField(max_length=64, unique=True)
+    pilot_until = models.DateTimeField(null=True, blank=True, db_index=True)
+    marketing_until = models.DateTimeField(null=True, blank=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class PilotInterestPrivacyReceipt(models.Model):
+    """Non-identifying operational receipt; no email, digest, or record ID."""
+    action = models.CharField(max_length=24)
+    affected = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
