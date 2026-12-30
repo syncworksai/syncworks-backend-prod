@@ -30,6 +30,7 @@ from user_accounts.models import (
 from user_accounts.models.billing import Invoice
 
 from user_accounts.services.notifications import notify
+from user_accounts.services.advance_ride import protected_ride_category
 
 
 @dataclass
@@ -543,6 +544,8 @@ def _business_can_take_category(business: Business, ticket: Ticket) -> bool:
 
 
 def is_ticket_eligible_for_business(ticket: Ticket, business: Business) -> bool:
+    if protected_ride_category(ticket.category):
+        return False
     if not business or not getattr(business, "is_active", False):
         return False
 
@@ -765,6 +768,8 @@ def create_request_and_ticket(
     service_address: str = "",
     is_marketplace: bool = False,
 ) -> ServiceRequest:
+    if protected_ride_category(category):
+        raise ValueError("Passenger ride requests require the dedicated advance ride flow.")
     import json
     from datetime import date
 
@@ -924,6 +929,8 @@ def assign_ticket_to_business(ticket: Ticket, business: Business, assigned_membe
 
 @transaction.atomic
 def send_ticket_to_marketplace(ticket: Ticket):
+    if protected_ride_category(ticket.category):
+        raise ValueError("Passenger ride requests are not Marketplace opportunities.")
     if not ticket.category_id or not ticket.category.is_active or ticket.category.key == "syncworks-demo-hvac" or ticket.category.children.filter(is_active=True).exists():
         raise ValueError("Select an active, exact service leaf before sending to Marketplace.")
     z = _ticket_zip(ticket)

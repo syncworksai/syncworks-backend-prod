@@ -17,6 +17,7 @@ from user_accounts.serializers import (
     ServiceRequestCreateSerializer,
     ServiceRequestSerializer,
 )
+from user_accounts.services.advance_ride import protected_ride_category
 from user_accounts.services.tickets import create_request_and_ticket, concierge_direct_business_eligible, valid_marketplace_zip, assign_ticket_to_business
 
 
@@ -62,6 +63,11 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return self.request.user.service_requests.all().order_by("-created_at")
 
+    def perform_update(self, serializer):
+        if protected_ride_category(serializer.validated_data.get("category")):
+            raise serializers.ValidationError({"category":"Passenger ride requests require the dedicated advance ride flow."})
+        return super().perform_update(serializer)
+
     @transaction.atomic
     def create(self, request, *args, **kwargs):
         receipt = None
@@ -102,6 +108,8 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
         category = ServiceCategory.objects.filter(id=category_id, is_active=True).first()
         if category is None:
             raise serializers.ValidationError({"category": "Selected service is unavailable."})
+        if protected_ride_category(category):
+            raise serializers.ValidationError({"category":"Passenger ride requests require a named advance ride business; general request routing is unavailable."})
 
         # Normalize location fields: accept either service_* or address/zip_code
         raw_zip = (
