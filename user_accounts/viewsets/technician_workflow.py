@@ -18,6 +18,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from user_accounts.models import BusinessMember, Notification, Ticket, TicketOperationalProfile
+from user_accounts.services import customer_request_lifecycle as lifecycle
 from technician_time.models import TechnicianJobEvent
 
 logger = logging.getLogger(__name__)
@@ -203,6 +204,8 @@ class TechnicianTicketActionView(APIView):
         assigned = bool(member and ticket.assigned_member_id == request.user.id)
         if not (dispatch or assigned):
             return Response({"detail":"Only assigned technician or authorized dispatcher may update this job."}, status=403)
+        if lifecycle.managed(ticket) and action in {"RELEASE", "CANCELLED", "NEW", "ASSIGNED", "ACCEPTED"}:
+            return Response({"detail":"Customer requests require explicit provider decline or customer review; work status cannot be reset here."},status=409)
         if action == "RELEASE":
             if not reason:
                 return Response({"detail":"Explain why this job needs reassignment."}, status=400)
@@ -277,6 +280,9 @@ class TechnicianTicketActionView(APIView):
             setattr(ticket, stamped, timezone.now())
             updates.append(stamped)
         ticket.save(update_fields=updates)
+        event = {"SCHEDULED":"scheduled", "EN_ROUTE":"en_route", "ON_SITE":"on_site", "IN_PROGRESS":"started", "COMPLETED":"completed", "NEEDS_QUOTE":"quote_requested", "AWAITING_APPROVAL":"awaiting_approval"}.get(action)
+        if event and before != action:
+            lifecycle.append_event(ticket,event,request.user,previous_status=before,business=business)
         TechnicianJobEvent.objects.create(business=business, ticket=ticket, technician=request.user, action=action, note=reason)
         if action in {"IN_PROGRESS","COMPLETED","CANCELLED"}:
             ops,_ = TicketOperationalProfile.objects.select_for_update().get_or_create(ticket=ticket)

@@ -21,6 +21,7 @@ from user_accounts.serializers.automation import (
     AutomationRuleSerializer,
 )
 from user_accounts.viewsets.operations import create_alert_for_event
+from user_accounts.services import customer_request_lifecycle as lifecycle
 from user_accounts.viewsets.ticket_conversations import _business_context, _visible_tickets
 
 
@@ -100,6 +101,8 @@ def _run_action(rule, execution, ticket=None, event=None, actor=None):
     if rule.action_type == AutomationRule.ActionType.UPDATE_TICKET_STATUS:
         if not ticket:
             raise ValidationError("UPDATE_TICKET_STATUS requires a ticket.")
+        if lifecycle.managed(ticket):
+            raise ValidationError("Customer request status requires explicit workflow actions.")
         status = config.get("status")
         valid = {choice[0] for choice in Ticket.Status.choices}
         if status not in valid:

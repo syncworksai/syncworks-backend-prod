@@ -46,6 +46,7 @@ from user_accounts.serializers.tickets import (
 )
 
 from user_accounts.services.permissions import get_active_membership
+from user_accounts.services import customer_request_lifecycle as lifecycle
 from user_accounts.permissions import TicketParticipantRequired
 
 from user_accounts.services.tickets import (
@@ -57,6 +58,7 @@ from user_accounts.services.tickets import (
     concierge_direct_business_eligible,
     _ticket_intake,
     provider_accept,
+    provider_decline,
     provider_schedule,
     provider_mark_en_route,
     provider_mark_on_site,
@@ -539,6 +541,13 @@ class TicketViewSet(viewsets.ModelViewSet):
 
         return qs.none()
 
+    def _locked_work_ticket(self):
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        if lifecycle.managed(ticket) and ticket.assigned_business_id != visible.assigned_business_id:
+            raise PermissionDenied("Request assignment changed. Refresh before taking action.")
+        return ticket
+
     def perform_create(self, serializer):
         if serializer.validated_data.get("is_marketplace"):
             raise PermissionDenied("Create Marketplace opportunities through a service request.")
@@ -547,8 +556,8 @@ class TicketViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         ticket = serializer.instance
         intake = _ticket_intake(ticket)
-        guarded = ticket.is_marketplace or intake.get("concierge_verified_leaf") or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()
-        if guarded and set(serializer.validated_data) & {"assigned_business", "assigned_member", "category", "service_request", "service_zip", "service_address", "is_marketplace", "status"}:
+        guarded = lifecycle.managed(ticket) or intake.get("concierge_verified_leaf")
+        if guarded and set(serializer.validated_data) & {"assigned_business", "assigned_member", "category", "service_request", "service_zip", "service_address", "service_radius_miles", "is_marketplace", "status", "payment_method", "total_amount_cents", "cash_confirmed_at", "cash_fee_invoiced_month"}:
             raise PermissionDenied("Use the explicit ticket routing and workflow actions.")
         if serializer.validated_data.get("is_marketplace"):
             raise PermissionDenied("Use the explicit send-to-Marketplace action.")
@@ -718,6 +727,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         if not business:
             return Response({"detail": "Selected business is unavailable."}, status=400)
         intake = _ticket_intake(ticket)
+        if lifecycle.managed(ticket) and (lifecycle.needs_attention(ticket) or ticket.assigned_business_id or lifecycle.requires_review(ticket)):
+            return Response({"detail":"Use the explicit customer request actions."},status=409)
         claimed_marketplace = AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()
         if (claimed_marketplace or intake.get("concierge_verified_leaf")) and ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED):
             return Response({"detail": "Accepted or closed tickets cannot be reassigned."}, status=409)
@@ -735,19 +746,15 @@ class TicketViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="send-to-marketplace")
     @transaction.atomic
     def send_to_marketplace(self, request, pk=None):
-        visible = self.get_object()
-        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
-        if not (
-            role_is(request.user, "CUSTOMER")
-            or getattr(request.user, "is_superuser", False)
-            or getattr(request.user, "is_platform_admin", False)
-        ):
-            return Response({"detail": "Only customer can send to marketplace."}, status=403)
-
+        ticket = Ticket.objects.select_for_update().filter(pk=pk, customer=request.user, customer_visible=True, archived_at__isnull=True).first()
+        if ticket is None:
+            return Response({"detail":"Not your request."}, status=404)
         if (_ticket_intake(ticket).get("concierge_verified_leaf") or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()) and ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED):
             return Response({"detail": "Accepted or closed tickets cannot be sent back to Marketplace."}, status=409)
+        if lifecycle.managed(ticket) and not (lifecycle.can_reroute(ticket) or (ticket.is_marketplace and ticket.status == Ticket.Status.NEW and not lifecycle.requires_review(ticket))):
+            return Response({"detail":"Request cannot be rerouted; review active work with the business."},status=409)
         try:
-            send_ticket_to_marketplace(ticket)
+            send_ticket_to_marketplace(ticket, actor=request.user)
         except ValueError as e:
             return Response({"detail": str(e)}, status=400)
 
@@ -814,6 +821,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["post"], url_path="assign_member")
+    @transaction.atomic
     def assign_member(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -827,7 +835,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
 
         if not ticket.assigned_business_id:
             assign_ticket_to_business(ticket, active_biz)
@@ -867,6 +875,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="unassign_member")
+    @transaction.atomic
     def unassign_member(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -880,7 +889,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         if ticket.assigned_business_id and ticket.assigned_business_id != active_biz.id:
             return Response({"detail": "Ticket is assigned to a different business."}, status=403)
 
@@ -901,6 +910,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="set-status")
+    @transaction.atomic
     def set_status(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -914,7 +924,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
+        if lifecycle.managed(ticket):
+            return Response({"detail":"Use the explicit customer request workflow actions."},status=409)
         if ticket.assigned_business_id and ticket.assigned_business_id != active_biz.id:
             return Response({"detail": "Ticket is assigned to a different business."}, status=403)
 
@@ -1015,10 +1027,11 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        visible = self.get_object()
-        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        ticket = self._locked_work_ticket()
 
         if not ticket.assigned_business_id:
+            if lifecycle.managed(ticket):
+                return Response({"detail":"Accept the request first."},status=409)
             assign_ticket_to_business(ticket, active_biz)
         elif ticket.assigned_business_id != active_biz.id:
             return Response({"detail": "Ticket is assigned to a different business."}, status=403)
@@ -1343,11 +1356,34 @@ class TicketViewSet(viewsets.ModelViewSet):
         _system_msg(ticket, u, f"{active_biz.name} viewed marketplace ticket.")
         return Response({"ok": True, "ticket_id": ticket.id})
 
+    @action(detail=True, methods=["post"], url_path="decline-assigned")
+    @transaction.atomic
+    def decline_assigned(self, request, pk=None):
+        business = _get_active_business_from_request(request)
+        user = request.user
+        if not business or not (business.owner_id == user.pk or BusinessMember.objects.filter(business=business,user=user,is_active=True,can_assign_tickets=True).exists()):
+            return Response({"detail":"Selected business cannot manage this request."},status=403)
+        locked = _enforce_business_not_locked(business)
+        if locked:
+            return locked
+        reason = str(request.data.get("reason", "")).strip().lower()
+        if reason not in lifecycle.REASONS:
+            return Response({"detail":"Choose a valid decline reason."},status=400)
+        ticket = Ticket.objects.select_for_update().filter(pk=pk).first()
+        if not ticket or not lifecycle.managed(ticket):
+            return Response({"detail":"Request not found."},status=404)
+        if ticket.assigned_business_id != business.pk:
+            if lifecycle.events_for(ticket).filter(metadata__event="provider_declined",metadata__business_id=business.pk).exists():
+                return Response({"ok":True,"duplicate":True,"ticket_id":ticket.pk})
+            return Response({"detail":"Request not found."},status=404)
+        if not lifecycle.provider_can_decline_assigned(ticket,user,business):
+            return Response({"detail":"Review scheduled or active work with the customer; request cannot be declined here."},status=409)
+        provider_decline(ticket, actor_user=user, business=business, reason=reason)
+        return Response({"ok":True,"ticket_id":ticket.pk,"state":"needs_attention"})
+
     @action(detail=True, methods=["post"], url_path="decline_marketplace")
     @transaction.atomic
     def decline_marketplace(self, request, pk=None):
-        visible = self.get_object()
-        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot decline marketplace tickets."}, status=403)
@@ -1363,15 +1399,19 @@ class TicketViewSet(viewsets.ModelViewSet):
         reason = str(request.data.get("reason", "")).strip().lower()
         if reason not in reasons:
             return Response({"detail": "Choose a valid decline reason.", "reason_codes": sorted(reasons)}, status=400)
-        if not ticket.is_marketplace or ticket.assigned_business_id or ticket.status != Ticket.Status.NEW:
-            return Response({"detail": "Ticket is no longer open."}, status=409)
-        if not is_ticket_eligible_for_business(ticket, business):
-            return Response({"detail": "Ticket not eligible for your business region/services."}, status=403)
+        ticket = Ticket.objects.select_for_update().filter(pk=pk).first()
+        if not ticket:
+            return Response({"detail":"Request not found."},status=404)
         events = TicketViewEvent.objects.filter(ticket=ticket, business=business, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE)
         if events.exists():
-            return Response({"ok": True, "duplicate": True, "ticket_id": ticket.id})
+            return Response({"ok":True,"duplicate":True,"ticket_id":ticket.pk})
+        if not ticket.is_marketplace or ticket.assigned_business_id or ticket.status != Ticket.Status.NEW or ticket.archived_at:
+            return Response({"detail":"Request not found."},status=404)
+        if not is_ticket_eligible_for_business(ticket, business):
+            return Response({"detail":"Request not found."},status=404)
         event = TicketViewEvent.objects.create(ticket=ticket, actor=u, business=business, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE)
         AuditLog.objects.create(actor=u, action="marketplace.declined.v1", metadata={"ticket_id": ticket.id, "business_id": business.id, "event_id": event.id, "reason": reason})
+        lifecycle.append_event(ticket, "marketplace_passed", u, previous_status=ticket.status, business=business, reason_code=reason)
         _system_msg(ticket, u, "A business declined this marketplace opportunity.")
         return Response({"ok": True, "ticket_id": ticket.id, "business_id": business.id})
 
@@ -1426,8 +1466,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(payload)
 
     @action(detail=True, methods=["post"], url_path="schedule")
+    @transaction.atomic
     def schedule(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1461,8 +1502,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="en-route")
+    @transaction.atomic
     def en_route(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1494,8 +1536,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="on-site")
+    @transaction.atomic
     def on_site(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1527,8 +1570,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="start")
+    @transaction.atomic
     def start(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1594,8 +1638,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response({"detail": "Only provider can start."}, status=403)
 
     @action(detail=True, methods=["post"], url_path="complete")
+    @transaction.atomic
     def complete(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1662,8 +1707,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response({"detail": "Only provider can complete."}, status=403)
 
     @action(detail=True, methods=["post"], url_path="needs_quote")
+    @transaction.atomic
     def needs_quote(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot set Needs Quote."}, status=403)
@@ -1683,8 +1729,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="send_quote")
+    @transaction.atomic
     def send_quote(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot send quotes."}, status=403)
@@ -1713,8 +1760,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="approve_quote")
+    @transaction.atomic
     def approve_quote(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
         if not role_is(u, "CUSTOMER"):
             return Response({"detail": "Only customer can approve quote."}, status=403)
@@ -1740,8 +1788,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="reject_quote")
+    @transaction.atomic
     def reject_quote(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
         if not role_is(u, "CUSTOMER"):
             return Response({"detail": "Only customer can reject quote."}, status=403)
@@ -1769,8 +1818,9 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="send_invoice")
+    @transaction.atomic
     def send_invoice(self, request, pk=None):
-        ticket = self.get_object()
+        ticket = self._locked_work_ticket()
         u = request.user
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot send invoices."}, status=403)
@@ -1802,9 +1852,22 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="cancel")
+    @transaction.atomic
     def cancel(self, request, pk=None):
         u = request.user
-        ticket = self.get_object()
+        ticket = Ticket.objects.select_for_update().filter(pk=pk,customer=u,customer_visible=True,archived_at__isnull=True).first()
+        if ticket is None:
+            ticket = self._locked_work_ticket()
+        if lifecycle.managed(ticket):
+            if not ticket.customer_visible or ticket.archived_at:
+                return Response({"detail":"Request not found."},status=404)
+            if ticket.customer_id != u.pk:
+                return Response({"detail":"Only the customer can cancel this request."},status=403)
+            if ticket.status != Ticket.Status.CANCELLED and not lifecycle.can_cancel(ticket):
+                return Response({"detail":"Request requires review with the business before cancellation."},status=409)
+            cancel_ticket(ticket,u,actor_is_customer=True)
+            ticket.refresh_from_db()
+            return Response(TicketSerializer(ticket,context=self.get_serializer_context()).data)
 
         is_allowed_role = (
             role_is(u, "CUSTOMER", "SBO", "EMPLOYEE", "PM", "PROPERTY_MGR")
@@ -1832,6 +1895,8 @@ class TicketViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         ticket = self.get_object()
         u = request.user
+        if lifecycle.managed(ticket):
+            return Response({"detail":"Customer request history is retained; use cancellation."},status=409)
 
         if getattr(u, "is_superuser", False) or getattr(u, "is_platform_admin", False):
             return super().destroy(request, *args, **kwargs)
