@@ -903,3 +903,6 @@ LOGGING = {
         },
     },
 }
+
+# Founder-approved lead capture remains off until separate activation.
+SYNCWORKS_PILOT_INTEREST_ENABLED = os.getenv("SYNCWORKS_PILOT_INTEREST_ENABLED", "").strip().lower() == "true"
