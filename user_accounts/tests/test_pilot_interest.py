@@ -13,7 +13,7 @@ from user_accounts.services.pilot_interest_privacy import email_key, PILOT_TTL, 
 from user_accounts.views.pilot_interest import CONSENT_VERSION
 
 
-@override_settings(SYNCWORKS_PILOT_INTEREST_ENABLED=True, SYNCWORKS_PILOT_INTEREST_PRIVACY_APPROVED=True, SYNCWORKS_PILOT_INTEREST_SUPPRESSION_KEY="fictional-test-key-not-for-production-12345678", SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED=False)
+@override_settings(SYNCWORKS_PILOT_INTEREST_ENABLED=True, SYNCWORKS_PILOT_INTEREST_PRIVACY_APPROVED=True, SYNCWORKS_PILOT_INTEREST_SUPPRESSION_KEY="fictional-test-key-not-for-production-12345678", SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED=True)
 class PilotInterestTests(TestCase):
     def setUp(self):
         User = get_user_model()
@@ -82,6 +82,10 @@ class PilotInterestTests(TestCase):
 
     @override_settings(SYNCWORKS_PILOT_INTEREST_PRIVACY_APPROVED=False)
     def test_privacy_approval_is_independent(self):
+        self.assertEqual(self.submit().status_code, 503)
+
+    @override_settings(SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED=False)
+    def test_retention_approval_is_independent(self):
         self.assertEqual(self.submit().status_code, 503)
 
     @override_settings(SYNCWORKS_PILOT_INTEREST_SUPPRESSION_KEY="")
@@ -185,8 +189,9 @@ class PilotInterestTests(TestCase):
         call_command("pilot_interest_retention",stdout=stream)
         self.assertIn('"dry_run": true',stream.getvalue())
         self.assertEqual(PilotInterest.objects.count(),3)
-        with self.assertRaises(CommandError):
-            call_command("pilot_interest_retention",apply=True,stdout=StringIO())
+        with override_settings(SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED=False):
+            with self.assertRaises(CommandError):
+                call_command("pilot_interest_retention",apply=True,stdout=StringIO())
         with override_settings(SYNCWORKS_PILOT_INTEREST_RETENTION_ENABLED=True):
             call_command("pilot_interest_retention",apply=True,stdout=StringIO())
         self.assertFalse(PilotInterest.objects.filter(email="expired@example.invalid").exists())
