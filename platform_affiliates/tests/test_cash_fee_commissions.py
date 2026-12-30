@@ -35,6 +35,7 @@ class AffiliateCashFeeCommissionTests(TestCase):
             first_name="Jacob",
             last_name="Lord",
             is_staff=True,
+            is_platform_admin=True,
         )
 
         self.owner = User.objects.create_user(
@@ -153,38 +154,12 @@ class AffiliateCashFeeCommissionTests(TestCase):
             0,
         )
 
-    def test_mark_paid_endpoint_creates_affiliate_commission(self):
-        inv = self.make_cash_fee_invoice(
-            status=CashFeeInvoice.Status.OPEN,
-            amount_cents=5000,
-        )
-
+    def test_legacy_mark_paid_endpoint_does_not_fabricate_commission(self):
+        inv = self.make_cash_fee_invoice(status=CashFeeInvoice.Status.OPEN, amount_cents=5000)
         client = self.token_client(self.god_user)
-
-        response = client.post(
-            f"/api/v1/cash-fee-invoices/{inv.id}/mark-paid/",
-            {},
-            format="json",
-        )
-
-        self.assertEqual(
-            response.status_code,
-            200,
-        )
-
-        self.assertEqual(
-            AffiliateCommissionLedger.objects.count(),
-            1,
-        )
-
-        commission = AffiliateCommissionLedger.objects.first()
-
-        self.assertEqual(
-            commission.net_syncworks_revenue_amount,
-            Decimal("50.00"),
-        )
-
-        self.assertEqual(
-            commission.commission_amount,
-            Decimal("5.00"),
-        )
+        response = client.post(f"/api/v1/cash-fee-invoices/{inv.id}/mark-paid/", {}, format="json")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(AffiliateCommissionLedger.objects.count(), 0)
+        inv.refresh_from_db()
+        self.assertEqual(inv.status, CashFeeInvoice.Status.OPEN)
+        self.assertIsNone(inv.paid_at)

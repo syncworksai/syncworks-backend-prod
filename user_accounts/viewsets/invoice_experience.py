@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 
 from user_accounts.models import Business, BusinessMember, Invoice, InvoiceAutomationSettings, InvoiceEvent, Notification, Ticket
 from user_accounts.serializers.tickets import InvoiceSerializer
+from user_accounts.services.invoice_tax_review import invoice_tax_reviewed, review_invoice_tax, require_invoice_tax_review
 
 
 CLOSED_INVOICE_STATUSES = {Invoice.Status.PAID, Invoice.Status.VOID}
@@ -122,8 +123,9 @@ def _notify_customer(invoice: Invoice, *, title: str, body: str, event: str, act
 
 
 def _send_invoice(invoice: Invoice, business: Business, *, actor=None, automated=False) -> None:
-    if invoice.status == Invoice.Status.VOID:
-        raise ValueError("A void invoice cannot be sent.")
+    if automated:
+        raise ValueError("Automatic issue awaits verified business/customer consent and reviewed fare/tax policy.")
+    require_invoice_tax_review(invoice)
     invoice.status = Invoice.Status.SENT
     invoice.save(update_fields=["status", "updated_at"])
     if invoice.ticket_id and invoice.ticket:
@@ -158,6 +160,7 @@ def _invoice_payload(invoice: Invoice, include_events=False, request=None):
     ticket = invoice.ticket
     data.update({
         "derived_state": _derived_state(invoice),
+        "tax_review_status": "BUSINESS_REVIEWED" if invoice_tax_reviewed(invoice) else "REVIEW_REQUIRED",
         "balance_due": str(max(Decimal("0.00"), _money(invoice.total) - _money(invoice.amount_paid))),
         "ticket_code": getattr(ticket, "ticket_code", "") if ticket else "",
         "ticket_status": getattr(ticket, "status", "") if ticket else "",
@@ -342,9 +345,7 @@ class BusinessInvoiceFromTicketView(APIView):
         except (TypeError, ValueError):
             due_days = automation.due_days()
         invoice = Invoice.objects.create(ticket=ticket, title=title, notes=str(request.data.get("notes") or ""), subtotal=total, tax=Decimal("0.00"), total=total, due_date=timezone.localdate() + timedelta(days=due_days), payment_method=Invoice.PaymentMethod.CARD)
-        InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.CREATED, actor=request.user, message="Invoice draft created from completed job.", metadata={"due_days": due_days, "auto_send_enabled": automation.auto_send_invoices})
-        if automation.auto_send_invoices:
-            _send_invoice(invoice, business, actor=request.user, automated=True)
+        InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.CREATED, actor=request.user, message="Invoice draft created from completed job.", metadata={"due_days": due_days, "auto_send_enabled": automation.auto_send_invoices, "auto_send_held": bool(automation.auto_send_invoices), "tax_review_required": True})
         return Response(_invoice_payload(invoice, include_events=True, request=request), status=201)
 
 
@@ -364,7 +365,19 @@ class BusinessInvoiceActionView(APIView):
             return Response({"detail": "Invoice management permission required."}, status=403)
 
         action_name = str(action_name or "").lower()
-        if action_name == "send":
+        if action_name in {"review-tax", "send"}:
+            # Serialize review and issue with the current invoice row, not a
+            # caller-supplied total. Existing permission and business scope apply.
+            invoice = Invoice.objects.select_for_update().filter(pk=invoice_id, ticket__assigned_business=business).first()
+            if not invoice:
+                return Response({"detail":"Invoice not found for this Business."},status=404)
+        if action_name == "review-tax":
+            try:
+                review_invoice_tax(invoice, request.user, confirmed=request.data.get("confirmed"),
+                    treatment=request.data.get("treatment"), tax_amount=request.data.get("tax"), reference=request.data.get("reference"))
+            except ValueError as exc:
+                return Response({"detail":str(exc)},status=400)
+        elif action_name == "send":
             try:
                 _send_invoice(invoice, business, actor=request.user, automated=False)
             except ValueError as exc:
@@ -440,6 +453,9 @@ class BusinessInvoiceActionView(APIView):
             invoice.save(update_fields=["status", "updated_at"])
             InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.VOIDED, actor=request.user, message=str(request.data.get("reason") or "Invoice voided."))
         elif action_name == "record-payment":
+            # Do not activate legacy, non-idempotent payment evidence. Existing
+            # payment history remains available in invoice detail.
+            return Response({"detail": "Manual payment recording is on hold until receipt and settlement controls are approved.", "status": "REVIEW_ONLY"}, status=409)
             if invoice.status in {Invoice.Status.VOID, Invoice.Status.PAID}:
                 return Response({"detail": "Cannot record payment on a closed invoice."}, status=409)
             amount = _money(request.data.get("amount"))

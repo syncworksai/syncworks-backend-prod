@@ -192,6 +192,10 @@ class CreateInvoiceCheckoutSessionAPIView(APIView):
         if amount_cents <= 0:
             return Response({"detail": "No balance remains on this invoice."}, status=status.HTTP_400_BAD_REQUEST)
 
+        # New checkout is held until commercial/payment verification and user
+        # authorization. Existing signed provider reconciliation is unchanged.
+        return Response({"detail": "New invoice checkout is on hold pending verified payment setup and authorization.", "status": "REVIEW_ONLY"}, status=409)
+
         if invoice.stripe_checkout_session_id:
             try:
                 existing = stripe.checkout.Session.retrieve(invoice.stripe_checkout_session_id)

@@ -9,6 +9,7 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
+from user_accounts.services.legacy_cash_fee_hold import require_legacy_cash_fee_clearance
 from user_accounts.models import Business, CashFeeInvoice
 from user_accounts.models.platform_billing import PlatformBillingProfile
 
@@ -45,6 +46,7 @@ def charge_cash_fee_invoice(
 
     Returns: (ok, message)
     """
+    require_legacy_cash_fee_clearance()
     if inv.status != CashFeeInvoice.Status.OPEN:
         return False, "Invoice not OPEN."
 
@@ -134,6 +136,7 @@ def collect_open_cash_fee_invoices(*, due_only: bool = True) -> CashFeeCollectRe
     Collects OPEN cash fee invoices.
     If due_only=True, only collects invoices with due_date <= today (or no due_date).
     """
+    require_legacy_cash_fee_clearance()
     res = CashFeeCollectResult()
     today = timezone.localdate()
 

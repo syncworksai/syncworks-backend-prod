@@ -94,6 +94,8 @@ class PilotReviewEndToEndTests(APITestCase):
         }, format="json", **scope)
         self.assertEqual(invoice.status_code, 201, invoice.data)
         invoice_id = invoice.data["id"]
+        review = provider.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"}, format="json", **scope)
+        self.assertEqual(review.status_code,200,review.data)
         issue = provider.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/send/", {}, format="json", **scope)
         self.assertEqual(issue.status_code, 200, issue.data)
         self.assertEqual(customer.get(detail).data["status"], "INVOICED")
@@ -103,11 +105,16 @@ class PilotReviewEndToEndTests(APITestCase):
         create.assert_not_called()
         create.return_value = SimpleNamespace(id="cs_test_fictional_pilot", url="https://example.test/fictional-checkout")
         checkout = customer.post(checkout_url, {}, format="json")
-        self.assertEqual(checkout.status_code, 200, checkout.data)
-        self.assertEqual(checkout.data["session_id"], "cs_test_fictional_pilot")
-        self.assertEqual(Invoice.objects.get(pk=invoice_id).status, Invoice.Status.SENT)
-        create.assert_called_once()
+        self.assertEqual(checkout.status_code, 409, checkout.data)
+        self.assertEqual(checkout.data["status"], "REVIEW_ONLY")
+        historical_invoice = Invoice.objects.get(pk=invoice_id)
+        self.assertEqual(historical_invoice.status, Invoice.Status.SENT)
+        self.assertFalse(historical_invoice.stripe_checkout_session_id)
+        create.assert_not_called()
         retrieve.assert_not_called()
+        # Reconcile a synthetic provider session that existed before review-only hold.
+        historical_invoice.stripe_checkout_session_id = "cs_test_fictional_pilot"
+        historical_invoice.save(update_fields=["stripe_checkout_session_id"])
 
         # Exercise actual Stripe signature verification with a fictional secret
         # and in-memory webhook event, not the Stripe service. Wrong signature,
@@ -126,7 +133,7 @@ class PilotReviewEndToEndTests(APITestCase):
             signature = f"t={timestamp},v1={digest if signature_ok else '0' * 64}"
             return webhook.post("/api/v1/billing/invoices/webhook/", body,
                                 content_type="application/json", HTTP_STRIPE_SIGNATURE=signature)
-        amount_due = int(Decimal(checkout.data["amount_due"]) * 100)
+        amount_due = int(historical_invoice.total * 100)
         self.assertEqual(deliver("cs_test_fictional_pilot", amount_due, False).status_code, 400)
         self.assertEqual(deliver("cs_test_wrong", amount_due).data.get("ignored"), "session_mismatch")
         self.assertEqual(deliver("cs_test_fictional_pilot", amount_due - 1).data.get("ignored"), "amount_or_currency_mismatch")
@@ -137,5 +144,5 @@ class PilotReviewEndToEndTests(APITestCase):
         self.assertEqual(customer.get(detail).data["status"], "PAID")
         self.assertEqual(deliver("cs_test_fictional_pilot", amount_due).data.get("ignored"), "invoice_not_payable")
         self.assertEqual(InvoiceEvent.objects.filter(invoice_id=invoice_id, event_type=InvoiceEvent.EventType.PAID).count(), 1)
-        create.assert_called_once()
+        create.assert_not_called()
         retrieve.assert_not_called()

@@ -294,15 +294,13 @@ def _maybe_send_card_expiry_alerts(*, business: Business, profile: PlatformBilli
         if not profile.warned_expired:
             send(
                 "Payment method expired",
-                "Your card on file is expired. Update billing to restore access.",
+                "Your card on file is expired. Review your billing options; access is not restricted by this notice.",
                 tag="CARD_EXPIRED",
             )
             profile.warned_expired = True
 
-        if not profile.is_locked:
-            profile.lock("Card expired. Update billing method to regain access.")
-
-        profile.save(update_fields=["warned_expired", "is_locked", "locked_at", "lock_reason"])
+        # An expired optional billing method does not authorize an account restriction.
+        profile.save(update_fields=["warned_expired"])
         return
 
     if days <= 1 and not profile.warned_1:
@@ -548,7 +546,7 @@ class BillingStatusAPIView(APIView):
 
         today = timezone.localdate()
         days_to_due = (profile.next_due_date - today).days if profile.next_due_date else None
-        days_to_lock = (profile.grace_until - today).days if profile.grace_until else None
+        days_to_lock = None  # The legacy grace period is not a restriction authority.
 
         return Response(
             {
@@ -566,6 +564,7 @@ class BillingStatusAPIView(APIView):
                 "grace_until": profile.grace_until,
                 "days_to_due": days_to_due,
                 "days_to_lock": days_to_lock,
+                "restriction_policy": "REVIEW_ONLY",
                 "role": getattr(membership, "role", None),
                 "card_brand": profile.card_brand,
                 "card_last4": profile.card_last4,
@@ -587,53 +586,7 @@ class CreateSetupCheckoutSessionAPIView(APIView):
         if err:
             return err
 
-        if _is_billing_exempt_now(business):
-            return Response({"detail": "Billing exempt — no card required."}, status=200)
-
-        if not getattr(settings, "STRIPE_SECRET_KEY", ""):
-            return Response({"detail": "Stripe authentication failed (check STRIPE_SECRET_KEY)."}, status=500)
-        if not getattr(settings, "PLATFORM_BASE_URL", ""):
-            return Response({"detail": "PLATFORM_BASE_URL is not configured."}, status=500)
-
-        stripe.api_key = settings.STRIPE_SECRET_KEY
-
-        profile, _ = PlatformBillingProfile.objects.get_or_create(business=business)
-        profile.ensure_due_dates()
-        profile.save(update_fields=["next_due_date", "grace_until"])
-
-        try:
-            if not profile.stripe_customer_id:
-                customer = stripe.Customer.create(
-                    email=getattr(request.user, "email", ""),
-                    name=f"Business #{business.id}",
-                    metadata={"business_id": str(business.id)},
-                )
-                profile.stripe_customer_id = customer["id"]
-                profile.save(update_fields=["stripe_customer_id"])
-
-            success_url = f"{settings.PLATFORM_BASE_URL}/upgrade?setup=success"
-            cancel_url = f"{settings.PLATFORM_BASE_URL}/upgrade?setup=cancel"
-
-            session = stripe.checkout.Session.create(
-                mode="setup",
-                customer=profile.stripe_customer_id,
-                payment_method_types=["card"],
-                success_url=success_url,
-                cancel_url=cancel_url,
-                metadata={"business_id": str(business.id)},
-            )
-
-            return Response({"url": session["url"]})
-
-        except stripe.error.AuthenticationError as e:
-            return Response(
-                {"detail": "Stripe authentication failed (check STRIPE_SECRET_KEY).", "error": str(e)},
-                status=500,
-            )
-        except stripe.error.StripeError as e:
-            return Response({"detail": "Stripe error while creating setup session.", "error": str(e)}, status=500)
-        except Exception as e:
-            return Response({"detail": "Unexpected error while creating setup session.", "error": str(e)}, status=500)
+        return Response({"detail": "Business billing setup or monthly settlement is held until plan, consent, fee policy and Stripe account verification are complete.", "status": "REVIEW_ONLY"}, status=409)
 
 
 class BillingPreviewAPIView(APIView):
@@ -697,117 +650,7 @@ class CreateOrUpdateMonthlyBillAPIView(APIView):
         if err:
             return err
 
-        if _is_billing_exempt_now(business):
-            return Response(
-                {
-                    "detail": "Billing exempt — no monthly bill created.",
-                    "business_id": business.id,
-                    "status": "EXEMPT",
-                    "total_due_cents": 0,
-                },
-                status=200,
-            )
-
-        if not (
-            _is_platform_admin(request.user)
-            or business.owner_id == request.user.id
-            or getattr(membership, "role", "") in ("OWNER", "MANAGER")
-        ):
-            return Response({"detail": "Not allowed."}, status=403)
-
-        if not getattr(settings, "STRIPE_SECRET_KEY", ""):
-            return Response({"detail": "Stripe authentication failed (check STRIPE_SECRET_KEY)."}, status=500)
-
-        stripe.api_key = settings.STRIPE_SECRET_KEY
-
-        profile, _ = PlatformBillingProfile.objects.get_or_create(business=business)
-        if not profile.stripe_setup_complete or not profile.stripe_customer_id:
-            return Response({"detail": "Card not on file. Complete billing setup first."}, status=400)
-
-        pricing = PlatformPricing()
-
-        today = timezone.localdate()
-        period_start = month_start(today)
-        period_end = next_month_start(today) - timedelta(days=1)
-
-        bill, _ = MonthlyPlatformBill.objects.get_or_create(
-            business=business,
-            profile=profile,
-            period_start=period_start,
-            defaults={"period_end": period_end, "status": MonthlyPlatformBill.STATUS_DRAFT},
-        )
-
-        gross_paid_invoices_cents = _calc_paid_invoice_gross_cents(business.id, period_start, period_end)
-
-        waive_subs = _is_subscriptions_exempt_now(business)
-        amounts = MonthlyPlatformBill.compute_amounts(
-            profile=profile,
-            pricing=pricing,
-            gross_paid_invoices_cents=gross_paid_invoices_cents,
-            waive_subscriptions=waive_subs,
-        )
-
-        bill.period_end = period_end
-        bill.gross_paid_invoices_cents = amounts["gross_paid_invoices_cents"]
-        bill.platform_fee_cents = amounts["platform_fee_cents"]
-        bill.sbo_subscription_cents = amounts["sbo_subscription_cents"]
-        bill.pm_subscription_cents = amounts["pm_subscription_cents"]
-        bill.seats_cents = amounts["seats_cents"]
-        bill.total_due_cents = amounts["total_due_cents"]
-
-        try:
-            if not bill.stripe_invoice_id:
-
-                def add_item(label: str, cents: int):
-                    if cents <= 0:
-                        return
-                    stripe.InvoiceItem.create(
-                        customer=profile.stripe_customer_id,
-                        amount=int(cents),
-                        currency="usd",
-                        description=label,
-                        metadata={"business_id": str(business.id), "period_start": str(period_start)},
-                    )
-
-                add_item("SyncWorks — SBO Subscription", bill.sbo_subscription_cents)
-                add_item("SyncWorks — Property Management Subscription", bill.pm_subscription_cents)
-                add_item("SyncWorks — Extra Seats", bill.seats_cents)
-                add_item("SyncWorks — Platform Fee (1% of paid invoices)", bill.platform_fee_cents)
-
-                inv = stripe.Invoice.create(
-                    customer=profile.stripe_customer_id,
-                    collection_method="charge_automatically",
-                    auto_advance=True,
-                    metadata={"business_id": str(business.id), "period_start": str(period_start)},
-                    description=f"SyncWorks Monthly Bill ({period_start} → {period_end})",
-                )
-                bill.stripe_invoice_id = inv["id"]
-                bill.status = MonthlyPlatformBill.STATUS_OPEN
-
-        except Exception as e:
-            bill.status = MonthlyPlatformBill.STATUS_FAILED
-            bill.save()
-            return Response({"detail": "Stripe invoice creation failed.", "error": str(e)}, status=500)
-
-        bill.due_date = today + timedelta(days=7)
-        bill.save()
-
-        return Response(
-            {
-                "business_id": business.id,
-                "period_start": bill.period_start,
-                "period_end": bill.period_end,
-                "status": bill.status,
-                "stripe_invoice_id": bill.stripe_invoice_id,
-                "gross_paid_invoices_cents": bill.gross_paid_invoices_cents,
-                "platform_fee_cents": bill.platform_fee_cents,
-                "sbo_subscription_cents": bill.sbo_subscription_cents,
-                "pm_subscription_cents": bill.pm_subscription_cents,
-                "seats_cents": bill.seats_cents,
-                "total_due_cents": bill.total_due_cents,
-                "subscriptions_exempt": _is_subscriptions_exempt_now(business),
-            }
-        )
+        return Response({"detail": "Business billing setup or monthly settlement is held until plan, consent, fee policy and Stripe account verification are complete.", "status": "REVIEW_ONLY"}, status=409)
 
 
 class UnlockRequestAPIView(APIView):
@@ -893,47 +736,7 @@ class StripeWebhookAPIView(APIView):
 
                 business_id = meta.get("business_id")
                 if business_id and customer_id and setup_intent:
-                    try:
-                        si = stripe.SetupIntent.retrieve(setup_intent)
-                        pm_id = si.get("payment_method")
-                    except Exception:
-                        pm_id = None
-
-                    profile = PlatformBillingProfile.objects.filter(business_id=int(business_id)).first()
-                    if profile:
-                        profile.stripe_customer_id = customer_id or profile.stripe_customer_id
-
-                        if pm_id:
-                            profile.stripe_default_payment_method_id = pm_id
-                            try:
-                                stripe.Customer.modify(customer_id, invoice_settings={"default_payment_method": pm_id})
-                            except Exception:
-                                pass
-
-                            try:
-                                pm = stripe.PaymentMethod.retrieve(pm_id)
-                                card = (pm.get("card") or {})
-                                brand = card.get("brand") or ""
-                                last4 = card.get("last4") or ""
-                                exp_month = card.get("exp_month")
-                                exp_year = card.get("exp_year")
-                                profile.update_card_snapshot(
-                                    brand=str(brand),
-                                    last4=str(last4),
-                                    exp_month=int(exp_month) if exp_month else None,
-                                    exp_year=int(exp_year) if exp_year else None,
-                                )
-                            except Exception:
-                                pass
-
-                            profile.stripe_setup_complete = True
-
-                            try:
-                                profile.unlock()
-                            except Exception:
-                                pass
-
-                        profile.save()
+                    return Response({"detail": "Legacy business setup requires consent and account reconciliation.", "status": "REVIEW_ONLY"}, status=409)
 
                 user_id = meta.get("user_id")
                 if user_id and customer_id and setup_intent:
@@ -1027,59 +830,9 @@ class StripeWebhookAPIView(APIView):
         if etype == "account.updated":
             _sync_connect_snapshot_by_account_id(data)
 
-        if etype == "invoice.paid":
-            stripe_invoice_id = data.get("id")
-            if stripe_invoice_id:
-                bill = MonthlyPlatformBill.objects.filter(stripe_invoice_id=stripe_invoice_id).first()
-                if bill:
-                    bill.status = MonthlyPlatformBill.STATUS_PAID
-                    bill.paid_at = timezone.now()
-                    bill.save(update_fields=["status", "paid_at"])
-
-                    prof = bill.profile
-                    try:
-                        prof.unlock()
-                    except Exception:
-                        pass
-                    prof.save(update_fields=["is_locked", "locked_at", "lock_reason"])
-
-        if etype == "invoice.payment_failed":
-            stripe_invoice_id = data.get("id")
-            if stripe_invoice_id:
-                bill = MonthlyPlatformBill.objects.filter(stripe_invoice_id=stripe_invoice_id).first()
-                if bill:
-                    bill.status = MonthlyPlatformBill.STATUS_FAILED
-                    bill.save(update_fields=["status"])
-
-                    prof = bill.profile
-                    try:
-                        prof.lock("Payment failed. Update your billing method to regain access.")
-                    except Exception:
-                        pass
-                    prof.save(update_fields=["is_locked", "locked_at", "lock_reason"])
-
-                    try:
-                        biz = Business.objects.filter(id=prof.business_id).first()
-                        if biz:
-                            recipients = _billing_recipient_user_ids(business=biz)
-                            _notify_user_ids(
-                                user_ids=recipients,
-                                actor=None,
-                                title="Payment failed — update billing",
-                                body="Your payment failed. Please update your card on file to restore access.",
-                                data={"business_id": biz.id, "type": "PAYMENT_FAILED"},
-                            )
-                            _create_platform_inbox_item(
-                                requester=(biz.owner if hasattr(biz, "owner") else None),
-                                business_id=biz.id,
-                                kind=SupportRequest.Kind.BILLING,
-                                title="[Billing] Payment failed — account locked",
-                                body=(
-                                    f"Business #{biz.id} ({getattr(biz, 'name', '')})\n\n"
-                                    "Payment failed. Account was locked until billing is updated."
-                                ),
-                            )
-                    except Exception:
-                        pass
+        if etype in ("invoice.paid", "invoice.payment_failed"):
+            stripe_invoice_id = str(data.get("id") or "").strip()
+            if stripe_invoice_id and MonthlyPlatformBill.objects.filter(stripe_invoice_id=stripe_invoice_id).exists():
+                return Response({"detail": "Legacy monthly bill event requires verified settlement review; no automatic lockout or unlock.", "status": "REVIEW_ONLY"}, status=409)
 
         return Response({"ok": True})

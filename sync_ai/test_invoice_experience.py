@@ -59,34 +59,20 @@ class InvoiceExperienceTests(APITestCase):
         self.assertTrue(created.data["marketplace_origin"])
         self.assertEqual(InvoiceEvent.objects.filter(invoice_id=created.data["id"], event_type="CREATED").count(), 1)
 
-    def test_external_full_payment_does_not_claim_platform_fee_collected(self):
+    def test_manual_external_payment_is_held_and_does_not_mutate_invoice(self):
         ticket = self.make_ticket(total_cents=20000)
         invoice = Invoice.objects.create(ticket=ticket, title="Repair", subtotal=Decimal("200.00"), total=Decimal("200.00"), status=Invoice.Status.SENT)
         self.auth_owner()
-        response = self.client.post(
-            f"/api/v1/sync-ai/business/invoices/{invoice.id}/record-payment/",
-            {"amount": "200.00", "source": "EXTERNAL_POS", "reference": "POS-123"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["derived_state"], "PAID")
-        self.assertFalse(response.data["platform_fee_collected"])
-        event = InvoiceEvent.objects.get(invoice=invoice, event_type=InvoiceEvent.EventType.PAID)
-        self.assertEqual(event.payment_source, "EXTERNAL_POS")
-        self.assertIn("did not process", event.message)
-
-    def test_partial_payment_keeps_balance_and_sent_state(self):
-        ticket = self.make_ticket(total_cents=10000)
-        invoice = Invoice.objects.create(ticket=ticket, title="Repair", subtotal=Decimal("100.00"), total=Decimal("100.00"), status=Invoice.Status.SENT)
-        self.auth_owner()
-        response = self.client.post(
-            f"/api/v1/sync-ai/business/invoices/{invoice.id}/record-payment/",
-            {"amount": "25.00", "source": "CHECK", "reference":"CHECK-1001"},
-            format="json",
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["derived_state"], "PARTIALLY_PAID")
-        self.assertEqual(response.data["balance_due"], "75.00")
+        for source, amount, reference in (("EXTERNAL_POS","200.00","POS-fixture"),("CHECK","25.00","CHECK-fixture"),("CASH","10.00","cash-fixture")):
+            response = self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/record-payment/",
+                {"amount":amount,"source":source,"reference":reference},format="json")
+            self.assertEqual(response.status_code,409)
+            self.assertEqual(response.data["status"],"REVIEW_ONLY")
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.status,Invoice.Status.SENT)
+        self.assertEqual(invoice.amount_paid,Decimal("0.00"))
+        self.assertFalse(invoice.platform_fee_collected)
+        self.assertFalse(InvoiceEvent.objects.filter(invoice=invoice,event_type__in=("PAID","PAYMENT_RECORDED")).exists())
 
     def test_invoice_center_is_business_scoped(self):
         mine = self.make_ticket()
@@ -116,6 +102,8 @@ class InvoiceExperienceTests(APITestCase):
         self.assertEqual(str(response.data["due_date"]), "2026-12-05")
         self.assertEqual(response.data["customer_email"], self.customer.email)
         self.assertTrue(InvoiceEvent.objects.filter(invoice=invoice,event_type=InvoiceEvent.EventType.UPDATED).exists())
+        review=self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"},format="json")
+        self.assertEqual(review.status_code,200,review.data)
         self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/send/", {},format="json")
         denied = self.client.patch(url, {"title":"Unauthorized after issue"},format="json")
         self.assertEqual(denied.status_code,409)
@@ -127,11 +115,11 @@ class InvoiceExperienceTests(APITestCase):
         self.auth_owner()
         url=f"/api/v1/sync-ai/business/invoices/{invoice.id}/record-payment/"
         fake=self.client.post(url,{"amount":"10.00","source":"SYNC_CARD"},format="json")
-        self.assertEqual(fake.status_code,400)
+        self.assertEqual(fake.status_code,409)
         excess=self.client.post(url,{"amount":"130.00","source":"CASH"},format="json")
-        self.assertEqual(excess.status_code,400)
+        self.assertEqual(excess.status_code,409)
         unreferenced=self.client.post(url,{"amount":"10.00","source":"VENMO"},format="json")
-        self.assertEqual(unreferenced.status_code,400)
+        self.assertEqual(unreferenced.status_code,409)
         invoice.refresh_from_db()
         self.assertEqual(invoice.amount_paid,Decimal("0"))
 
@@ -139,9 +127,10 @@ class InvoiceExperienceTests(APITestCase):
         invoice=Invoice.objects.create(ticket=self.make_ticket(),title="Repair",subtotal=Decimal("125"),total=Decimal("125"),status=Invoice.Status.SENT)
         self.auth_owner()
         base=f"/api/v1/sync-ai/business/invoices/{invoice.id}/"
-        paid=self.client.post(base+"record-payment/",{"amount":"50.00","source":"VENMO","reference":"VENMO-123"},format="json")
-        self.assertEqual(paid.status_code,200,paid.data)
-        self.assertEqual(paid.data["balance_due"],"75.00")
+        # Existing historical business-reported payment fixture; no new paid mutation.
+        invoice.amount_paid=Decimal("50.00")
+        invoice.save(update_fields=["amount_paid"])
+        InvoiceEvent.objects.create(invoice=invoice,event_type="PAYMENT_RECORDED",actor=self.owner,amount=Decimal("50.00"),payment_source="VENMO",external_reference="synthetic-historical-receipt")
         requested=self.client.post(base+"request-refund/",{"amount":"20.00","reason":"Duplicate amount"},format="json")
         self.assertEqual(requested.status_code,200,requested.data)
         invoice.refresh_from_db()

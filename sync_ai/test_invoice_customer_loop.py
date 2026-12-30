@@ -59,6 +59,8 @@ class CustomerInvoicePaymentLoopTests(APITestCase):
     def test_business_send_creates_customer_billing_notification(self):
         invoice = self.make_invoice(status=Invoice.Status.DRAFT)
         self.auth_owner()
+        review=self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"},format="json")
+        self.assertEqual(review.status_code,200,review.data)
         response = self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/send/", {}, format="json")
         self.assertEqual(response.status_code, 200)
         invoice.refresh_from_db()
@@ -70,14 +72,13 @@ class CustomerInvoicePaymentLoopTests(APITestCase):
         self.assertEqual(note.data["route"], f"/customer/invoices?invoice_id={invoice.id}")
 
     @patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.create")
-    def test_checkout_charges_only_remaining_balance(self, session_create):
+    def test_new_checkout_is_held_without_provider_call_and_balance_preserved(self, session_create):
         invoice = self.make_invoice(amount_paid="25.00")
-        session_create.return_value = SimpleNamespace(id="cs_test_build19", url="https://checkout.stripe.test/session")
         self.auth_customer()
         response = self.client.post(f"/api/v1/billing/invoices/{invoice.id}/checkout/", {}, format="json")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["amount_due"], "100.00")
-        kwargs = session_create.call_args.kwargs
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 10000)
-        self.assertIn(f"invoice_id={invoice.id}", kwargs["success_url"])
-        self.assertIn("/customer/invoices", kwargs["success_url"])
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["status"],"REVIEW_ONLY")
+        session_create.assert_not_called()
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.amount_paid,Decimal("25.00"))
+        self.assertFalse(invoice.stripe_checkout_session_id)
