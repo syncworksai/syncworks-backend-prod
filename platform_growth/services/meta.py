@@ -34,7 +34,7 @@ def _connection_for_entry(entry_id: str | None):
     return (
         GrowthChannelConnection.objects.filter(
             external_account_id=value,
-            provider=GrowthChannelConnection.Provider.META,
+            provider__in=(GrowthChannelConnection.Provider.META, GrowthChannelConnection.Provider.INSTAGRAM),
             status=GrowthChannelConnection.Status.CONNECTED,
             created_by__is_active=True,
         )
