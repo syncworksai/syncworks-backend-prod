@@ -115,3 +115,14 @@ class ConciergeMarketplaceScopeTests(APITestCase):
         self.assertFalse(marketplace_tickets_for_business(self.broad).exists())
         self.assertFalse(marketplace_tickets_for_business(self.wrong).exists())
         self.assertFalse(marketplace_tickets_for_business(self.locked).exists())
+
+    def test_match_explanation_legacy_and_verified_direct(self):
+        from user_accounts.services.tickets import build_marketplace_match_explanation
+        legacy=Ticket.objects.create(customer=self.customer,category=self.hvac,service_zip='36104',is_marketplace=False)
+        self.assertEqual(build_marketplace_match_explanation(legacy,self.right)['match_type'],'PRIMARY_ZIP')
+        FavoriteBusiness.objects.create(customer=self.customer,business=self.right)
+        r=self.submit(self.request_payload(is_marketplace=False,target_business=self.right.pk,service_zip='36104-1234'))
+        self.assertEqual(r.status_code,201,r.data)
+        marked=Ticket.objects.get(pk=r.data['ticket_id'])
+        self.assertEqual(build_marketplace_match_explanation(marked,self.right)['match_type'],'PRIMARY_ZIP')
+        self.assertFalse(build_marketplace_match_explanation(marked,self.wrong)['matched'])

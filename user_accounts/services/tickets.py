@@ -297,8 +297,9 @@ def build_marketplace_match_explanation(ticket: Ticket, business: Business) -> d
         return base
 
     base_zip = (getattr(business, "base_zip", "") or "").strip()
-    if base_zip:
-        if (base_zip[:5] == tzip[:5] if (ticket.is_marketplace or marked) else base_zip.lower() == tzip.lower()):
+    strict = ticket.is_marketplace or bool(_ticket_intake(ticket).get("concierge_verified_leaf"))
+    if base_zip and (not strict or valid_marketplace_zip(base_zip)):
+        if (base_zip[:5] == tzip[:5] if strict else base_zip.lower() == tzip.lower()):
             base.update(
                 {
                     "matched": True,
