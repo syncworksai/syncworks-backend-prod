@@ -1,8 +1,12 @@
+import hashlib
+import hmac
+import json
+
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from platform_growth.models import PlatformAutomationExecution, PlatformAutomationRule, PlatformLead
+from platform_growth.models import GrowthChannelConnection, PlatformAutomationExecution, PlatformAutomationRule, PlatformLead
 from platform_growth.services.automation_engine import evaluate_rules
 
 User = get_user_model()
@@ -102,6 +106,7 @@ class TestPlatformGrowthStage10A(TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertTrue(PlatformAutomationExecution.objects.filter(rule=rule).exists())
 
+    @override_settings(META_APP_SECRET="fictional-meta-test-secret")
     def test_meta_webhook_inbound_message_triggers_automation_rule(self):
         rule = PlatformAutomationRule.objects.create(
             name="Inbound Message Hook",
@@ -110,10 +115,12 @@ class TestPlatformGrowthStage10A(TestCase):
             status=PlatformAutomationRule.Status.ACTIVE,
             created_by=self.god,
         )
-        payload = {
-            "object": "page",
-            "entry": [{"id": "entry-1", "changes": [{"value": {"messages": [{"from": "sender-123", "id": "msg-123", "text": {"body": "Interested in SyncWorks"}}]}}]}],
-        }
-        res = self.client.post("/api/v1/platform-growth/meta/webhook/", payload, format="json")
+        outsider_rule = PlatformAutomationRule.objects.create(name="Other owner hook", trigger_type=PlatformAutomationRule.TriggerType.INBOUND_MESSAGE_RECEIVED, action_type=PlatformAutomationRule.ActionType.LOG_ACTIVATION_EVENT, status=PlatformAutomationRule.Status.ACTIVE, created_by=self.normal)
+        GrowthChannelConnection.objects.create(provider=GrowthChannelConnection.Provider.META, external_account_id="entry-1", status=GrowthChannelConnection.Status.CONNECTED, created_by=self.god)
+        payload = {"object": "page", "entry": [{"id": "entry-1", "changes": [{"field": "messages", "value": {"messages": [{"from": "sender-123", "id": "msg-123", "text": {"body": "Interested in SyncWorks"}}]}}]}]}
+        body = json.dumps(payload).encode()
+        sig = "sha256=" + hmac.new(b"fictional-meta-test-secret", body, hashlib.sha256).hexdigest()
+        res = self.client.post("/api/v1/platform-growth/meta/webhook/", body, content_type="application/json", HTTP_X_HUB_SIGNATURE_256=sig)
         self.assertEqual(res.status_code, 202)
         self.assertTrue(PlatformAutomationExecution.objects.filter(rule=rule).exists())
+        self.assertFalse(PlatformAutomationExecution.objects.filter(rule=outsider_rule).exists())
