@@ -6,6 +6,9 @@ on:
       - 'user_accounts/models/__init__.py'
       - 'user_accounts/views/pilot_interest.py'
       - 'user_accounts/services/pilot_interest_privacy.py'
+      - 'user_accounts/services/pilot_privacy_request.py'
+      - 'user_accounts/views/pilot_privacy_request.py'
+      - 'user_accounts/tests/test_pilot_privacy_request.py'
       - 'user_accounts/management/commands/pilot_interest_retention.py'
       - 'user_accounts/migrations/0147_platform_pilot_interest.py'
       - 'user_accounts/urls.py'
@@ -28,4 +31,4 @@ jobs:
           DJANGO_DEBUG: '1'
           DJANGO_SECRET_KEY: test-only-not-for-production
           DJANGO_EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
-        run: python manage.py test user_accounts.tests.test_pilot_interest --verbosity 2
+        run: python manage.py test user_accounts.tests.test_pilot_interest user_accounts.tests.test_pilot_privacy_request --verbosity 2
