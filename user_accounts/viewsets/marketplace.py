@@ -17,7 +17,7 @@ from user_accounts.serializers import (
     ServiceRequestCreateSerializer,
     ServiceRequestSerializer,
 )
-from user_accounts.services.tickets import create_request_and_ticket, concierge_direct_business_eligible, valid_marketplace_zip, assign_ticket_to_business
+from user_accounts.services.tickets import create_request_and_ticket, concierge_direct_business_eligible, valid_marketplace_zip, assign_ticket_to_business, explicit_territory_allows_request
 
 
 def _coerce_bool(v):
@@ -146,6 +146,9 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
             target_business = Business.objects.select_for_update().filter(id=target_business_id, is_active=True).first()
             if target_business is None:
                 raise serializers.ValidationError({"target_business": "Selected business is unavailable."})
+
+        if target_business and not explicit_territory_allows_request(target_business, category, raw_zip):
+            raise serializers.ValidationError({'target_business': 'Selected business is outside its declared ZIP territory or exact services.'})
 
         verified_leaf = ser.validated_data.get("_concierge_verified_leaf")
         if verified_leaf:

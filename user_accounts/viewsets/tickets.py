@@ -55,7 +55,9 @@ from user_accounts.services.tickets import (
     marketplace_tickets_for_business,
     is_ticket_eligible_for_business,
     concierge_direct_business_eligible,
+    explicit_territory_allows_request,
     _ticket_intake,
+    _ticket_zip,
     provider_accept,
     provider_schedule,
     provider_mark_en_route,
@@ -714,7 +716,7 @@ class TicketViewSet(viewsets.ModelViewSet):
             business_id = int(business_id)
         except (TypeError, ValueError):
             return Response({"detail": "Invalid business_id."}, status=400)
-        business = Business.objects.filter(id=business_id, is_active=True).first()
+        business = Business.objects.select_for_update().filter(id=business_id, is_active=True).first()
         if not business:
             return Response({"detail": "Selected business is unavailable."}, status=400)
         intake = _ticket_intake(ticket)
@@ -728,6 +730,8 @@ class TicketViewSet(viewsets.ModelViewSet):
             if not concierge_direct_business_eligible(ticket.customer, ticket.category, business, ticket.service_zip,
                 intake.get("concierge_fulfillment_preference", "")):
                 return Response({"detail": "Selected saved business is not eligible for this Concierge request."}, status=403)
+        if not explicit_territory_allows_request(business, ticket.category, _ticket_zip(ticket)):
+            return Response({'detail': 'Selected business is outside its declared ZIP territory or exact services.'}, status=403)
         assign_ticket_to_business(ticket, business, assigned_member=None)
         ticket.refresh_from_db()
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
@@ -1393,6 +1397,10 @@ class TicketViewSet(viewsets.ModelViewSet):
             business = Business.objects.filter(owner_id=u.id, is_active=True).order_by("id").first()
         if not business and role_is(u, "EMPLOYEE") and ticket.assigned_business_id:
             business = Business.objects.filter(pk=ticket.assigned_business_id, is_active=True).first()
+        if not business:
+            return Response({"detail": "Active provider business required."}, status=403)
+        # Serialize new Marketplace claim eligibility with owner territory edit.
+        business = Business.objects.select_for_update().filter(pk=business.pk, is_active=True).first()
         if not business:
             return Response({"detail": "Active provider business required."}, status=403)
         locked_resp = _enforce_business_not_locked(business)
