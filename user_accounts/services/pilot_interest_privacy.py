@@ -112,7 +112,10 @@ def apply_verified_privacy_request(pk, email, action, actor):
         founder = locked_founder()
         if str(founder.pk) != str(actor.pk):
             raise PrivacyUnavailable("Verified founder mismatch.")
-        target = PilotInterest.objects.select_for_update().filter(pk=pk, email=email).first()
+        targets = PilotInterest.objects.select_for_update().filter(email=email)
+        if pk is not None:
+            targets = targets.filter(pk=pk)
+        target = targets.first()
         if not target:
             return None
         matching = list(PilotInterest.objects.select_for_update().filter(email=target.email))
