@@ -15,10 +15,12 @@ from sync_ai.founder_access import founder_authorized, get_verified_founder
 from user_accounts.models.platform_pilot_interest import PilotInterest, PilotInterestRateBucket
 from user_accounts.services.pilot_interest_privacy import (
     PILOT_TTL, MARKETING_TTL, PrivacyUnavailable, retention_ready, locked_founder,
-    suppressed_scopes, contact_state, end_pilot, apply_verified_privacy_request, purge_old_buckets,
+    suppressed_scopes, contact_state, end_pilot, apply_verified_privacy_request, purge_old_buckets, email_key,
 )
 
-CONSENT_VERSION = "2026-12-29-v2"
+from user_accounts.services.pilot_privacy_request import request_channel_ready
+
+CONSENT_VERSION = "2026-12-29-v3"
 SOURCES = ("website", "facebook", "instagram", "email", "referral", "other")
 STAGES = ["NEW", "CONTACTED", "QUALIFIED", "INVITED", "ONBOARDED"]
 MAX_BODY = 4096
@@ -51,7 +53,7 @@ class InterestInput(serializers.Serializer):
 
 
 def _enabled():
-    return bool(getattr(settings, "SYNCWORKS_PILOT_INTEREST_ENABLED", False)) and retention_ready()
+    return bool(getattr(settings, "SYNCWORKS_PILOT_INTEREST_ENABLED", False)) and retention_ready() and request_channel_ready()
 
 
 def _consume_rate_limit(request):
@@ -102,6 +104,7 @@ class PilotInterestSubmitView(APIView):
                     if marketing_suppressed:
                         data["marketing_opt_in"] = False
                     data["marketing_consented_at"] = now if data["marketing_opt_in"] else None
+                    data["email_key"] = email_key(email)
                     # Same generic receipt for duplicates and suppression: no
                     # email enumeration or anonymous reactivation of withdrawal.
                     PilotInterest.objects.get_or_create(email=email, intent=intent, defaults=data)
@@ -152,7 +155,7 @@ class PilotInterestReviewView(APIView):
                     data[field] = ""
                 data["next_follow_up_at"] = None
             result.append(data)
-        return Response({"rows": result, "has_next": len(page_rows)>25, "page":page, "metrics":metrics, "privacy_ready":retention_ready()}, headers=NO_STORE)
+        return Response({"rows": result, "has_next": len(page_rows)>25, "page":page, "metrics":metrics, "privacy_ready":retention_ready() and request_channel_ready()}, headers=NO_STORE)
 
     def patch(self, request):
         if not founder_authorized(request.user):
