@@ -49,7 +49,7 @@ class TestPlatformGrowthStage10F(TestCase):
         self.assertEqual(res.status_code, 201)
         queue_item = GrowthContentQueueItem.objects.get(id=res.data["id"])
         self.assertEqual(queue_item.channel_connection.provider, GrowthChannelConnection.Provider.META)
-        self.assertEqual(queue_item.channel_connection.external_account_id, "safe-mode")
+        self.assertEqual(queue_item.channel_connection.external_account_id, f"safe-mode-{self.god.id}")
         self.assertEqual(queue_item.channel_connection.account_label, "Manual / Safe Mode")
         self.assertTrue(queue_item.metadata.get("safe_mode"))
         self.assertTrue(queue_item.metadata.get("no_external_post"))
