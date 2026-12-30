@@ -14,7 +14,7 @@ from rest_framework.views import APIView
 from sync_ai.founder_access import founder_authorized, get_verified_founder
 from user_accounts.models.platform_pilot_interest import PilotInterest, PilotInterestRateBucket
 from user_accounts.services.pilot_interest_privacy import (
-    PILOT_TTL, MARKETING_TTL, PrivacyUnavailable, privacy_ready, locked_founder,
+    PILOT_TTL, MARKETING_TTL, PrivacyUnavailable, retention_ready, locked_founder,
     suppressed_scopes, contact_state, end_pilot, apply_verified_privacy_request, purge_old_buckets,
 )
 
@@ -51,7 +51,7 @@ class InterestInput(serializers.Serializer):
 
 
 def _enabled():
-    return bool(getattr(settings, "SYNCWORKS_PILOT_INTEREST_ENABLED", False)) and privacy_ready()
+    return bool(getattr(settings, "SYNCWORKS_PILOT_INTEREST_ENABLED", False)) and retention_ready()
 
 
 def _consume_rate_limit(request):
@@ -152,7 +152,7 @@ class PilotInterestReviewView(APIView):
                     data[field] = ""
                 data["next_follow_up_at"] = None
             result.append(data)
-        return Response({"rows": result, "has_next": len(page_rows)>25, "page":page, "metrics":metrics, "privacy_ready":privacy_ready()}, headers=NO_STORE)
+        return Response({"rows": result, "has_next": len(page_rows)>25, "page":page, "metrics":metrics, "privacy_ready":retention_ready()}, headers=NO_STORE)
 
     def patch(self, request):
         if not founder_authorized(request.user):
