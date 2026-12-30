@@ -13,6 +13,8 @@ from rest_framework.views import APIView
 
 from user_accounts.models import AuditLog
 
+from .founder_access import PILOT_EMAIL, founder_authorized
+from .sydney_bubble_access import has_sydney_bubble_access
 from .voice import (
     SyncVoiceConfigurationError,
     SyncVoiceProviderError,
@@ -22,6 +24,27 @@ from .voice import (
     elevenlabs_configured,
     synthesize_sync_voice,
 )
+
+
+def _voice_role_authorized(user, role):
+    """Sydney access must be verified server-side before synthesis or readiness.
+
+    Other voice products retain their existing access contracts. The private
+    founder crew uses the canonical immutable founder identity, never email
+    alone. The public Sydney profile requires active verified paid/exempt access.
+    """
+    if role.startswith("founder_"):
+        return founder_authorized(user)
+    if role != "female_assistant":
+        return True
+    if str(getattr(user, "email", "") or "").strip().lower() == PILOT_EMAIL:
+        return founder_authorized(user)
+    return bool(
+        getattr(user, "is_authenticated", False)
+        and getattr(user, "is_active", False)
+        and getattr(user, "email_verified", False)
+        and has_sydney_bubble_access(user)
+    )
 
 
 class SyncVoiceThrottle(UserRateThrottle):
@@ -43,11 +66,11 @@ class SyncVoiceStatusView(APIView):
                 "model": configured_model_id(),
                 "browser_fallback": True,
                 "roles": {
-                    role: {"configured": bool(configured_voice_id(role)) and elevenlabs_configured(),
+                    role: {"configured": _voice_role_authorized(request.user, role) and bool(configured_voice_id(role)) and elevenlabs_configured(),
                            "label": {"sync": "SYNC", "forge": "SYNC Voice / Forge",
                                      "female_assistant": "Gemma / Female Assistant",
                                      "health": "Female Workout Voice / Health", "founder_chief": "Sydney", "founder_property": "Sarah", "founder_qa": "Kylee", "founder_piper": "Piper"}.get(role, role)}
-                    for role in VOICE_ROLES if not role.startswith("founder_") or str(request.user.email or "").strip().lower() == "jacoblord7@outlook.com"
+                    for role in VOICE_ROLES if not role.startswith("founder_") or _voice_role_authorized(request.user, role)
                 },
             }
         )
@@ -59,10 +82,10 @@ class SyncVoiceSynthesizeView(APIView):
 
     def post(self, request):
         role = str(request.data.get("role") or "sync").strip()
-        if role.startswith("founder_") and str(request.user.email or "").strip().lower() != "jacoblord7@outlook.com":
-            return Response({"detail": "Private pilot only."}, status=403)
         if role not in VOICE_ROLES:
             return Response({"detail": "Unsupported voice role."}, status=400)
+        if not _voice_role_authorized(request.user, role):
+            return Response({"detail": "Verified voice access is required."}, status=403)
         text = str(request.data.get("text") or "").strip()
         if not text:
             return Response(
