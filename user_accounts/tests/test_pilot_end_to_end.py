@@ -94,6 +94,8 @@ class PilotReviewEndToEndTests(APITestCase):
         }, format="json", **scope)
         self.assertEqual(invoice.status_code, 201, invoice.data)
         invoice_id = invoice.data["id"]
+        review = provider.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"}, format="json", **scope)
+        self.assertEqual(review.status_code,200,review.data)
         issue = provider.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/send/", {}, format="json", **scope)
         self.assertEqual(issue.status_code, 200, issue.data)
         self.assertEqual(customer.get(detail).data["status"], "INVOICED")

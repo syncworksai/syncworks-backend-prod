@@ -116,6 +116,8 @@ class InvoiceExperienceTests(APITestCase):
         self.assertEqual(str(response.data["due_date"]), "2026-12-05")
         self.assertEqual(response.data["customer_email"], self.customer.email)
         self.assertTrue(InvoiceEvent.objects.filter(invoice=invoice,event_type=InvoiceEvent.EventType.UPDATED).exists())
+        review=self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"},format="json")
+        self.assertEqual(review.status_code,200,review.data)
         self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice.id}/send/", {},format="json")
         denied = self.client.patch(url, {"title":"Unauthorized after issue"},format="json")
         self.assertEqual(denied.status_code,409)

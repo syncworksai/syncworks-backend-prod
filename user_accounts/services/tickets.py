@@ -1355,6 +1355,8 @@ def provider_send_invoice(ticket: Ticket, invoice: Invoice, actor_user):
 
     if invoice.line_items.exists():
         invoice.recompute_totals_from_lines(save=True)
+    from user_accounts.services.invoice_tax_review import require_invoice_tax_review
+    require_invoice_tax_review(invoice)
     if invoice.total <= 0:
         raise ValueError("Invoice must have a positive total before sending.")
 

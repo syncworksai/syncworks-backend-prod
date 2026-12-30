@@ -1769,6 +1769,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="send_invoice")
+    @transaction.atomic
     def send_invoice(self, request, pk=None):
         ticket = self.get_object()
         u = request.user
@@ -1776,17 +1777,22 @@ class TicketViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Customers cannot send invoices."}, status=403)
 
         active_biz = _get_active_business_from_request(request)
-        if active_biz:
-            locked_resp = _enforce_business_not_locked(active_biz)
-            if locked_resp:
-                return locked_resp
+        if not active_biz or ticket.assigned_business_id != active_biz.id:
+            return Response({"detail":"Assigned business required."},status=403)
+        if not (active_biz.owner_id == u.id or BusinessMember.objects.filter(
+            business=active_biz, user=u, is_active=True, can_manage_invoices=True,
+        ).exists()):
+            return Response({"detail":"Invoice management permission required."},status=403)
+        locked_resp = _enforce_business_not_locked(active_biz)
+        if locked_resp:
+            return locked_resp
 
         invoice_id = request.data.get("invoice_id")
         if not invoice_id:
             return Response({"detail": "invoice_id required"}, status=400)
 
         try:
-            inv = Invoice.objects.get(id=int(invoice_id))
+            inv = Invoice.objects.select_for_update().get(id=int(invoice_id))
         except Exception:
             return Response({"detail": "Invoice not found"}, status=404)
 
