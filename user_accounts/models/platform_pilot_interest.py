@@ -1,5 +1,7 @@
 """Private, explicit opt-in pilot intake, separate from assigned customer leads."""
+import uuid
 from django.db import models
+from django.db.models import Q
 
 
 class PilotInterest(models.Model):
@@ -16,6 +18,7 @@ class PilotInterest(models.Model):
         CLOSED = "CLOSED", "Closed / declined"
 
     email = models.EmailField()
+    email_key = models.CharField(max_length=64, db_index=True)
     intent = models.CharField(max_length=12, choices=Intent.choices)
     name = models.CharField(max_length=100, blank=True, default="")
     company = models.CharField(max_length=120, blank=True, default="")
@@ -57,3 +60,30 @@ class PilotInterestPrivacyReceipt(models.Model):
     action = models.CharField(max_length=24)
     affected = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+
+class PilotPrivacyChallenge(models.Model):
+    """Scoped one-time verification; no plaintext email, code, IP or agent."""
+    challenge_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    email_key = models.CharField(max_length=64, db_index=True)
+    action = models.CharField(max_length=24)
+    code_key = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    expires_at = models.DateTimeField(db_index=True)
+    delivery_accepted_at = models.DateTimeField(null=True, blank=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    attempt_count = models.PositiveSmallIntegerField(default=0)
+
+
+class PilotPrivacyRequest(models.Model):
+    """Verified privacy review queue, never a second prospect or outreach dataset."""
+    request_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    email_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    action = models.CharField(max_length=24)
+    status = models.CharField(max_length=16, default="PENDING", db_index=True)
+    verified_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    handled_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    class Meta:
+        ordering = ["verified_at", "pk"]
+        constraints = [models.UniqueConstraint(fields=["email_key", "action"], condition=Q(status="PENDING"), name="unique_pending_pilot_privacy_scope")]
