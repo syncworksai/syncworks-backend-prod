@@ -2,7 +2,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APITestCase
 
 from user_accounts.services.address_search_policy import config, normalized_addresses, reviewed_request
@@ -16,10 +16,11 @@ class AddressSearchContractTests(APITestCase):
         self.assertIn(self.client.get(self.CONFIG).status_code, (401, 403))
         self.assertIn(self.client.post(self.SEARCH, {}, format="json").status_code, (401, 403))
 
-    def test_unconditionally_held_even_with_synthetic_environment(self):
+    @override_settings(DEBUG=False)
+    def test_unconditionally_held_without_provisioned_scope_even_with_synthetic_environment(self):
         user = get_user_model().objects.create_user(username="address-contract-fixture")
         self.client.force_authenticate(user)
-        with patch.dict("os.environ", {"GEOAPIFY_ENABLED": "true", "GEOAPIFY_API_KEY": "synthetic-not-a-key"}), patch("socket.socket.connect", side_effect=AssertionError("network forbidden")), patch("socket.getaddrinfo", side_effect=AssertionError("DNS forbidden")):
+        with patch.dict("os.environ", {"GEOAPIFY_ADDRESS_ACTIVATION":"approved-v1","RENDER":"true","IS_PULL_REQUEST":"false", "RENDER_SERVICE_TYPE":"web","RENDER_SERVICE_ID":"srv-fixture12345","GEOAPIFY_CANONICAL_SERVICE_ID":"srv-fixture12345","GEOAPIFY_DATABASE_BINDING":"a"*64,"GEOAPIFY_SCOPE_SECRET":"b"*64,"GEOAPIFY_API_KEY":"synthetic_fixture_not_a_key"}), patch("socket.socket.connect", side_effect=AssertionError("network forbidden")), patch("socket.getaddrinfo", side_effect=AssertionError("DNS forbidden")):
             response = self.client.get(self.CONFIG)
             self.assertEqual(response.data, config())
             self.assertFalse(response.data["enabled"])

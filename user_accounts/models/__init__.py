@@ -17,6 +17,7 @@ from .user import User, EmailVerificationChallenge
 from .profiles import CustomerProfile, SmallBusinessOwnerProfile, SubcontractorProfile
 from .identity import PersonalIdentity, UserLocation, BusinessVerification
 from .audit import AuditLog
+from .address_search import AddressSearchQuotaScope, AddressSearchAttempt
 from .user_classification import PlatformBusinessOutreachClassification, PlatformUserClassification
 from .sync_assist_jobs import SyncAssistJob
 from .freelance_synthetic_job import FreelanceSyntheticJob
@@ -115,7 +116,7 @@ except Exception:
 __all__ = [
     "User", "EmailVerificationChallenge", "CustomerProfile", "SmallBusinessOwnerProfile", "SubcontractorProfile",
     "PersonalIdentity", "UserLocation", "BusinessVerification",
-    "AuditLog", "SyncAssistJob", "Notification", "PlatformNewsItem", "ServiceCategory", "BusinessCategory", "Business",
+    "AuditLog", "AddressSearchQuotaScope", "AddressSearchAttempt", "SyncAssistJob", "Notification", "PlatformNewsItem", "ServiceCategory", "BusinessCategory", "Business",
     "BusinessMember", "BusinessMemberRole", "ProfessionalPracticeProfile", "ProfessionalProvider", "ProfessionalResource", "ProfessionalAppointment",
     "WorkforceProfile", "TicketOperationalProfile", "BusinessTechnicianGroup",
     "ServiceCatalogItem", "BusinessCustomer", "BusinessDataImport",
