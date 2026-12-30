@@ -4,6 +4,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from user_accounts.viewsets.quick_intake_slots import QuickIntakeSlotsView
+from user_accounts.viewsets.business_commercial_review import BusinessCommercialPlanReviewAPIView
 from user_accounts.viewsets.customer_connection import CustomerConnectionClaimView
 from user_accounts.viewsets.technician_workflow import (
     TechnicianTicketActionView, TechnicianPickupView, TechnicianPickupDecisionView,
@@ -368,6 +369,7 @@ salesos_pipeline_detail = SalesPipelineViewSet.as_view({"get": "retrieve", "patc
 
 
 urlpatterns = [
+    path("business-kpis/commercial-plan-review/", BusinessCommercialPlanReviewAPIView.as_view(), name="business-commercial-plan-review"),
     path("business/quick-intake/", BusinessQuickIntakeView.as_view(), name="business-quick-intake"),
     path("business/tech-board/", BusinessTechBoardView.as_view(), name="business-tech-board"),
     path("platform/businesses/<int:business_id>/assist/customers/", FounderBusinessAssistCustomersView.as_view(), name="founder-assist-customers"),

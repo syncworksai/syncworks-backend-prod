@@ -114,8 +114,18 @@ def _norm_module_key(raw: str) -> str:
     return s
 
 
+# The new three business tiers are review-only and business-specific. Do not
+# route legacy $19.99 SBO or new tier aliases through user-scoped checkout.
+BUSINESS_REVIEW_ONLY_MODULES = {
+    "SBO", "LEADS", "SBO_FLAT", "LEADS_ONLY",
+    "CRM_LEADS_METERED", "FULL_BUSINESS_FLAT",
+}
+
+
 def _resolve_price_id_for_module(module_key: str) -> str:
     """No arbitrary first-price fallback; verify explicit product and price."""
+    if module_key in BUSINESS_REVIEW_ONLY_MODULES:
+        raise ValueError("Business plan checkout is held pending verified business-tier billing.")
     md = MODULES.get(module_key)
     if not md:
         raise ValueError("Module checkout unavailable.")
@@ -275,6 +285,9 @@ class CreateSubscriptionCheckoutSessionAPIView(APIView):
             if mk and mk not in seen:
                 seen.add(mk)
                 modules.append(mk)
+
+        if any(mk in BUSINESS_REVIEW_ONLY_MODULES for mk in modules):
+            return Response({"detail": "Business plan pricing is available for review only. Business-tier checkout and replacement are not verified."}, status=503)
 
         try:
             line_items = []
