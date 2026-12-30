@@ -5,6 +5,9 @@ on:
       - 'user_accounts/tests/test_business_marketplace_beta_acceptance.py'
       - 'user_accounts/tests/test_concierge_marketplace_scope.py'
       - 'user_accounts/tests/test_explicit_zip_territory.py'
+      - 'user_accounts/tests/test_onephone_actual_workflow.py'
+      - 'user_accounts/tests/test_onephone_acceptance_guards.py'
+      - 'user_accounts/viewsets/invoice_experience.py'
       - 'user_accounts/services/zip_territory.py'
       - 'user_accounts/serializers/business.py'
       - 'user_accounts/viewsets/business.py'
@@ -35,4 +38,4 @@ jobs:
         env:
           DJANGO_DEBUG: '1'
           DJANGO_SECRET_KEY: test-only-not-for-production
-        run: python manage.py test user_accounts.tests.test_business_marketplace_beta_acceptance user_accounts.tests.test_concierge_marketplace_scope user_accounts.tests.test_explicit_zip_territory user_accounts.tests_granular_service_matching user_accounts.tests_service_area_matching --verbosity 2
+        run: python manage.py test user_accounts.tests.test_business_marketplace_beta_acceptance user_accounts.tests.test_concierge_marketplace_scope user_accounts.tests.test_explicit_zip_territory user_accounts.tests.test_onephone_actual_workflow.OnePhoneActualWorkflowTests user_accounts.tests.test_onephone_acceptance_guards.ManagedAcceptanceGuardTests user_accounts.tests_granular_service_matching user_accounts.tests_service_area_matching --verbosity 2

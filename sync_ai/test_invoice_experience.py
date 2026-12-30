@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
@@ -39,6 +40,7 @@ class InvoiceExperienceTests(APITestCase):
             service_address="100 Main St",
             service_zip="36104",
             status=Ticket.Status.COMPLETED,
+            accepted_at=timezone.now(),
             total_amount_cents=total_cents,
             is_marketplace=marketplace,
         )

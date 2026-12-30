@@ -28,7 +28,7 @@ class BillingAutomationTests(APITestCase):
 
     def make_ticket(self, cents=12500):
         req = ServiceRequest.objects.create(customer=self.customer, title="Completed service", description="Finished", address="100 Main St", zip_code="36104", status="MATCHED", target_business=self.business)
-        return Ticket.objects.create(service_request=req, customer=self.customer, assigned_business=self.business, service_address="100 Main St", service_zip="36104", status=Ticket.Status.COMPLETED, total_amount_cents=cents, is_marketplace=True)
+        return Ticket.objects.create(service_request=req, customer=self.customer, assigned_business=self.business, service_address="100 Main St", service_zip="36104", status=Ticket.Status.COMPLETED, accepted_at=timezone.now(), total_amount_cents=cents, is_marketplace=True)
 
     def test_defaults_are_draft_first_and_net_15(self):
         response = self.client.get("/api/v1/sync-ai/business/billing-automation/")
