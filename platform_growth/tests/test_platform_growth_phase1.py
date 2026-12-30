@@ -1,14 +1,18 @@
+import hashlib
+import hmac
+import json
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from platform_growth.models import PlatformActivationEvent, PlatformCampaign, PlatformConversation, PlatformLead, PlatformMessage
+from platform_growth.models import GrowthChannelConnection, PlatformActivationEvent, PlatformCampaign, PlatformConversation, PlatformLead, PlatformMessage
 
 
 User = get_user_model()
 
 
-@override_settings(META_WEBHOOK_VERIFY_TOKEN="verify-123")
+@override_settings(META_WEBHOOK_VERIFY_TOKEN="verify-123", META_APP_SECRET="fictional-meta-test-secret")
 class TestPlatformGrowthPhase1(TestCase):
     def setUp(self):
         self.client = APIClient()
@@ -79,12 +83,13 @@ class TestPlatformGrowthPhase1(TestCase):
         )
         self.assertEqual(bad_verify.status_code, 403)
 
-        payload = {
-            "object": "page",
-            "entry": [
-                {"id": "entry_1", "changes": [{"field": "messages", "value": {"mid": "m_1", "text": "hello"}}]}
-            ],
-        }
-        post = self.client.post("/api/v1/platform-growth/meta/webhook/", payload, format="json")
+        GrowthChannelConnection.objects.create(provider=GrowthChannelConnection.Provider.META, external_account_id="entry_1", status=GrowthChannelConnection.Status.CONNECTED, created_by=self.god)
+        payload = {"object": "page", "entry": [{"id": "entry_1", "changes": [{"field": "messages", "value": {"messages": [{"from": "fictional-sender", "id": "m_1", "text": {"body": "hello"}}]}}]}]}
+        body = json.dumps(payload).encode()
+        sig = "sha256=" + hmac.new(b"fictional-meta-test-secret", body, hashlib.sha256).hexdigest()
+        unsigned = self.client.post("/api/v1/platform-growth/meta/webhook/", body, content_type="application/json")
+        self.assertEqual(unsigned.status_code, 403)
+        self.assertFalse(PlatformActivationEvent.objects.exists())
+        post = self.client.post("/api/v1/platform-growth/meta/webhook/", body, content_type="application/json", HTTP_X_HUB_SIGNATURE_256=sig)
         self.assertEqual(post.status_code, 202)
         self.assertTrue(PlatformActivationEvent.objects.exists())
