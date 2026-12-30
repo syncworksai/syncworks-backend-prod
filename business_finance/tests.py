@@ -6,7 +6,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from user_accounts.models import Business, Invoice, Ticket
+from user_accounts.models import Business, BusinessMember, Invoice, InvoiceEvent, Ticket
 from .models import BusinessExpense
 from .views import (
     CashForecastAPIView, ExpenseDetailAPIView, ExpenseListCreateAPIView,
@@ -31,6 +31,14 @@ class BusinessFinanceTests(TestCase):
         force_authenticate(request, user or self.owner)
         return view.as_view()(request, **(kwargs or {}))
 
+    def make_verified_invoice(self, **kwargs):
+        invoice = Invoice.objects.create(**kwargs)
+        invoice.stripe_payment_intent_id = "pi_synthetic_" + str(invoice.pk)
+        invoice.save(update_fields=["stripe_payment_intent_id"])
+        InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.PAID,
+            payment_source="SYNC_CARD", external_reference=invoice.stripe_payment_intent_id, amount=invoice.amount_paid)
+        return invoice
+
     def test_forbids_cross_business_finance_access(self):
         response = self.call(ExpenseListCreateAPIView, "get", "/api/v1/business-finance/expenses/", user=self.stranger)
         self.assertEqual(response.status_code, 403)
@@ -51,7 +59,7 @@ class BusinessFinanceTests(TestCase):
         self.assertIsNotNone(item.paid_on)
 
         paid_at = timezone.now()
-        Invoice.objects.create(
+        self.make_verified_invoice(
             ticket=self.ticket, status=Invoice.Status.PAID, paid_at=paid_at,
             total=Decimal("250.00"), amount_paid=Decimal("250.00"),
         )
@@ -73,7 +81,7 @@ class BusinessFinanceTests(TestCase):
 
     def test_month_summary_and_cash_scenario(self):
         today = timezone.localdate()
-        Invoice.objects.create(ticket=self.ticket, status=Invoice.Status.PAID,
+        self.make_verified_invoice(ticket=self.ticket, status=Invoice.Status.PAID,
             total=Decimal("300.00"), amount_paid=Decimal("300.00"), paid_at=timezone.now())
         exp = self.call(ExpenseListCreateAPIView, "post", "/expenses/", data={
             "description": "Monthly tools", "category": "OVERHEAD",
@@ -100,8 +108,40 @@ class BusinessFinanceTests(TestCase):
         self.ticket.cash_confirmed_at = timezone.now()
         self.ticket.total_amount_cents = 50000
         self.ticket.save()
-        Invoice.objects.create(ticket=self.ticket, status=Invoice.Status.PAID,
+        self.make_verified_invoice(ticket=self.ticket, status=Invoice.Status.PAID,
             total=Decimal("500.00"), amount_paid=Decimal("500.00"), paid_at=timezone.now())
         summary = self.call(FinanceSummaryAPIView, "get", "/summary/")
         self.assertEqual(summary.data["revenue"], "500.00")
         self.assertEqual(summary.data["confirmed_cash_tickets"], 0)
+
+
+    def test_revoked_financial_access_is_denied_even_for_manager_role(self):
+        member = BusinessMember.objects.create(business=self.business, user=self.stranger, role="MANAGER", can_view_financials=False)
+        self.assertEqual(self.call(ExpenseListCreateAPIView, "get", "/expenses/", user=self.stranger).status_code, 403)
+        member.can_view_financials = True
+        member.save(update_fields=["can_view_financials"])
+        self.assertEqual(self.call(ExpenseListCreateAPIView, "get", "/expenses/", user=self.stranger).status_code, 200)
+
+    def test_zero_or_legacy_paid_record_never_becomes_confirmed_collection(self):
+        inv = Invoice.objects.create(ticket=self.ticket, status=Invoice.Status.PAID,
+            total=Decimal("150.00"), amount_paid=Decimal("0.00"), paid_at=timezone.now())
+        result = self.call(JobProfitAPIView, "get", "/job-profit/")
+        self.assertEqual(result.data[0]["revenue_source"], "LEGACY_REVIEW_REQUIRED")
+        self.assertIsNone(result.data[0]["revenue"])
+        self.assertFalse(result.data[0]["verified"])
+        inv.amount_paid = Decimal("125.00")
+        inv.save()
+        result = self.call(FinanceSummaryAPIView, "get", "/summary/")
+        self.assertEqual(result.data["revenue"], "0.00")
+        self.assertEqual(result.data["reported_unverified_revenue"], "125.00")
+
+    def test_reported_external_receipt_is_not_provider_verified(self):
+        inv = Invoice.objects.create(ticket=self.ticket, status=Invoice.Status.PAID,
+            total=Decimal("150.00"), amount_paid=Decimal("150.00"), paid_at=timezone.now())
+        InvoiceEvent.objects.create(invoice=inv, actor=self.owner, event_type=InvoiceEvent.EventType.PAID,
+            payment_source="EXTERNAL_POS", external_reference="synthetic-pos-1", amount=Decimal("150.00"))
+        result = self.call(JobProfitAPIView, "get", "/job-profit/")
+        self.assertEqual(result.data[0]["revenue_source"], "BUSINESS_RECORDED_EXTERNAL_UNVERIFIED")
+        self.assertEqual(result.data[0]["reported_unverified_revenue"], "150.00")
+        self.assertIsNone(result.data[0]["revenue"])
+        self.assertFalse(result.data[0]["verified"])
