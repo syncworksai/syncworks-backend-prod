@@ -5,6 +5,7 @@ from functools import lru_cache
 from threading import Lock
 from math import radians, cos, sin, asin, sqrt
 from typing import Optional
+import re
 
 from django.db import transaction
 from django.db.models import Q
@@ -17,6 +18,8 @@ from user_accounts.models import (
     ServiceRequest,
     Business,
     BusinessMember,
+    BusinessAccessControl,
+    PlatformBillingProfile,
     TicketMessage,
     Notification,
     TicketViewEvent,
@@ -283,7 +286,7 @@ def build_marketplace_match_explanation(ticket: Ticket, business: Business) -> d
         "ticket_zip": _ticket_zip(ticket),
     }
 
-    if not _business_can_take_category(business, ticket):
+    if not is_ticket_eligible_for_business(ticket, business):
         return base
 
     if category_label:
@@ -294,8 +297,9 @@ def build_marketplace_match_explanation(ticket: Ticket, business: Business) -> d
         return base
 
     base_zip = (getattr(business, "base_zip", "") or "").strip()
-    if base_zip:
-        if base_zip.lower() == tzip.lower():
+    strict = ticket.is_marketplace or bool(_ticket_intake(ticket).get("concierge_verified_leaf"))
+    if base_zip and (not strict or valid_marketplace_zip(base_zip)):
+        if (base_zip[:5] == tzip[:5] if strict else base_zip.lower() == tzip.lower()):
             base.update(
                 {
                     "matched": True,
@@ -462,7 +466,43 @@ def _business_service_scope_ids(business: Business) -> set[int]:
     return scope
 
 
+def exact_business_leaf(business: Business, category: ServiceCategory | None) -> bool:
+    """Marketplace offers must be expressly selected active leaf services."""
+    if not business or not category or not category.is_active or category.key == "syncworks-demo-hvac":
+        return False
+    if category.children.filter(is_active=True).exists():
+        return False
+    return business.services_offered.filter(pk=category.pk, is_active=True).exists()
+
+
+def valid_marketplace_zip(value) -> bool:
+    return bool(re.fullmatch(r"[0-9]{5}(?:-[0-9]{4})?", str(value or "").strip()))
+
+
+def business_routing_unlocked(business: Business) -> bool:
+    # No plan-specific Marketplace entitlement exists today. Keep the approved
+    # active/opt-in and explicit billing/access lock checks identical everywhere.
+    return bool(business and business.is_active and not (
+        PlatformBillingProfile.objects.filter(business=business, is_locked=True).exists()
+        or BusinessAccessControl.objects.filter(business=business, is_locked=True).exists()
+    ))
+
+
+def concierge_preference_supported(business: Business, preference: str) -> bool:
+    if getattr(business, "is_online_only", False) or getattr(business, "business_presence_mode", "") == Business.PRESENCE_ONLINE:
+        return False
+    preference = str(preference or "").strip()
+    if not preference:
+        return True  # ordinary exact service-area inquiry; no capability claim.
+    if preference in {"Mobile / at my location", "Mobile visit", "On-site / venue"}:
+        return business.business_presence_mode in {Business.PRESENCE_ON_SITE, Business.PRESENCE_HYBRID}
+    # No verified shop/dropoff/studio/unknown fulfillment route today.
+    return False
+
+
 def _business_can_take_category(business: Business, ticket: Ticket) -> bool:
+    if ticket.is_marketplace or _ticket_intake(ticket).get("concierge_verified_leaf"):
+        return exact_business_leaf(business, ticket.category)
     if not ticket.category_id:
         return False
 
@@ -506,19 +546,27 @@ def is_ticket_eligible_for_business(ticket: Ticket, business: Business) -> bool:
     if not business or not getattr(business, "is_active", False):
         return False
 
+    intake = _ticket_intake(ticket)
+    marked = intake.get("concierge_verified_leaf")
     if ticket.is_marketplace and not getattr(business, "accepts_marketplace_tickets", False):
         return False
-
+    if ticket.is_marketplace or marked:
+        if not business_routing_unlocked(business):
+            return False
+        if marked and marked != getattr(ticket.category, "key", None):
+            return False
+        if not concierge_preference_supported(business, intake.get("concierge_fulfillment_preference", "")):
+            return False
     if not _business_can_take_category(business, ticket):
         return False
 
     base_zip = (getattr(business, "base_zip", "") or "").strip()
     tzip = _ticket_zip(ticket)
-    if not tzip:
+    if not tzip or ((ticket.is_marketplace or marked) and not valid_marketplace_zip(tzip)):
         return False
 
-    if base_zip:
-        if base_zip.lower() == tzip.lower():
+    if base_zip and (not (ticket.is_marketplace or marked) or valid_marketplace_zip(base_zip)):
+        if (base_zip[:5] == tzip[:5] if (ticket.is_marketplace or marked) else base_zip.lower() == tzip.lower()):
             return True
 
         radius = _business_radius(business)
@@ -526,6 +574,22 @@ def is_ticket_eligible_for_business(ticket: Ticket, business: Business) -> bool:
             return True
 
     return _expanded_service_area_match(ticket, business)
+
+
+
+def concierge_direct_business_eligible(customer, category, business, service_zip, preference="") -> bool:
+    if not FavoriteBusiness.objects.filter(customer=customer, business=business).exists():
+        return False
+    if not business_routing_unlocked(business) or not exact_business_leaf(business, category):
+        return False
+    if not concierge_preference_supported(business, preference):
+        return False
+    # Direct favorites do not have to opt into the Marketplace. Restrict to
+    # declared geographic coverage and selected leaf before any write.
+    probe = Ticket(customer=customer, category=category, service_zip=service_zip, is_marketplace=False)
+    probe.service_request = ServiceRequest(customer=customer, category=category, zip_code=service_zip,
+        intake_payload={"concierge_verified_leaf": category.key, "concierge_fulfillment_preference": preference})
+    return is_ticket_eligible_for_business(probe, business)
 
 
 def marketplace_tickets_for_business(business: Business):
@@ -536,17 +600,14 @@ def marketplace_tickets_for_business(business: Business):
         archived_at__isnull=True,
     ).select_related("category", "service_request").order_by("-created_at")
 
-    if not business or not getattr(business, "is_active", False):
+    if not business_routing_unlocked(business):
         return qs.none()
 
     if not getattr(business, "accepts_marketplace_tickets", False):
         return qs.none()
 
-    try:
-        if not business.services_offered.exists():
-            return qs.none()
-    except Exception:
-        return qs.none()
+    offered_ids = business.services_offered.filter(is_active=True).values_list("id", flat=True)
+    qs = qs.filter(category_id__in=offered_ids, category__is_active=True)
 
     declined_ids = TicketViewEvent.objects.filter(
         business_id=business.id,
@@ -863,9 +924,11 @@ def assign_ticket_to_business(ticket: Ticket, business: Business, assigned_membe
 
 @transaction.atomic
 def send_ticket_to_marketplace(ticket: Ticket):
+    if not ticket.category_id or not ticket.category.is_active or ticket.category.key == "syncworks-demo-hvac" or ticket.category.children.filter(is_active=True).exists():
+        raise ValueError("Select an active, exact service leaf before sending to Marketplace.")
     z = _ticket_zip(ticket)
-    if not z:
-        raise ValueError("Ticket must have service_zip (or ServiceRequest.zip_code) before sending to marketplace.")
+    if not valid_marketplace_zip(z):
+        raise ValueError("Ticket must have a valid service ZIP before sending to marketplace.")
 
     was_open = ticket.is_marketplace and not ticket.assigned_business_id and ticket.status == Ticket.Status.NEW
     if not was_open:
@@ -959,16 +1022,18 @@ def provider_accept(ticket: Ticket, actor_user):
     ticket.save(update_fields=["status", "accepted_at"])
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
+    accepted_business = ticket.assigned_business
+    accepted_name = accepted_business.name if accepted_business else ""
     notify(
         ticket.customer,
         "Provider accepted",
-        f"Your ticket #{ticket.id} was accepted.",
-        {"ticket_id": ticket.id},
+        f"Your ticket #{ticket.id} was accepted by {accepted_name}." if accepted_name else f"Your ticket #{ticket.id} was accepted.",
+        {"ticket_id": ticket.id, "business_id": ticket.assigned_business_id, "business_name": accepted_name},
         type=Notification.TYPE_TICKET,
         actor=actor_user,
     )
 
-    _transition_system_message(ticket, actor_user, "Provider accepted the ticket.")
+    _transition_system_message(ticket, actor_user, f"{accepted_name} accepted the ticket." if accepted_name else "Provider accepted the ticket.")
 
 
 @transaction.atomic
@@ -1217,7 +1282,7 @@ def provider_complete(ticket: Ticket, actor_user, member: BusinessMember | None 
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     try:
-        if ticket.customer_id and ticket.assigned_business_id:
+        if ticket.customer_id and ticket.assigned_business_id and not _ticket_intake(ticket).get("concierge_verified_leaf"):
             FavoriteBusiness.objects.get_or_create(
                 customer_id=ticket.customer_id,
                 business_id=ticket.assigned_business_id,
