@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -10,13 +14,16 @@ from platform_growth.models import (
     GrowthContentDraft,
     GrowthContentQueueItem,
     PlatformLead,
+    PlatformMessage,
+    PlatformActivationEvent,
+    PlatformAutomationExecution,
 )
 
 
 User = get_user_model()
 
 
-@override_settings(GOD_MODE_EMAIL_ALLOWLIST=["god-growth@example.com"])
+@override_settings(GOD_MODE_EMAIL_ALLOWLIST=["god-growth@example.com"], META_APP_SECRET="fictional-meta-test-secret")
 class GrowthAttributionTests(TestCase):
     def setUp(self):
         self.client = APIClient()
@@ -39,6 +46,63 @@ class GrowthAttributionTests(TestCase):
             status=GrowthChannelConnection.Status.CONNECTED,
             created_by=self.owner,
         )
+
+    def _post_signed(self, payload, *, secret="fictional-meta-test-secret", signed=True, raw=None):
+        body = raw if raw is not None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = {}
+        if signed:
+            headers["HTTP_X_HUB_SIGNATURE_256"] = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        return self.client.post("/api/v1/platform-growth/meta/webhook/", body, content_type="application/json", **headers)
+
+    def _payload(self, page_id="page-growth-123"):
+        return {"object": "page", "entry": [{"id": page_id, "changes": [{
+            "field": "messages", "value": {"messages": [{
+                "from": "fictional-sender", "id": "fictional-message",
+                "text": {"body": "Pilot question"},
+                "unexpected_secret": "do not persist",
+            }]},
+        }]}]}
+
+    def test_unsigned_and_bad_signatures_cannot_write(self):
+        for kwargs in ({"signed": False}, {"secret": "wrong-secret"}):
+            response = self._post_signed(self._payload(), **kwargs)
+            self.assertEqual(response.status_code, 403)
+        self.assertFalse(PlatformLead.objects.exists())
+        self.assertFalse(PlatformMessage.objects.exists())
+        self.assertFalse(PlatformActivationEvent.objects.exists())
+        self.assertFalse(PlatformAutomationExecution.objects.exists())
+
+    @override_settings(META_APP_SECRET="")
+    def test_missing_secret_fails_closed(self):
+        self.assertEqual(self._post_signed(self._payload()).status_code, 503)
+        self.assertFalse(PlatformLead.objects.exists())
+
+    def test_tampered_raw_body_is_rejected(self):
+        raw = json.dumps(self._payload()).encode()
+        signature = "sha256=" + hmac.new(b"fictional-meta-test-secret", raw, hashlib.sha256).hexdigest()
+        response = self.client.post("/api/v1/platform-growth/meta/webhook/", raw + b" ", content_type="application/json", HTTP_X_HUB_SIGNATURE_256=signature)
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(PlatformLead.objects.exists())
+
+    def test_signed_unknown_or_unconnected_account_never_writes(self):
+        self.assertEqual(self._post_signed(self._payload("unknown")).status_code, 202)
+        self.connection.status = GrowthChannelConnection.Status.DISCONNECTED
+        self.connection.save(update_fields=["status"])
+        self.assertEqual(self._post_signed(self._payload()).status_code, 202)
+        self.assertFalse(PlatformLead.objects.exists())
+        self.assertFalse(PlatformActivationEvent.objects.exists())
+
+    def test_signed_bounded_payload_does_not_store_unknown_fields_or_replay_event(self):
+        response = self._post_signed(self._payload())
+        self.assertEqual(response.status_code, 202)
+        message = PlatformMessage.objects.get(external_message_id="fictional-message")
+        self.assertNotIn("unexpected_secret", message.raw_payload)
+        self.assertEqual(message.text, "Pilot question")
+        self.assertEqual(message.conversation.lead.assigned_to, self.owner)
+        self.assertEqual(PlatformActivationEvent.objects.filter(source="META").count(), 1)
+        self.assertEqual(self._post_signed(self._payload()).status_code, 202)
+        self.assertEqual(PlatformMessage.objects.count(), 1)
+        self.assertEqual(PlatformActivationEvent.objects.filter(source="META").count(), 1)
 
     def test_meta_webhook_assigns_lead_to_connected_business_and_keeps_referral_post(self):
         payload = {
@@ -65,7 +129,7 @@ class GrowthAttributionTests(TestCase):
             ],
         }
 
-        response = self.client.post("/api/v1/platform-growth/meta/webhook/", payload, format="json")
+        response = self._post_signed(payload)
         self.assertEqual(response.status_code, 202)
 
         lead = PlatformLead.objects.get(external_id="social-person-1")
