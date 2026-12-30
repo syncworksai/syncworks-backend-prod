@@ -6,6 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from django.db import transaction
 from django.db.models import Q, Case, When, IntegerField, Value
 from django.template import Context, Engine, TemplateSyntaxError
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
 from rest_framework import serializers, viewsets, status
@@ -27,6 +28,7 @@ from user_accounts.models import (
     PlatformBillingProfile,
     ServiceCatalogItem,
     InvoiceLineItem,
+    InvoiceEvent,
 )
 from user_accounts.models.billing import Invoice
 
@@ -366,6 +368,17 @@ class TicketViewSet(viewsets.ModelViewSet):
         ctx = super().get_serializer_context()
         ctx["request"] = self.request
         return ctx
+
+    def update(self, request, *args, **kwargs):
+        # Actual payment state cannot be supplied by ticket participants. It is
+        # written only by the explicit recorded-payment or payment-provider flow.
+        forbidden = {"cash_confirmed_at", "cash_fee_invoiced_month", "paid_at",
+                     "amount_paid", "payment_method", "total_amount_cents",
+                     "stripe_payment_intent_id", "stripe_checkout_session_id",
+                     "platform_fee_collected", "platform_fee_collected_at"}
+        if forbidden.intersection(request.data) or str(request.data.get("status") or "").upper() == "PAID":
+            return Response({"detail": "Payment fields require the authorized invoice payment workflow."}, status=403)
+        return super().update(request, *args, **kwargs)
 
     def _base_queryset(self):
         return (
@@ -1896,6 +1909,9 @@ class TicketQuoteViewSet(viewsets.ModelViewSet):
 class InvoiceViewSet(viewsets.ModelViewSet):
     serializer_class = InvoiceSerializer
     permission_classes = [IsAuthenticated, TicketParticipantRequired]
+    # Explicit business invoice creation/issue/payment endpoints are the source
+    # of truth. Retain only the legacy, tightly scoped unpaid draft meta edit.
+    http_method_names = ["get", "head", "options", "patch", "post"]
 
     def get_queryset(self):
         qs = Invoice.objects.all().prefetch_related("line_items").order_by("-created_at")
@@ -1904,9 +1920,40 @@ class InvoiceViewSet(viewsets.ModelViewSet):
             qs = qs.filter(ticket_id=ticket_id)
         elif ticket_id and _invoice_has("ticket"):
             qs = qs.filter(ticket_id=ticket_id)
+        # Customers only see invoices issued to them; actual business center has
+        # its own scoped access and may display drafts.
+        user = self.request.user
+        if role_is(user, "CUSTOMER") or self.request.query_params.get("scope") == "customer":
+            qs = qs.filter(ticket__customer=user, ticket__customer_visible=True).exclude(status=Invoice.Status.DRAFT)
         return qs
 
     def create(self, request, *args, **kwargs):
-        if role_is(request.user, "CUSTOMER"):
-            return Response({"detail": "Customers cannot create invoices."}, status=403)
-        return super().create(request, *args, **kwargs)
+        return Response({"detail": "Create invoices through the authorized business invoice workflow."}, status=405)
+
+    @transaction.atomic
+    def partial_update(self, request, *args, **kwargs):
+        invoice = get_object_or_404(Invoice.objects.select_for_update(), pk=kwargs.get("pk"))
+        ticket = invoice.ticket
+        business = ticket.assigned_business if ticket and ticket.assigned_business_id else None
+        if not business or not business.is_active:
+            return Response({"detail": "Invoice is not available for editing."}, status=403)
+        requested_business = request.headers.get("X-Business-Id")
+        if requested_business and str(requested_business) != str(business.pk):
+            return Response({"detail": "Invoice is not in the active business."}, status=403)
+        user = request.user
+        manager = business.owner_id == user.id or BusinessMember.objects.filter(
+            business=business, user=user, is_active=True, can_manage_invoices=True,
+        ).exists()
+        if not manager or request.query_params.get("scope") == "customer" or (ticket.customer_id == user.id and not requested_business):
+            return Response({"detail": "Invoice management permission required."}, status=403)
+        permitted = {"title", "notes", "due_date", "payment_method"}
+        if not request.data or set(request.data) - permitted:
+            return Response({"detail": "Only unpaid draft invoice metadata can be edited here."}, status=403)
+        if invoice.status != Invoice.Status.DRAFT or invoice.amount_paid > 0:
+            return Response({"detail": "Only unpaid draft invoices can be edited."}, status=409)
+        serializer = self.get_serializer(invoice, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.UPDATED,
+            actor=user, message="Draft invoice metadata edited.", metadata={"fields": sorted(request.data)})
+        return Response(serializer.data)
