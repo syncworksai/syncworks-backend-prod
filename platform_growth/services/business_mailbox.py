@@ -127,7 +127,7 @@ def start(owner,cfg):
         state=signing.dumps({"owner":owner.pk,"revision":str(row.revision)},salt=SALT)
     return cfg.authority+"/authorize?"+urlencode({
         "client_id":cfg.client,"response_type":"code","redirect_uri":CALLBACK,
-        "response_mode":"query","scope":SCOPES,"state":state,
+        "response_mode":"form_post","scope":SCOPES,"state":state,
         "code_challenge":challenge,"code_challenge_method":"S256","prompt":"select_account",
         "login_hint":MAILBOX,
     })
