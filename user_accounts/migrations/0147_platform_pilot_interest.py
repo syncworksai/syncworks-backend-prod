@@ -17,6 +17,8 @@ class Migration(migrations.Migration):
                 ("campaign", models.CharField(blank=True, default="", max_length=64)),
                 ("consent_version", models.CharField(max_length=24)),
                 ("consented_at", models.DateTimeField(auto_now_add=True)),
+                ("marketing_opt_in", models.BooleanField(default=False)),
+                ("next_follow_up_at", models.DateTimeField(blank=True, db_index=True, null=True)),
                 ("stage", models.CharField(choices=[("NEW","New"),("CONTACTED","Contacted (manual)"),("QUALIFIED","Qualified"),("INVITED","Invited (manual)"),("ONBOARDED","Onboarded (manual)"),("CLOSED","Closed / declined")], db_index=True, default="NEW", max_length=16)),
                 ("updated_at", models.DateTimeField(auto_now=True)),
             ],
