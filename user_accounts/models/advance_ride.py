@@ -31,6 +31,8 @@ class AdvanceRideRequest(models.Model):
     fingerprint = models.CharField(max_length=64)
     pickup_address = models.CharField(max_length=240)
     dropoff_address = models.CharField(max_length=240)
+    contact_phone = models.CharField(max_length=20, blank=True, default="")
+    contact_share_consent = models.BooleanField(default=False)
     requested_date = models.DateField()
     requested_time = models.TimeField()
     requested_start = models.DateTimeField()
@@ -42,5 +44,5 @@ class AdvanceRideRequest(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["customer", "submission_key"], name="ua_ride_customer_submission_key"), models.CheckConstraint(condition=(models.Q(status="REQUESTED",decided_at__isnull=True,decided_by__isnull=True) | models.Q(status__in=["ACCEPTED","DECLINED"],decided_at__isnull=False)), name="ua_ride_decision_state_valid")]
+        constraints = [models.UniqueConstraint(fields=["customer", "submission_key"], name="ua_ride_customer_submission_key"), models.CheckConstraint(condition=(models.Q(status="REQUESTED",decided_at__isnull=True,decided_by__isnull=True) | models.Q(status__in=["ACCEPTED","DECLINED"],decided_at__isnull=False)), name="ua_ride_decision_state_valid"), models.CheckConstraint(condition=(models.Q(contact_phone="",contact_share_consent=False) | (~models.Q(contact_phone="") & models.Q(contact_share_consent=True))), name="ua_ride_contact_consent_valid")]
         indexes = [models.Index(fields=["policy", "status", "requested_start"], name="ua_ride_owner_queue_idx"), models.Index(fields=["customer", "created_at"], name="ua_ride_customer_history_idx")]
