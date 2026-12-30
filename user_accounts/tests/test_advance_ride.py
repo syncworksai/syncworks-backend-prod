@@ -127,6 +127,53 @@ class AdvanceRideTests(Fixture,APITestCase):
         self.assertEqual(AdvanceRideRequest.objects.count(),1)
         self.assertFalse(Ticket.objects.exists());self.assertFalse(ServiceRequest.objects.exists());self.assertFalse(Notification.objects.exists());self.assertFalse(Invoice.objects.exists())
 
+    def test_optional_luggage_exact_review_scope_and_no_capacity_claim(self):
+        key=uuid4()
+        missing=self.submit(key=key)
+        self.assertEqual(missing.status_code,201,missing.data)
+        self.assertIsNone(missing.data['luggage_count'])
+        self.assertFalse(missing.data['luggage_capacity_verified'])
+        null_replay=self.submit(self.trip(luggage_count=None),key=key)
+        self.assertEqual(null_replay.status_code,200)
+        self.assertEqual(null_replay.data['request_id'],missing.data['request_id'])
+        self.assertEqual(self.submit(self.trip(luggage_count=0),key=key).status_code,409)
+        supplied_key=uuid4()
+        result=self.submit(self.trip(luggage_count=3),key=supplied_key)
+        self.assertEqual(result.status_code,201,result.data)
+        rid=result.data['request_id'];detail=URL+f'requests/{rid}/'
+        self.assertEqual(result.data['luggage_count'],3)
+        self.assertEqual(AdvanceRideRequest.objects.get(public_id=rid).luggage_count,3)
+        same=self.submit(self.trip(luggage_count=3),key=supplied_key)
+        self.assertEqual(same.status_code,200);self.assertEqual(same.data['request_id'],rid)
+        self.assertEqual(self.submit(self.trip(luggage_count=4),key=supplied_key).status_code,409)
+        self.assertEqual(self.submit(self.trip(),key=supplied_key).status_code,409)
+        self.assertEqual(self.client_for(self.rider).get(detail).data['luggage_count'],3)
+        self.assertEqual(self.client_for(self.other).get(detail).status_code,404)
+        owner=self.client_for(self.owner,self.business)
+        queue={row['request_id']:row for row in owner.get(URL+'business/requests/').data['results']}
+        self.assertEqual(queue[rid]['luggage_count'],3)
+        self.assertFalse(queue[rid]['luggage_capacity_verified'])
+        self.assertEqual(self.client_for(self.foreign,self.foreign_business).get(URL+'business/requests/').data['count'],0)
+        self.assertEqual(self.client_for(self.worker,self.business).get(URL+'business/requests/').status_code,403)
+        with patch('user_accounts.viewsets.advance_ride.timezone.now',return_value=NOW):
+            accepted=owner.post(URL+f'business/requests/{rid}/decision/',{'decision':'ACCEPTED'},format='json')
+        self.assertEqual(accepted.status_code,200);self.assertEqual(accepted.data['luggage_count'],3)
+        for key_name in ('booking_confirmed','payment_processed','dispatch_confirmed','luggage_capacity_verified'):
+            self.assertFalse(accepted.data[key_name])
+        self.assertFalse(Ticket.objects.exists());self.assertFalse(ServiceRequest.objects.exists());self.assertFalse(Notification.objects.exists());self.assertFalse(Invoice.objects.exists())
+
+    def test_luggage_range_and_no_arbitrary_notes(self):
+        for value in (-1,21,True,False,'3',3.5,[],{},'medical equipment'):
+            self.assertEqual(self.submit(self.trip(luggage_count=value)).status_code,400)
+        for forbidden in ({'luggage_notes':'example'},{'medical_reason':'do not collect'},{'luggage_capacity_verified':True}):
+            self.assertEqual(self.submit(self.trip(**forbidden)).status_code,400)
+        self.assertFalse(AdvanceRideRequest.objects.exists())
+        zero=self.submit(self.trip(luggage_count=0));self.assertEqual(zero.status_code,201);self.assertEqual(zero.data['luggage_count'],0)
+        maximum=self.submit(self.trip(luggage_count=20));self.assertEqual(maximum.status_code,201);self.assertEqual(maximum.data['luggage_count'],20)
+        for invalid in (-1,21):
+            with self.assertRaises(IntegrityError),transaction.atomic():
+                AdvanceRideRequest.objects.filter(public_id=zero.data['request_id']).update(luggage_count=invalid)
+
     def test_optional_callback_explicit_consent_and_owner_only(self):
         bad=[{'contact_phone':'2025550123'},{'share_consent':True},{'contact_phone':'2025550123','share_consent':False},{'contact_phone':'','share_consent':True},{'contact_phone':'2025550123','share_consent':'true'},{'contact_phone':'123','share_consent':True},{'contact_phone':'+44 2075550123','share_consent':True}]
         for fields in bad:self.assertEqual(self.submit(self.trip(**fields)).status_code,400,fields)
@@ -254,8 +301,8 @@ class AdvanceRideConcurrencyTests(Fixture,TransactionTestCase):
         def submit():
             try:
                 client=self.client_for(self.rider);barrier.wait(timeout=10)
-                r=client.post(url,self.trip(),format='json',HTTP_IDEMPOTENCY_KEY=str(key));return r.status_code,r.data.get('request_id')
+                r=client.post(url,self.trip(luggage_count=2),format='json',HTTP_IDEMPOTENCY_KEY=str(key));return r.status_code,r.data.get('request_id'),r.data.get('luggage_count')
             finally:connections.close_all()
         with patch('user_accounts.viewsets.advance_ride.timezone.now',return_value=NOW), ThreadPoolExecutor(max_workers=2) as pool:
             a=pool.submit(submit);b=pool.submit(submit);results=[a.result(timeout=30),b.result(timeout=30)]
-        self.assertEqual(sorted(r[0] for r in results),[200,201]);self.assertEqual(results[0][1],results[1][1]);self.assertEqual(AdvanceRideRequest.objects.count(),1)
+        self.assertEqual(sorted(r[0] for r in results),[200,201]);self.assertEqual(results[0][1],results[1][1]);self.assertEqual([r[2] for r in results],[2,2]);self.assertEqual(AdvanceRideRequest.objects.count(),1);self.assertEqual(AdvanceRideRequest.objects.get().luggage_count,2)
