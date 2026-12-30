@@ -75,7 +75,10 @@ class BusinessWorkforceView(APIView):
             return Response({"detail": str(exc)}, status=404)
         except PermissionError as exc:
             return Response({"detail": str(exc)}, status=403)
-        members = BusinessMember.objects.select_related("user").filter(business=business, is_active=True).order_by("role", "user__email")
+        members = BusinessMember.objects.select_related("user").filter(business=business, is_active=True)
+        if not (_can_manage(member, business, request.user) or (member and member.can_assign_tickets)):
+            members = members.filter(user=request.user)
+        members = members.order_by("role", "user__email")
         return Response({"business_id": business.id, "business_name": business.name, "members": [_member_payload(row) for row in members]})
 
     def patch(self, request):
