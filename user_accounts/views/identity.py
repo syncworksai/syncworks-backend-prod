@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import status
@@ -10,6 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from user_accounts.services.saved_location_review import reviewed_location, normalized_address_key
 from user_accounts.services.god_mode import is_god_mode
 from user_accounts.services.business_verification import effective_review_status
 from user_accounts.models import (
@@ -236,6 +238,12 @@ class IdentityProfileAPIView(APIView):
         return Response(_profile_payload(request, user, identity))
 
 
+def _lock_location_book(user):
+    # Every existing user-facing location writer shares this stable row lock,
+    # including old clients. No new schema or account-wide access.
+    return get_user_model().objects.select_for_update().get(pk=user.pk)
+
+
 class IdentityLocationsAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -245,6 +253,7 @@ class IdentityLocationsAPIView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        _lock_location_book(request.user)
         address = str(request.data.get("address_line1") or "").strip()
         if not address:
             return Response({"address_line1": "Street address is required."}, status=status.HTTP_400_BAD_REQUEST)
@@ -262,6 +271,39 @@ class IdentityLocationsAPIView(APIView):
         return Response(_location_payload(location), status=status.HTTP_201_CREATED)
 
 
+def _reviewed_location_payload(location):
+    payload = _location_payload(location)
+    # Address-only receipt never exposes historical coordinates.
+    payload.pop("latitude",None)
+    payload.pop("longitude",None)
+    return payload
+
+
+class IdentityReviewedLocationAPIView(APIView):
+    """Save only an explicitly reviewed address or return matching own row."""
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    @transaction.atomic
+    def post(self, request):
+        headers = {"Cache-Control":"private, no-store"}
+        try:
+            values = reviewed_location(request.data)
+        except ValueError:
+            return Response({"detail":"Review a complete address and label before saving. Only a saved place may be created."},status=status.HTTP_400_BAD_REQUEST,headers=headers)
+        owner = _lock_location_book(request.user)
+        key = normalized_address_key(values)
+        if key is None:
+            return Response({"detail":"Review a complete address before saving."},status=status.HTTP_400_BAD_REQUEST,headers=headers)
+        # No comparison to any other account, fuzzy geocoder or coordinates.
+        # Existing Home/Work/default label is not overwritten, even on replay.
+        for row in UserLocation.objects.filter(user=owner).order_by("-is_default_service","id").iterator():
+            if normalized_address_key(row) == key:
+                return Response(_reviewed_location_payload(row),status=status.HTTP_200_OK,headers=headers)
+        location = UserLocation.objects.create(user=owner,**values)
+        return Response(_reviewed_location_payload(location),status=status.HTTP_201_CREATED,headers=headers)
+
+
 class IdentityLocationDetailAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -270,6 +312,7 @@ class IdentityLocationDetailAPIView(APIView):
 
     @transaction.atomic
     def patch(self, request, location_id):
+        _lock_location_book(request.user)
         location = self._get(request, location_id)
         if not location:
             return Response({"detail": "Location not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -283,7 +326,9 @@ class IdentityLocationDetailAPIView(APIView):
             legacy.save(update_fields=["default_address", "default_zip", "updated_at"])
         return Response(_location_payload(location))
 
+    @transaction.atomic
     def delete(self, request, location_id):
+        _lock_location_book(request.user)
         location = self._get(request, location_id)
         if not location:
             return Response(status=status.HTTP_204_NO_CONTENT)

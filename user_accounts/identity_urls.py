@@ -6,6 +6,7 @@ from user_accounts.views.identity import (
     CurrentLocationContextAPIView,
     IdentityLocationDetailAPIView,
     IdentityLocationsAPIView,
+    IdentityReviewedLocationAPIView,
     IdentityProfileAPIView,
 )
 from user_accounts.views.identity_admin import (
@@ -20,6 +21,7 @@ from user_accounts.views.location_context import ReverseCurrentLocationAPIView
 urlpatterns = [
     path("profile/", IdentityProfileAPIView.as_view(), name="identity-profile"),
     path("locations/", IdentityLocationsAPIView.as_view(), name="identity-locations"),
+    path("locations/save-reviewed/", IdentityReviewedLocationAPIView.as_view(), name="identity-save-reviewed-location"),
     path("locations/<int:location_id>/", IdentityLocationDetailAPIView.as_view(), name="identity-location-detail"),
     path("current-location/", CurrentLocationContextAPIView.as_view(), name="identity-current-location"),
     path("current-location/resolve/", ReverseCurrentLocationAPIView.as_view(), name="identity-current-location-resolve"),
