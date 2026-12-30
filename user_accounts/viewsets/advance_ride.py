@@ -58,6 +58,15 @@ def address_value(raw):
     return raw.strip()
 
 
+def luggage_value(data):
+    """Optional bag count only. Missing is distinct from explicitly zero."""
+    value=data.get("luggage_count")
+    if value is None:return None
+    if type(value) is not int or not 0<=value<=20:
+        raise ValidationError("Enter an optional whole-number luggage count from 0 to 20.")
+    return value
+
+
 def callback_value(data):
     phone_present="contact_phone" in data;consent_present="share_consent" in data
     if phone_present != consent_present:raise ValidationError("Optional callback requires both contact_phone and share_consent.")
@@ -78,7 +87,7 @@ def callback_value(data):
 
 
 def policy_payload(policy,owner=False):
-    result={"business_name":policy.business.name,"timezone":policy.timezone_name,"preceding_day_cutoff":policy.preceding_day_cutoff.strftime("%H:%M") if policy.preceding_day_cutoff else None,"advance_only":True,"request_only":True,"booking_confirmed":False,"coverage_availability_verified":False,"privacy_notice":"Submitting shares the pickup and destination addresses, requested time, available account display name, and optional callback number only with this named business. Share a number only with explicit consent. No reason for travel is needed.","journey_notice":"Request only; the business must review it. No fare, reserved vehicle, dispatch, or guaranteed pickup is confirmed."}
+    result={"business_name":policy.business.name,"timezone":policy.timezone_name,"preceding_day_cutoff":policy.preceding_day_cutoff.strftime("%H:%M") if policy.preceding_day_cutoff else None,"advance_only":True,"request_only":True,"booking_confirmed":False,"coverage_availability_verified":False,"privacy_notice":"Submitting shares the pickup and destination addresses, requested time, optional luggage count, available account display name, and optional callback number only with this named business. Share a number only with explicit consent. No reason for travel is needed.","journey_notice":"Request only; the business must review it. No fare, reserved vehicle, dispatch, luggage capacity, or guaranteed pickup is confirmed."}
     if owner:result.update(public_id=str(policy.public_id),enabled=policy.enabled,pilot_approved=policy.pilot_approved,network_opt_in=policy.network_opt_in,ready=rules.policy_ready(policy),declared_zip_coverage_count=len(rules.declared_zip_set(policy.business)))
     return result
 
@@ -95,7 +104,7 @@ def rider_label(row):
 
 
 def ride_payload(row,owner=False):
-    result={"request_id":str(row.public_id),"request_type":"ADVANCE_RIDE","business_id":row.policy.business_id,"business_name":row.policy.business.name,"policy_id":str(row.policy.public_id),"policy_revision":row.policy_revision_snapshot.isoformat() if row.policy_revision_snapshot else None,"pickup_zip":row.pickup_zip,"destination_zip":row.destination_zip,"source":row.source or None,"pickup_address":row.pickup_address,"dropoff_address":row.dropoff_address,"requested_date":row.requested_date.isoformat(),"requested_time":row.requested_time.strftime("%H:%M"),"requested_start":row.requested_start.isoformat(),"timezone":row.timezone_name,"preceding_day_cutoff":row.preceding_day_cutoff.strftime("%H:%M"),"status":row.status,"created_at":row.created_at.isoformat(),"decided_at":row.decided_at.isoformat() if row.decided_at else None,"booking_confirmed":False,"business_accepted":row.status==AdvanceRideRequest.Status.ACCEPTED,"payment_processed":False,"dispatch_confirmed":False,"coverage_availability_verified":False,"contact_phone":row.contact_phone,"share_consent":row.contact_share_consent,"contact_phone_verified":False}
+    result={"request_id":str(row.public_id),"request_type":"ADVANCE_RIDE","business_id":row.policy.business_id,"business_name":row.policy.business.name,"policy_id":str(row.policy.public_id),"policy_revision":row.policy_revision_snapshot.isoformat() if row.policy_revision_snapshot else None,"pickup_zip":row.pickup_zip,"destination_zip":row.destination_zip,"source":row.source or None,"pickup_address":row.pickup_address,"dropoff_address":row.dropoff_address,"luggage_count":row.luggage_count,"luggage_capacity_verified":False,"requested_date":row.requested_date.isoformat(),"requested_time":row.requested_time.strftime("%H:%M"),"requested_start":row.requested_start.isoformat(),"timezone":row.timezone_name,"preceding_day_cutoff":row.preceding_day_cutoff.strftime("%H:%M"),"status":row.status,"created_at":row.created_at.isoformat(),"decided_at":row.decided_at.isoformat() if row.decided_at else None,"booking_confirmed":False,"business_accepted":row.status==AdvanceRideRequest.Status.ACCEPTED,"payment_processed":False,"dispatch_confirmed":False,"coverage_availability_verified":False,"contact_phone":row.contact_phone,"share_consent":row.contact_share_consent,"contact_phone_verified":False}
     if owner:
         result["rider_display_name"],result["rider_name_source"]=rider_label(row)
     return result
@@ -139,7 +148,7 @@ class AdvanceRideCandidatesView(HeldRideView):
 class AdvanceRideSubmitView(HeldRideView):
     @transaction.atomic
     def post(self,request):
-        data=body(request,["business_id","policy_id","policy_revision","pickup_zip","destination_zip","pickup_address","dropoff_address","requested_date","requested_time"],optional=["contact_phone","share_consent"])
+        data=body(request,["business_id","policy_id","policy_revision","pickup_zip","destination_zip","pickup_address","dropoff_address","requested_date","requested_time"],optional=["contact_phone","share_consent","luggage_count"])
         bid=data["business_id"];revision=data["policy_revision"]
         if type(bid) is not int or bid<=0 or not isinstance(revision,str) or not revision or len(revision)>80:raise ValidationError("Select one named business and reviewed policy.")
         try:
@@ -150,12 +159,16 @@ class AdvanceRideSubmitView(HeldRideView):
         if not rules.valid_manual_zip(pickup_zip) or not rules.valid_manual_zip(destination_zip):raise ValidationError("Provide both exact 5-digit ZIP codes.")
         pickup=address_value(data["pickup_address"]);dropoff=address_value(data["dropoff_address"])
         if pickup.casefold()==dropoff.casefold():raise ValidationError("Pickup and destination must be different.")
-        day=date_value(data["requested_date"]);clock=clock_value(data["requested_time"]);contact,consent=callback_value(data)
+        day=date_value(data["requested_date"]);clock=clock_value(data["requested_time"]);contact,consent=callback_value(data);luggage=luggage_value(data)
         try:
             key=UUID(str(request.headers.get("Idempotency-Key") or ""))
             if key.version!=4:raise ValueError()
         except (ValueError,TypeError,AttributeError):raise ValidationError("Use a UUIDv4 Idempotency-Key.")
-        fingerprint=hashlib.sha256(json.dumps([bid,str(policy_id),revision,pickup_zip,destination_zip,pickup,dropoff,day.isoformat(),clock.isoformat(),contact,consent],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+        reviewed=[bid,str(policy_id),revision,pickup_zip,destination_zip,pickup,dropoff,day.isoformat(),clock.isoformat(),contact,consent]
+        # Keep omitted/null identical to the prior held fingerprint; a supplied
+        # count (including zero) is part of the explicitly reviewed receipt.
+        if luggage is not None:reviewed.append(luggage)
+        fingerprint=hashlib.sha256(json.dumps(reviewed,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
         get_user_model().objects.select_for_update().get(pk=request.user.pk)
         existing=AdvanceRideRequest.objects.select_related("policy__business").filter(customer=request.user,submission_key=key).first()
         if existing:
@@ -170,7 +183,7 @@ class AdvanceRideSubmitView(HeldRideView):
         if policy.updated_at.isoformat()!=revision:return reply({"detail":"Business policy changed; review the updated policy before confirming."},409)
         try:start=rules.requested_instant(policy,day,clock,timezone.now())
         except ValueError as exc:raise ValidationError(str(exc))
-        row=AdvanceRideRequest.objects.create(policy=policy,customer=request.user,submission_key=key,fingerprint=fingerprint,pickup_address=pickup,dropoff_address=dropoff,pickup_zip=pickup_zip,destination_zip=destination_zip,source=source,policy_revision_snapshot=policy.updated_at,contact_phone=contact,contact_share_consent=consent,requested_date=day,requested_time=clock,requested_start=start,timezone_name=policy.timezone_name,preceding_day_cutoff=policy.preceding_day_cutoff)
+        row=AdvanceRideRequest.objects.create(policy=policy,customer=request.user,submission_key=key,fingerprint=fingerprint,pickup_address=pickup,dropoff_address=dropoff,pickup_zip=pickup_zip,destination_zip=destination_zip,source=source,policy_revision_snapshot=policy.updated_at,contact_phone=contact,contact_share_consent=consent,luggage_count=luggage,requested_date=day,requested_time=clock,requested_start=start,timezone_name=policy.timezone_name,preceding_day_cutoff=policy.preceding_day_cutoff)
         return reply(ride_payload(row),201)
 
 
