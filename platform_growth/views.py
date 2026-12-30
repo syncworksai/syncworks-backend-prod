@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import BasePermission, IsAuthenticated
@@ -378,7 +379,18 @@ class GrowthContentDraftViewSet(viewsets.ModelViewSet):
         return _safe_user_scoped_queryset(super().get_queryset(), self.request.user)
 
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+        serializer.save(created_by=self.request.user,status=GrowthContentDraft.Status.DRAFT,source="MANUAL")
+
+    def perform_update(self, serializer):
+        item=self.get_object()
+        if item.created_by_id!=self.request.user.id or item.source=="FOUNDER_BATCH":
+            raise ValidationError("Draft is not editable.")
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if instance.created_by_id!=self.request.user.id or instance.source=="FOUNDER_BATCH":
+            raise ValidationError("Draft is not editable.")
+        instance.delete()
 
     @action(detail=False, methods=["post"], url_path="starter")
     def starter(self, request):
@@ -425,6 +437,8 @@ class GrowthContentDraftViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def queue(self, request, pk=None):
         draft = self.get_object()
+        if draft.created_by_id!=request.user.id or draft.source=="FOUNDER_BATCH":
+            return Response({"detail":"Draft is not available for safe-mode queue."},status=403)
         channel_connection_id = request.data.get("channel_connection")
         scheduled_for = request.data.get("scheduled_for")
 
@@ -434,13 +448,13 @@ class GrowthContentDraftViewSet(viewsets.ModelViewSet):
             if channel_connection is None:
                 return Response({"detail": "channel_connection not found."}, status=status.HTTP_400_BAD_REQUEST)
 
-            if not _is_god_mode_user(request.user) and getattr(channel_connection, "created_by_id", None) != request.user.id:
+            if getattr(channel_connection, "created_by_id", None) != request.user.id:
                 return Response({"detail": "channel_connection not found."}, status=status.HTTP_400_BAD_REQUEST)
 
         if channel_connection is None:
             channel_connection, _ = GrowthChannelConnection.objects.get_or_create(
                 provider=GrowthChannelConnection.Provider.META,
-                external_account_id="safe-mode",
+                external_account_id=f"safe-mode-{request.user.id}",
                 created_by=request.user,
                 defaults={
                     "account_label": "Manual / Safe Mode",
@@ -476,12 +490,33 @@ class GrowthContentQueueItemViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return _safe_user_scoped_queryset(super().get_queryset(), self.request.user)
 
+
+    def _owned_safe(self, draft, connection):
+        if draft.created_by_id!=self.request.user.id or connection.created_by_id!=self.request.user.id or draft.source=="FOUNDER_BATCH":
+            raise ValidationError("Use only your own internal draft and channel.")
+
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+        self._owned_safe(serializer.validated_data["draft"],serializer.validated_data["channel_connection"])
+        serializer.save(created_by=self.request.user,status=GrowthContentQueueItem.Status.QUEUED,metadata={"safe_mode":True,"no_external_post":True})
+
+    def perform_update(self, serializer):
+        item=self.get_object()
+        if item.created_by_id!=self.request.user.id or item.draft.source=="FOUNDER_BATCH":
+            raise ValidationError("Queue item is not editable.")
+        self._owned_safe(serializer.validated_data.get("draft",item.draft),serializer.validated_data.get("channel_connection",item.channel_connection))
+        serializer.save(metadata={"safe_mode":True,"no_external_post":True})
+
+    def perform_destroy(self, instance):
+        if instance.created_by_id!=self.request.user.id or instance.draft.source=="FOUNDER_BATCH":
+            raise ValidationError("Queue item is not editable.")
+        instance.delete()
 
     @action(detail=True, methods=["post"], url_path="simulate-post")
     def simulate_post(self, request, pk=None):
         queue_item = self.get_object()
+        if queue_item.created_by_id!=request.user.id or queue_item.draft.source=="FOUNDER_BATCH":
+            return Response({"detail":"Queue item is not available for simulation."},status=403)
+        self._owned_safe(queue_item.draft,queue_item.channel_connection)
         queue_item.status = GrowthContentQueueItem.Status.POSTED
         queue_item.posted_at = timezone.now()
 
@@ -519,7 +554,7 @@ class GrowthAutomationRecipeViewSet(viewsets.ModelViewSet):
         serializer.save(created_by=self.request.user)
 
 
-class GrowthScheduledPostJobViewSet(viewsets.ModelViewSet):
+class GrowthScheduledPostJobViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated, IsGodModeOrSBO]
     serializer_class = GrowthScheduledPostJobSerializer
     queryset = GrowthScheduledPostJob.objects.select_related("queue_item").all().order_by("run_at", "-created_at")
