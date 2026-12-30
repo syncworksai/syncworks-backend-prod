@@ -353,6 +353,7 @@ class HeldBusinessLeadPlanTests(TestCase):
         from user_accounts.services.business_leads import accepted_provider_preview
         self.ticket.assigned_business = self.business
         self.ticket.status = "ACCEPTED"
+        self.ticket.accepted_at = self.now
         args = dict(customer_id=self.customer.pk, ticket=self.ticket, business=self.business, entitlement=self.entitlement, now=self.now)
         neutral = accepted_provider_preview(**args)
         self.assertEqual(neutral["ticket_number"], self.ticket.pk)
@@ -363,5 +364,11 @@ class HeldBusinessLeadPlanTests(TestCase):
         args["entitlement"] = self.synthetic_verified_entitlement("FULL")
         self.assertIn("Full Business", accepted_provider_preview(**args)["provider_description"])
         self.assertIsNone(accepted_provider_preview(**{**args, "customer_id": self.owner.pk}))
+        self.ticket.customer_visible = False
+        self.assertIsNone(accepted_provider_preview(**args))
+        self.ticket.customer_visible = True
+        self.ticket.accepted_at = None
+        self.assertIsNone(accepted_provider_preview(**args))
+        self.ticket.accepted_at = self.now
         self.ticket.status = "NEW"
         self.assertIsNone(accepted_provider_preview(**args))
