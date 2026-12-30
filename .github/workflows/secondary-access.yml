@@ -1,0 +1,48 @@
+name: Secondary access verification
+on:
+  pull_request:
+    paths:
+      - 'secondary_access/**'
+      - 'user_accounts/step_up_policy.py'
+      - 'user_accounts/test_step_up_policy.py'
+      - 'syncworksv7/settings.py'
+      - 'syncworksv7/urls.py'
+      - '.github/workflows/secondary-access.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: syncworks
+          POSTGRES_PASSWORD: ci-test-only
+          POSTGRES_DB: syncworks
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U syncworks"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DB_ENGINE: postgres
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: syncworks
+      POSTGRES_PASSWORD: ci-test-only
+      POSTGRES_DB: syncworks
+      DJANGO_SETTINGS_MODULE: syncworksv7.settings_pm
+      DJANGO_SECRET_KEY: ci-only-not-production
+      SECONDARY_ACCESS_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py makemigrations secondary_access --check --dry-run
+      - run: python manage.py test secondary_access user_accounts.test_step_up_policy --noinput
