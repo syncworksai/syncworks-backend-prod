@@ -1,0 +1,28 @@
+name: Founder Business Outlook read-only boundary
+on:
+  pull_request:
+    paths:
+      - 'platform_growth/models.py'
+      - 'platform_growth/urls.py'
+      - 'platform_growth/services/business_mailbox.py'
+      - 'platform_growth/business_mailbox_views.py'
+      - 'platform_growth/tests/test_business_mailbox.py'
+      - 'platform_growth/migrations/0005_founder_business_mailbox.py'
+      - '.github/workflows/founder-business-mailbox-ci.yml'
+  workflow_dispatch:
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Fictional Microsoft OAuth and mailbox tests
+        env:
+          DJANGO_DEBUG: '1'
+          DJANGO_SECRET_KEY: test-only-not-for-production
+        run: python manage.py test platform_growth.tests.test_business_mailbox --verbosity 2
