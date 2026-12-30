@@ -368,11 +368,16 @@ salesos_pipeline_detail = SalesPipelineViewSet.as_view({"get": "retrieve", "patc
 
 
 from user_accounts.views.pilot_interest import PilotInterestSubmitView, PilotInterestReviewView, PilotInterestPrivacyView
+from user_accounts.views.pilot_privacy_request import PublicPrivacyStart, PublicPrivacyVerify, PublicPrivacyStatus, FounderPrivacyRequests
 
 urlpatterns = [
     path("public/pilot-interest/", PilotInterestSubmitView.as_view(), name="pilot-interest-submit"),
     path("platform/pilot-interest/", PilotInterestReviewView.as_view(), name="pilot-interest-review"),
     path("platform/pilot-interest/privacy/", PilotInterestPrivacyView.as_view(), name="pilot-interest-privacy"),
+    path("public/pilot-interest/privacy/start/", PublicPrivacyStart.as_view(), name="pilot-privacy-start"),
+    path("public/pilot-interest/privacy/verify/", PublicPrivacyVerify.as_view(), name="pilot-privacy-verify"),
+    path("public/pilot-interest/privacy/status/", PublicPrivacyStatus.as_view(), name="pilot-privacy-status"),
+    path("platform/pilot-interest/privacy-requests/", FounderPrivacyRequests.as_view(), name="pilot-privacy-requests"),
     path("business/quick-intake/", BusinessQuickIntakeView.as_view(), name="business-quick-intake"),
     path("business/tech-board/", BusinessTechBoardView.as_view(), name="business-tech-board"),
     path("platform/businesses/<int:business_id>/assist/customers/", FounderBusinessAssistCustomersView.as_view(), name="founder-assist-customers"),
