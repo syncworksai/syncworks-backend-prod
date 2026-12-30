@@ -11,7 +11,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from user_accounts.models import Invoice, Ticket
+from user_accounts.models import Invoice, InvoiceEvent, Ticket
 from user_accounts.viewsets.ticket_conversations import _business_context
 from .models import BusinessExpense, BusinessFinanceSettings, CashForecastItem, JobCostReview
 from .serializers import ExpenseSerializer, CashForecastSerializer, FinanceSettingsSerializer
@@ -27,7 +27,7 @@ def finance_business(request):
         user.is_superuser
         or bool(getattr(user, "is_platform_admin", False))
         or business.owner_id == user.id
-        or (member is not None and str(member.role or "").upper() in {"OWNER", "MANAGER", "ACCOUNTING", "ADMIN"})
+        or (member is not None and member.can_view_financials)
     )
     if not allowed:
         raise PermissionDenied("Finance access requires business owner, manager, or accounting permissions.")
@@ -55,37 +55,66 @@ def expense_rows(business):
     return BusinessExpense.objects.filter(business=business).select_related("ticket")
 
 
-def invoice_paid_amount(invoice):
+def invoice_collection(invoice):
+    """Records are not processor verification. Never substitute total for missing paid amount."""
     amount = Decimal(invoice.amount_paid or ZERO)
-    return amount if amount > ZERO else Decimal(invoice.total or ZERO)
+    total = Decimal(invoice.total or ZERO)
+    if invoice.status != Invoice.Status.PAID or not invoice.paid_at or amount <= ZERO or amount > total:
+        return ZERO, "LEGACY_REVIEW_REQUIRED"
+    events = list(invoice.events.filter(event_type__in=(InvoiceEvent.EventType.PAID, InvoiceEvent.EventType.PAYMENT_RECORDED)))
+    # A confirmed provider event must match the stored payment identity and amount.
+    # Manual author assertions remain separately reported, not independently verified.
+    if (
+        len(events) == 1 and events[0].payment_source == "SYNC_CARD"
+        and events[0].external_reference
+        and events[0].external_reference in {invoice.stripe_payment_intent_id, invoice.stripe_charge_id}
+        and events[0].amount == amount
+    ):
+        return amount, "PROCESSOR_CONFIRMED"
+    manual_sources = {"CASH", "CHECK", "VENMO", "EXTERNAL_POS", "OTHER"}
+    if events and all(
+        event.actor_id and event.payment_source in manual_sources
+        and event.amount is not None and event.amount > ZERO
+        and event.external_reference for event in events
+    ) and sum((event.amount for event in events), ZERO) == amount:
+        return amount, "BUSINESS_RECORDED_EXTERNAL_UNVERIFIED"
+    return amount, "LEGACY_REVIEW_REQUIRED"
 
 
 def paid_invoice_rows(business):
-    return Invoice.objects.filter(
-        ticket__assigned_business=business,
-        status=Invoice.Status.PAID,
-        paid_at__isnull=False,
-    )
+    return Invoice.objects.filter(ticket__assigned_business=business, status=Invoice.Status.PAID, paid_at__isnull=False)
 
 
 def verified_cash_tickets(business):
+    # Legacy cash timestamps are self-reported, not provider-confirmed; avoid
+    # counting a ticket that already has a paid invoice.
     invoiced_ticket_ids = Invoice.objects.filter(
-        ticket__assigned_business=business,
-        status=Invoice.Status.PAID,
+        ticket__assigned_business=business, status=Invoice.Status.PAID,
     ).values_list("ticket_id", flat=True)
     return Ticket.objects.filter(
-        assigned_business=business,
-        payment_method=Ticket.PaymentMethod.CASH,
+        assigned_business=business, payment_method=Ticket.PaymentMethod.CASH,
         cash_confirmed_at__isnull=False,
     ).exclude(id__in=invoiced_ticket_ids)
 
 
 def revenue_between(business, start, finish):
     invoices = paid_invoice_rows(business).filter(paid_at__date__gte=start, paid_at__date__lte=finish)
-    invoice_total = sum((invoice_paid_amount(invoice) for invoice in invoices), ZERO)
+    verified = [
+        amount for amount, source in (invoice_collection(invoice) for invoice in invoices)
+        if source == "PROCESSOR_CONFIRMED"
+    ]
+    return sum(verified, ZERO), len(verified), 0
+
+
+def reported_between(business, start, finish):
+    invoices = paid_invoice_rows(business).filter(paid_at__date__gte=start, paid_at__date__lte=finish)
+    reported = sum((
+        amount for amount, source in (invoice_collection(invoice) for invoice in invoices)
+        if source != "PROCESSOR_CONFIRMED"
+    ), ZERO)
     cash = verified_cash_tickets(business).filter(cash_confirmed_at__date__gte=start, cash_confirmed_at__date__lte=finish)
-    cash_total = sum((Decimal(ticket.total_amount_cents or 0) / Decimal("100") for ticket in cash), ZERO)
-    return invoice_total + cash_total, invoices.count(), cash.count()
+    reported += sum((Decimal(ticket.total_amount_cents or 0) / Decimal("100") for ticket in cash), ZERO)
+    return reported, cash.count()
 
 
 def parse_month(value):
@@ -118,16 +147,18 @@ def cost_breakdown(business, ticket=None, start=None, finish=None):
 
 
 def job_revenue(business, ticket):
-    invoices = list(paid_invoice_rows(business).filter(ticket=ticket))
-    billed = sum((invoice_paid_amount(invoice) for invoice in invoices), ZERO)
+    invoices = list(Invoice.objects.filter(ticket=ticket, ticket__assigned_business=business, status=Invoice.Status.PAID))
     if invoices:
-        return billed, "PAID_INVOICE"
-    if (
-        ticket.payment_method == Ticket.PaymentMethod.CASH
-        and ticket.cash_confirmed_at
-    ):
-        return Decimal(ticket.total_amount_cents or 0) / Decimal("100"), "CONFIRMED_CASH"
-    return None, "NO_CONFIRMED_COLLECTION"
+        entries = [invoice_collection(invoice) for invoice in invoices]
+        confirmed = sum((amount for amount, source in entries if source == "PROCESSOR_CONFIRMED"), ZERO)
+        reported = sum((amount for amount, source in entries if source != "PROCESSOR_CONFIRMED"), ZERO)
+        if any(source != "PROCESSOR_CONFIRMED" for _, source in entries):
+            source = "BUSINESS_RECORDED_EXTERNAL_UNVERIFIED" if all(source == "BUSINESS_RECORDED_EXTERNAL_UNVERIFIED" for _, source in entries) else "LEGACY_REVIEW_REQUIRED"
+            return None, source, reported, confirmed
+        return confirmed, "PROCESSOR_CONFIRMED", ZERO, confirmed
+    if ticket.payment_method == Ticket.PaymentMethod.CASH and ticket.cash_confirmed_at:
+        return None, "LEGACY_CASH_REVIEW_REQUIRED", Decimal(ticket.total_amount_cents or 0) / Decimal("100"), ZERO
+    return None, "NO_CONFIRMED_COLLECTION", ZERO, ZERO
 
 
 class ExpenseListCreateAPIView(APIView):
@@ -235,7 +266,7 @@ class JobProfitAPIView(APIView):
             qs = qs.filter(pk=request.query_params["ticket"])
         rows = []
         for ticket in qs[:100]:
-            revenue, source = job_revenue(business, ticket)
+            revenue, source, reported, confirmed = job_revenue(business, ticket)
             by_category = cost_breakdown(business, ticket=ticket)
             total_cost = sum(by_category.values(), ZERO)
             review = JobCostReview.objects.filter(business=business, ticket=ticket).first()
@@ -249,6 +280,8 @@ class JobProfitAPIView(APIView):
                 "status": ticket.status,
                 "revenue": as_money(revenue) if revenue is not None else None,
                 "revenue_source": source,
+                "reported_unverified_revenue": as_money(reported),
+                "processor_confirmed_revenue": as_money(confirmed),
                 "labor": as_money(by_category["LABOR"]),
                 "materials": as_money(by_category["MATERIAL"]),
                 "subcontractor": as_money(by_category["SUBCONTRACTOR"]),
@@ -292,6 +325,7 @@ class FinanceSummaryAPIView(APIView):
         business = finance_business(request)
         start, finish = date_period(parse_month(request.query_params.get("month")))
         income, invoice_count, cash_count = revenue_between(business, start, finish)
+        unverified_income, legacy_cash_count = reported_between(business, start, finish)
         expenses = cost_breakdown(business, start=start, finish=finish)
         costs = sum(expenses.values(), ZERO)
         contribution = income - costs
@@ -306,7 +340,9 @@ class FinanceSummaryAPIView(APIView):
         ).aggregate(amount=Sum("amount"))["amount"] or ZERO
         return Response({
             "month": start.strftime("%Y-%m"),
-            "basis": "Collected invoices and confirmed cash, less recorded costs incurred in the month",
+            "basis": "Processor-confirmed invoice collections less recorded costs incurred in the month; manual/legacy amounts are reported separately",
+            "reported_unverified_revenue": as_money(unverified_income),
+            "legacy_cash_tickets_for_review": legacy_cash_count,
             "reconciled": reconciled,
             "revenue": as_money(income),
             "paid_invoices": invoice_count,
@@ -318,7 +354,7 @@ class FinanceSummaryAPIView(APIView):
             "cash_expenses_paid": as_money(cash_out),
             "overdue_expenses": as_money(upcoming_due),
             "profit_status": "OWNER_RECONCILED" if reconciled else "PROVISIONAL",
-            "disclaimer": "Not an audited financial statement. Revenue is collected-basis while expense costs are incurred-basis; reconcile all transactions before treating margin as final.",
+            "disclaimer": "Not an audited financial statement. Only processor-confirmed collections are included; reported external and legacy payments require evidence review. Expense costs are incurred-basis; reconcile all transactions before treating margin as final.",
         })
 
 
