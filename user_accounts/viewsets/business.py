@@ -20,6 +20,7 @@ from rest_framework.response import Response
 
 from user_accounts.models import AuditLog, Business, BusinessMember, BusinessVerification, InviteCode
 from user_accounts.serializers.business import BusinessMemberSerializer, BusinessSerializer
+from user_accounts.services.zip_territory import explicit_zip_codes, replace_explicit_territory, validated_zip_codes
 from user_accounts.serializers.employees import (
     EmployeeInviteAcceptSerializer,
     EmployeeInviteCreateSerializer,
@@ -260,6 +261,32 @@ class BusinessViewSet(viewsets.ModelViewSet):
         kwargs["partial"] = True
         return super().partial_update(request, *args, **kwargs)
 
+    @action(detail=True, methods=['get', 'patch'], url_path='territory')
+    @transaction.atomic
+    def territory(self, request, pk=None):
+        business = self.get_object()
+        # Actual owner only, not broad platform admin or a manager permission.
+        if business.owner_id != request.user.pk:
+            raise PermissionDenied('Only the business owner can edit explicit ZIP territory.')
+        if request.method == 'PATCH':
+            business = Business.objects.select_for_update().get(pk=business.pk)
+            if business.owner_id != request.user.pk:
+                raise PermissionDenied('Only the business owner can edit explicit ZIP territory.')
+            if not isinstance(request.data, dict) or set(request.data) != {'zip_codes'}:
+                raise ValidationError({'zip_codes': 'Provide only the explicit ZIP list.'})
+            try:
+                codes = validated_zip_codes(request.data['zip_codes'])
+            except ValueError as exc:
+                raise ValidationError({'zip_codes': str(exc)})
+            prior = explicit_zip_codes(business)
+            replacement = replace_explicit_territory(business.service_areas, codes)
+            if replacement != business.service_areas:
+                business.service_areas = replacement
+                business.save(update_fields=['service_areas'])
+                AuditLog.objects.create(actor=request.user, action='BUSINESS_EXPLICIT_ZIP_TERRITORY_UPDATED', metadata={'business_id': business.pk, 'prior_mode': 'LEGACY' if prior is None else 'EXPLICIT_ZIP', 'zip_count': len(codes)})
+        codes = explicit_zip_codes(business)
+        return Response({'business_id': business.pk, 'mode': 'LEGACY' if codes is None else 'EXPLICIT_ZIP', 'zip_codes': codes or [], 'can_edit': True, 'base_zip': business.base_zip, 'service_radius_miles': business.service_radius_miles, 'coverage_availability_verified': False}, headers={'Cache-Control': 'private, no-store'})
+
     @action(detail=False, methods=["get"], url_path="me")
     def me(self, request):
         qs = self.get_queryset()
@@ -417,6 +444,32 @@ class BusinessMemberViewSet(viewsets.ModelViewSet):
         return qs.filter(
             Q(user=user) | Q(business_id__in=owner_ids) | Q(business_id__in=manager_ids)
         ).distinct().order_by("-created_at")
+
+    @action(detail=True, methods=['get', 'patch'], url_path='territory')
+    @transaction.atomic
+    def territory(self, request, pk=None):
+        business = self.get_object()
+        # Actual owner only, not broad platform admin or a manager permission.
+        if business.owner_id != request.user.pk:
+            raise PermissionDenied('Only the business owner can edit explicit ZIP territory.')
+        if request.method == 'PATCH':
+            business = Business.objects.select_for_update().get(pk=business.pk)
+            if business.owner_id != request.user.pk:
+                raise PermissionDenied('Only the business owner can edit explicit ZIP territory.')
+            if not isinstance(request.data, dict) or set(request.data) != {'zip_codes'}:
+                raise ValidationError({'zip_codes': 'Provide only the explicit ZIP list.'})
+            try:
+                codes = validated_zip_codes(request.data['zip_codes'])
+            except ValueError as exc:
+                raise ValidationError({'zip_codes': str(exc)})
+            prior = explicit_zip_codes(business)
+            replacement = replace_explicit_territory(business.service_areas, codes)
+            if replacement != business.service_areas:
+                business.service_areas = replacement
+                business.save(update_fields=['service_areas'])
+                AuditLog.objects.create(actor=request.user, action='BUSINESS_EXPLICIT_ZIP_TERRITORY_UPDATED', metadata={'business_id': business.pk, 'prior_mode': 'LEGACY' if prior is None else 'EXPLICIT_ZIP', 'zip_count': len(codes)})
+        codes = explicit_zip_codes(business)
+        return Response({'business_id': business.pk, 'mode': 'LEGACY' if codes is None else 'EXPLICIT_ZIP', 'zip_codes': codes or [], 'can_edit': True, 'base_zip': business.base_zip, 'service_radius_miles': business.service_radius_miles, 'coverage_availability_verified': False})
 
     @action(detail=False, methods=["get"], url_path="me")
     def me(self, request):

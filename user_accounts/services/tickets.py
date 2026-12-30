@@ -30,6 +30,7 @@ from user_accounts.models import (
 from user_accounts.models.billing import Invoice
 
 from user_accounts.services.notifications import notify
+from user_accounts.services.zip_territory import explicit_zip_codes, conservative_saved_zip_match
 
 
 @dataclass
@@ -298,6 +299,10 @@ def build_marketplace_match_explanation(ticket: Ticket, business: Business) -> d
 
     base_zip = (getattr(business, "base_zip", "") or "").strip()
     strict = ticket.is_marketplace or bool(_ticket_intake(ticket).get("concierge_verified_leaf"))
+    territory = explicit_zip_codes(business)
+    if territory is not None:
+        base.update({'matched': True, 'match_type': 'EXPLICIT_ZIP', 'match_label': 'Explicit ZIP territory', 'coverage_name': 'Owner-declared ZIP territory', 'summary': f'Matched declared ZIP {tzip[:5]}.'})
+        return base
     if base_zip and (not strict or valid_marketplace_zip(base_zip)):
         if (base_zip[:5] == tzip[:5] if strict else base_zip.lower() == tzip.lower()):
             base.update(
@@ -501,7 +506,7 @@ def concierge_preference_supported(business: Business, preference: str) -> bool:
 
 
 def _business_can_take_category(business: Business, ticket: Ticket) -> bool:
-    if ticket.is_marketplace or _ticket_intake(ticket).get("concierge_verified_leaf"):
+    if ticket.is_marketplace or _ticket_intake(ticket).get("concierge_verified_leaf") or explicit_zip_codes(business) is not None:
         return exact_business_leaf(business, ticket.category)
     if not ticket.category_id:
         return False
@@ -550,7 +555,7 @@ def is_ticket_eligible_for_business(ticket: Ticket, business: Business) -> bool:
     marked = intake.get("concierge_verified_leaf")
     if ticket.is_marketplace and not getattr(business, "accepts_marketplace_tickets", False):
         return False
-    if ticket.is_marketplace or marked:
+    if ticket.is_marketplace or marked or explicit_zip_codes(business) is not None:
         if not business_routing_unlocked(business):
             return False
         if marked and marked != getattr(ticket.category, "key", None):
@@ -565,6 +570,12 @@ def is_ticket_eligible_for_business(ticket: Ticket, business: Business) -> bool:
     if not tzip or ((ticket.is_marketplace or marked) and not valid_marketplace_zip(tzip)):
         return False
 
+    territory = explicit_zip_codes(business)
+    if territory is not None:
+        # Explicit list is exclusive, including empty/invalid stored rules held.
+        # ZIP+4 is normalized only after validating the complete submitted ZIP.
+        return valid_marketplace_zip(tzip) and tzip[:5] in territory
+
     if base_zip and (not (ticket.is_marketplace or marked) or valid_marketplace_zip(base_zip)):
         if (base_zip[:5] == tzip[:5] if (ticket.is_marketplace or marked) else base_zip.lower() == tzip.lower()):
             return True
@@ -577,13 +588,25 @@ def is_ticket_eligible_for_business(ticket: Ticket, business: Business) -> bool:
 
 
 
-def concierge_direct_business_eligible(customer, category, business, service_zip, preference="") -> bool:
+def explicit_territory_allows_request(business, category, service_zip):
+    """Legacy direct callers retain old behavior; opted-in ZIP territory is exclusive."""
+    territory = explicit_zip_codes(business)
+    if territory is None:
+        return True
+    return bool(business_routing_unlocked(business) and exact_business_leaf(business, category)
+                and concierge_preference_supported(business, '') and valid_marketplace_zip(service_zip)
+                and str(service_zip).strip()[:5] in territory)
+
+
+def concierge_direct_business_eligible(customer, category, business, service_zip, preference="", *, exact_declared_only=False) -> bool:
     if not FavoriteBusiness.objects.filter(customer=customer, business=business).exists():
         return False
     if not business_routing_unlocked(business) or not exact_business_leaf(business, category):
         return False
     if not concierge_preference_supported(business, preference):
         return False
+    if exact_declared_only:
+        return conservative_saved_zip_match(business, service_zip)
     # Direct favorites do not have to opt into the Marketplace. Restrict to
     # declared geographic coverage and selected leaf before any write.
     probe = Ticket(customer=customer, category=category, service_zip=service_zip, is_marketplace=False)
