@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from customer_health.models import CustomerHealthProfile
 from personal_calendar.models import PersonalCalendarEvent
-from user_accounts.models import Business, BusinessMember, FinanceAccount, FinanceLiability, FinanceObligation, PMProperty, PMWorkOrder, Ticket
+from user_accounts.models import Business, BusinessMember, CustomerSettings, FinanceAccount, FinanceLiability, FinanceObligation, PMProperty, PMWorkOrder, Ticket
 
 from .health_context import build_sync_health_context
 from .jarvis_product import entitlements, live_access, load_profile, settings_for
@@ -38,21 +38,21 @@ def _decimal(value):
     except Exception: return None
 
 
-def _home_location(user, profile):
+def _home_location(user, profile, *, create_settings=True):
     home = dict(profile.get("home_location") or {})
     if not home.get("label"):
-        settings = settings_for(user)
-        home["label"] = settings.default_address or settings.default_zip or ""
+        settings = settings_for(user) if create_settings else CustomerSettings.objects.filter(user=user).first()
+        home["label"] = (settings.default_address or settings.default_zip or "") if settings else ""
     return home
 
 
-def _calendar_state(user, profile, now_local, intelligence_enabled):
+def _calendar_state(user, profile, now_local, intelligence_enabled, *, allow_external_providers=True):
     tz = now_local.tzinfo
     start_local = datetime.combine(now_local.date(), time.min, tzinfo=tz)
     end_local = start_local + timedelta(days=1)
     events = list(PersonalCalendarEvent.objects.filter(owner=user, status="ACTIVE", start_at__gte=start_local.astimezone(dt_timezone.utc), start_at__lt=end_local.astimezone(dt_timezone.utc)).order_by("start_at")[:20])
     live = profile.get("live") or {}
-    home = _home_location(user, profile)
+    home = _home_location(user, profile, create_settings=allow_external_providers)
     default_arrival = int(live.get("arrival_buffer_minutes") or 15)
     reminder_minutes = int(live.get("departure_reminder_minutes") or 10)
     rows = []
@@ -66,7 +66,8 @@ def _calendar_state(user, profile, now_local, intelligence_enabled):
             if cached not in (None, ""):
                 try: travel = {"available": True, "minutes": max(1, int(cached)), "traffic_aware": bool(metadata.get("traffic_travel_minutes")), "provider": "EVENT_METADATA"}
                 except (TypeError, ValueError): travel = {"available": False, "reason": "TRAVEL_TIME_REQUIRED"}
-            else: travel = route_minutes(home, destination)
+            elif allow_external_providers: travel = route_minutes(home, destination)
+            else: travel = {"available": False, "reason": "SAVED_TRAVEL_TIME_REQUIRED"}
         arrival_buffer = int(event.arrival_buffer_minutes if event.arrival_buffer_minutes is not None else default_arrival)
         departure = leave_plan(event_start=event_start, arrival_buffer_minutes=arrival_buffer, reminder_minutes=reminder_minutes, travel=travel)
         rows.append({"id": event.id, "title": event.title, "start_at": event_start.isoformat(), "end_at": timezone.localtime(event.end_at, tz).isoformat() if event.end_at else None, "location": event.location_name or event.address_line1 or "", "address": ", ".join(part for part in [event.address_line1, event.city, event.state, event.postal_code] if part), "source": event.source, "arrival_buffer_minutes": arrival_buffer, "departure": departure, "travel": travel, "url": "/customer/calendar"})
@@ -194,14 +195,16 @@ def _briefing_sections(state):
     return sections
 
 
-def build_daily_state(user):
-    _, profile = load_profile(user)
+def build_daily_state(user, *, allow_external_providers=True):
+    # Chief Brief opens passively. Do not provision settings or call route/weather providers.
+    _, profile = load_profile(user) if allow_external_providers else load_profile(user, create=False)
     tz = _tz(profile); now_local = timezone.now().astimezone(tz); ent = entitlements(user, profile)
     intelligence_enabled = live_access(user, profile) and bool((profile.get("live") or {}).get("enabled", True))
-    home = _home_location(user, profile)
+    home = _home_location(user, profile, create_settings=allow_external_providers)
     weather = {"available": False, "reason": "PLAN_REQUIRED"}
-    if intelligence_enabled and (profile.get("live") or {}).get("weather_enabled", True): weather = weather_for_location(home)
-    state = {"product_name": "SYNC Assistant", "generated_at": timezone.now().isoformat(), "local_time": now_local.isoformat(), "local_date": now_local.date().isoformat(), "timezone": str(tz), "greeting": "Good morning" if now_local.hour < 12 else "Good afternoon" if now_local.hour < 18 else "Good evening", "user_name": getattr(user, "first_name", "") or (str(getattr(user, "email", "")).split("@", 1)[0] if getattr(user, "email", "") else "there"), "entitlements": ent, "live": {"enabled": intelligence_enabled, "access": ent.get("sync_assistant_live", False), "included_with_plan": ent.get("sync_assistant_live", False), "preferences": profile.get("live") or {}, "home_location": home}, "weather": weather, "calendar": _calendar_state(user, profile, now_local, intelligence_enabled), "personal_requests": _personal_requests_state(user), "health": _health_state(user), "tasks": _todo_state(profile), "money": _finance_state(user, now_local.date()), "business": _business_state(user), "properties": _property_state(user), "email": {"available": False, "reason": "PERSONAL_EMAIL_CONNECTION_NEXT"}, "news": {"available": False, "reason": "NEWS_PROVIDER_NEXT_PHASE", "mode": (profile.get("live") or {}).get("news_mode", "MAJOR_ONLY"), "topics": (profile.get("live") or {}).get("news_topics", []), "sports": (profile.get("live") or {}).get("sports", [])}}
+    if intelligence_enabled and (profile.get("live") or {}).get("weather_enabled", True):
+        weather = weather_for_location(home) if allow_external_providers else {"available": False, "reason": "SAVED_FORECAST_REFRESH_REQUIRED"}
+    state = {"product_name": "SYNC Assistant", "generated_at": timezone.now().isoformat(), "local_time": now_local.isoformat(), "local_date": now_local.date().isoformat(), "timezone": str(tz), "greeting": "Good morning" if now_local.hour < 12 else "Good afternoon" if now_local.hour < 18 else "Good evening", "user_name": getattr(user, "first_name", "") or (str(getattr(user, "email", "")).split("@", 1)[0] if getattr(user, "email", "") else "there"), "entitlements": ent, "live": {"enabled": intelligence_enabled, "access": ent.get("sync_assistant_live", False), "included_with_plan": ent.get("sync_assistant_live", False), "preferences": profile.get("live") or {}, "home_location": home}, "weather": weather, "calendar": _calendar_state(user, profile, now_local, intelligence_enabled, allow_external_providers=allow_external_providers), "personal_requests": _personal_requests_state(user), "health": _health_state(user), "tasks": _todo_state(profile), "money": _finance_state(user, now_local.date()), "business": _business_state(user), "properties": _property_state(user), "email": {"available": False, "reason": "PERSONAL_EMAIL_CONNECTION_NEXT"}, "news": {"available": False, "reason": "NEWS_PROVIDER_NEXT_PHASE", "mode": (profile.get("live") or {}).get("news_mode", "MAJOR_ONLY"), "topics": (profile.get("live") or {}).get("news_topics", []), "sports": (profile.get("live") or {}).get("sports", [])}}
     state["needs_attention"] = _priority_items(state)
     state["recommended_next"] = state["needs_attention"][0] if state["needs_attention"] else {"category": "day", "priority": "normal", "title": "Your day is clear", "detail": "No connected area currently needs immediate attention."}
     state["briefing_sections"] = _briefing_sections(state)

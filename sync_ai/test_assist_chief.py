@@ -61,3 +61,55 @@ class ChiefOfStaffTests(TestCase):
         cid=r.data["case_id"]
         self.client.force_authenticate(self.other)
         self.assertEqual(self.client.post(BASE+f"cases/{cid}/decision/",{"status":"WAITING"},format="json").status_code,403)
+
+    def test_legacy_brief_uses_saved_calendar_travel_and_never_calls_providers(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from personal_calendar.models import PersonalCalendarEvent, PersonalCalendarEventAudit
+        from user_accounts.models import CustomerSettings, AuditLog
+        self.client.force_authenticate(self.pilot)
+        CustomerSettings.objects.update_or_create(user=self.pilot,defaults={"finance_profile":{"sync_assistant":{
+            "timezone":"UTC","home_location":{"latitude":32.3,"longitude":-86.3,"label":"Fixture saved home"},
+            "live":{"enabled":True,"weather_enabled":True},
+        }}})
+        now=timezone.now()
+        with patch("sync_ai.assistant_daily_state.timezone.now",return_value=now):
+            event=PersonalCalendarEvent.objects.create(owner=self.pilot,title="Uncached travel fixture",start_at=now,latitude=32.4,longitude=-86.4)
+            cached=PersonalCalendarEvent.objects.create(owner=self.pilot,title="Recorded travel fixture",start_at=now,latitude=32.5,longitude=-86.5,metadata={"traffic_travel_minutes":17})
+            before=(PersonalCalendarEvent.objects.filter(owner=self.pilot).count(),PersonalCalendarEventAudit.objects.count(),AuditLog.objects.filter(actor=self.pilot).count())
+            with patch("sync_ai.assistant_daily_state.route_minutes") as routes,patch("sync_ai.assistant_daily_state.weather_for_location") as weather:
+                result=self.client.get(BASE+"brief/")
+                self.assertEqual(result.status_code,200,result.data)
+                context=result.data["executive_context"]
+                self.assertEqual(context["provider_scope"],"SAVED_RECORDS_ONLY")
+                self.assertEqual(context["weather"]["reason"],"SAVED_FORECAST_REFRESH_REQUIRED")
+                rows={row["id"]:row for row in context["calendar"]["events"]}
+                self.assertFalse(rows[event.pk]["travel"]["available"])
+                self.assertEqual(rows[event.pk]["travel"]["reason"],"SAVED_TRAVEL_TIME_REQUIRED")
+                self.assertEqual(rows[cached.pk]["travel"]["provider"],"EVENT_METADATA")
+                self.assertEqual(rows[cached.pk]["travel"]["minutes"],17)
+                routes.assert_not_called();weather.assert_not_called()
+            self.assertEqual(before,(PersonalCalendarEvent.objects.filter(owner=self.pilot).count(),PersonalCalendarEventAudit.objects.count(),AuditLog.objects.filter(actor=self.pilot).count()))
+
+    def test_read_only_profile_and_travel_context_do_not_create_settings(self):
+        from user_accounts.models import CustomerSettings
+        from sync_ai.assistant_daily_state import build_daily_state
+        CustomerSettings.objects.filter(user=self.pilot).delete()
+        with patch("sync_ai.assistant_daily_state.route_minutes") as routes,patch("sync_ai.assistant_daily_state.weather_for_location") as weather:
+            result=build_daily_state(self.pilot,allow_external_providers=False)
+            self.assertTrue(result["calendar"]["available"])
+            self.assertFalse(CustomerSettings.objects.filter(user=self.pilot).exists())
+            routes.assert_not_called();weather.assert_not_called()
+
+    def test_explicit_live_context_keeps_existing_route_adapter(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from personal_calendar.models import PersonalCalendarEvent
+        from sync_ai.assistant_daily_state import _calendar_state
+        now=timezone.now()
+        PersonalCalendarEvent.objects.create(owner=self.pilot,title="Travel fixture",start_at=now,latitude=32.4,longitude=-86.4)
+        profile={"home_location":{"latitude":32.3,"longitude":-86.3,"label":"Fixture"},"live":{}}
+        with patch("sync_ai.assistant_daily_state.route_minutes",return_value={"available":True,"minutes":12,"provider":"fixture"}) as routes:
+            result=_calendar_state(self.pilot,profile,now,True,allow_external_providers=True)
+            self.assertEqual(result["events"][0]["travel"]["minutes"],12)
+            routes.assert_called_once()
