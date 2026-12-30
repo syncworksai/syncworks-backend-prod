@@ -9,9 +9,11 @@ from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from user_accounts.models import Ticket
+from user_accounts.services.customer_request_lifecycle_kpis import owner_lifecycle_snapshot
 from user_accounts.viewsets.ticket_conversations import _business_context
 
 
@@ -207,6 +209,19 @@ def _dataset(qs, today: date):
 
 class BusinessKpiViewSet(viewsets.ViewSet):
     permission_classes = [IsAuthenticated]
+
+    @action(detail=False, methods=["get"], url_path="recorded-lifecycle")
+    def recorded_lifecycle(self, request):
+        business, _, _ = _business_context(request)
+        if business.owner_id != request.user.id:
+            raise PermissionDenied("Only this business owner may view recorded lifecycle KPIs.")
+        try:
+            days = int(request.query_params.get("days", 30))
+        except (TypeError, ValueError):
+            raise ValidationError({"days": "Choose 7, 30 or 90 days."})
+        if days not in (7, 30, 90):
+            raise ValidationError({"days": "Choose 7, 30 or 90 days."})
+        return Response(owner_lifecycle_snapshot(business, days=days))
 
     @action(detail=False, methods=["get"], url_path="summary")
     def summary(self, request):
