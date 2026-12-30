@@ -10,6 +10,7 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
+from user_accounts.services.legacy_cash_fee_hold import require_legacy_cash_fee_clearance
 from user_accounts.models import Business, CashFeeInvoice, Ticket
 
 
@@ -70,6 +71,7 @@ def generate_monthly_cash_fee_invoices(
       - cash_confirmed_at date within [period_start..period_end]
       - sum(total_amount_cents) > 0
     """
+    require_legacy_cash_fee_clearance()
     if period_start is None or period_end is None:
         period_start, period_end, ym = month_range_for_previous_month()
     else:
@@ -162,6 +164,7 @@ def mark_overdue_cash_fee_invoices(today: Optional[date] = None) -> int:
     Marks OPEN invoices as OVERDUE if due_date has passed.
     Returns number updated.
     """
+    require_legacy_cash_fee_clearance()
     today = today or timezone.localdate()
     qs = CashFeeInvoice.objects.filter(
         status=CashFeeInvoice.Status.OPEN,

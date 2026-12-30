@@ -6,6 +6,7 @@ from rest_framework.test import APIClient
 
 from user_accounts.models import Business, Invoice, Ticket, User
 from user_accounts.services.cash_fee_billing import generate_monthly_cash_fee_invoices
+from user_accounts.services.legacy_cash_fee_hold import LegacyCashFeeHold
 
 
 class TestPlatformFeeInvoiceBehavior(TestCase):
@@ -59,6 +60,8 @@ class TestPlatformFeeWebhookAndCashFeeFlow(TestCase):
                 "object": {
                     "id": "cs_test_123",
                     "payment_status": "paid",
+                    "currency": "usd",
+                    "amount_total": 12000,
                     "payment_intent": "pi_test_123",
                     "metadata": {"invoice_id": str(inv.id)},
                 }
@@ -78,7 +81,7 @@ class TestPlatformFeeWebhookAndCashFeeFlow(TestCase):
         self.assertTrue(inv.platform_fee_collected)
         self.assertEqual(inv.stripe_payment_intent_id, "pi_test_123")
 
-    def test_cash_fee_summary_captures_cash_payment_and_rounds_half_up(self):
+    def test_legacy_cash_fee_summary_does_not_create_unverified_bill(self):
         owner = User.objects.create_user(username="owner-fee@test.com", email="owner-fee@test.com", password="Password123!")
         customer = User.objects.create_user(
             username="customer-fee@test.com",
@@ -97,12 +100,8 @@ class TestPlatformFeeWebhookAndCashFeeFlow(TestCase):
             status=Ticket.Status.PAID,
         )
 
-        res = generate_monthly_cash_fee_invoices(
-            period_start=today,
-            period_end=today,
-            fee_bps=100,
-            due_days=7,
-        )
-        self.assertEqual(res.invoices_created, 1)
-        inv = biz.cash_fee_invoices.get(period_start=today, period_end=today)
-        self.assertEqual(inv.amount_cents, 1)
+        with self.assertRaises(LegacyCashFeeHold):
+            generate_monthly_cash_fee_invoices(
+                period_start=today, period_end=today, fee_bps=100, due_days=7,
+            )
+        self.assertFalse(biz.cash_fee_invoices.exists())
