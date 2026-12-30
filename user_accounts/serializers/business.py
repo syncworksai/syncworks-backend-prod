@@ -6,6 +6,7 @@ from rest_framework import serializers
 
 from user_accounts.models import ServiceCategory
 from user_accounts.models.business import Business, BusinessMember, BusinessCategory
+from user_accounts.services.zip_territory import is_territory_rule, territory_rules
 
 
 MAX_LOGO_UPLOAD_MB = 5
@@ -227,7 +228,7 @@ class BusinessSerializer(serializers.ModelSerializer):
             return []
         if not isinstance(value, list):
             raise serializers.ValidationError("service_areas must be a list.")
-        if len(value) > 100:
+        if sum(not is_territory_rule(rule) for rule in value) > 100 or len(value) > 101:
             raise serializers.ValidationError("A business may store up to 100 service areas.")
 
         allowed_types = {"ZIP", "CITY", "COUNTY", "STATE", "REGION", "NATIONWIDE"}
@@ -237,6 +238,14 @@ class BusinessSerializer(serializers.ModelSerializer):
         for index, raw in enumerate(value):
             if not isinstance(raw, dict):
                 raise serializers.ValidationError(f"service_areas[{index}] must be an object.")
+
+            if is_territory_rule(raw):
+                # Dedicated owner endpoint is the only writer. Legacy forms may
+                # roundtrip the unchanged read-only reserved rule.
+                existing = territory_rules(getattr(self.instance, 'service_areas', None))
+                if raw not in existing:
+                    raise serializers.ValidationError('Edit explicit ZIP territory using the dedicated territory setting.')
+                continue
 
             area_type = str(raw.get("area_type") or "ZIP").strip().upper()
             project_scope = str(raw.get("project_scope") or "BOTH").strip().upper()
@@ -325,6 +334,10 @@ class BusinessSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         services = validated_data.pop("services_offered", None)
+        if 'service_areas' in validated_data:
+            # The routed view locks and refreshes instance before save. Preserve
+            # its current reserved rule even when an older client omits it.
+            validated_data['service_areas'] += territory_rules(instance.service_areas)
         instance = super().update(instance, validated_data)
 
         if services is not None:
