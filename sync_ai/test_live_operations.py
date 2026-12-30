@@ -38,14 +38,18 @@ class LiveOperationsTests(APITestCase):
 
     @patch("sync_ai.live_operations_views.weather_for_address", return_value={"available": True, "condition": "Clear", "scheduled": {"precip_probability": 5}})
     @patch("sync_ai.live_operations_views.live_travel", return_value={"minutes": 12, "miles": 5.0, "basis": "google_live_traffic", "traffic_delay_minutes": 2})
-    def test_employee_live_day_contains_travel_weather_and_clock(self, travel, weather):
+    def test_employee_live_day_contains_manual_unknown_route_and_clock_without_provider_calls(self, travel, weather):
         ticket = self.make_job()
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.tech_token.key}", HTTP_X_BUSINESS_ID=str(self.business.id))
         response = self.client.get("/api/v1/sync-ai/employee/live-day/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data["jobs"][0]["ticket_id"], ticket.id)
-        self.assertEqual(response.data["jobs"][0]["travel"]["basis"], "google_live_traffic")
-        self.assertEqual(response.data["jobs"][0]["weather"]["condition"], "Clear")
+        self.assertEqual(response.data["jobs"][0]["travel"]["basis"], "manual_only")
+        self.assertIsNone(response.data["jobs"][0]["travel"]["minutes"])
+        self.assertFalse(response.data["jobs"][0]["weather"]["available"])
+        self.assertIsNone(response.data["summary"]["traffic_delay_minutes"])
+        travel.assert_not_called()
+        weather.assert_not_called()
         self.assertFalse(response.data["jobs"][0]["clock"]["running"])
 
     def test_job_clock_start_and_finish_persist(self):
@@ -71,11 +75,15 @@ class LiveOperationsTests(APITestCase):
 
     @patch("sync_ai.live_operations_views.weather_for_address", return_value={"available": True, "condition": "Rain", "scheduled": {"precip_probability": 80}})
     @patch("sync_ai.live_operations_views.live_travel", return_value={"minutes": 28, "miles": 8.0, "basis": "google_live_traffic", "traffic_delay_minutes": 12})
-    def test_owner_live_ops_receives_traffic_and_weather_recommendations(self, travel, weather):
+    def test_owner_live_ops_does_not_fabricate_route_or_weather_recommendations(self, travel, weather):
         self.make_job()
         self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.owner_token.key}", HTTP_X_BUSINESS_ID=str(self.business.id))
         response = self.client.get("/api/v1/sync-ai/business/live-operations/")
         self.assertEqual(response.status_code, 200)
         types = {row["type"] for row in response.data["recommendations"]}
-        self.assertIn("TRAFFIC", types)
-        self.assertIn("WEATHER", types)
+        self.assertNotIn("TRAFFIC", types)
+        self.assertNotIn("WEATHER", types)
+        self.assertIsNone(response.data["summary"]["traffic_delay_minutes"])
+        self.assertIsNone(response.data["summary"]["route_conflicts"])
+        travel.assert_not_called()
+        weather.assert_not_called()
