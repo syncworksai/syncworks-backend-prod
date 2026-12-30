@@ -40,3 +40,22 @@ class FeePolicyQuoteTests(SimpleTestCase):
                 approved_platform_fee_cents(amount, transaction_kind="standard")
         with self.assertRaises(ValueError):
             approved_platform_fee_cents(10000, transaction_kind="unknown")
+
+
+    def test_pilot_fee_preview_1_percent_with_50_dollar_cap(self):
+        from user_accounts.services.marketplace_payment_policy import pilot_platform_fee_preview_cents
+        for amount, expected in [
+            (0, 0), (1, 0), (49, 0), (50, 1), (1050, 11),
+            (10000, 100), (25000, 250), (199950, 2000),
+            (200000, 2000), (499949, 4999), (499950, 5000),
+            (500000, 5000), (600000, 5000), (1000000, 5000),
+        ]:
+            with self.subTest(amount=amount):
+                self.assertEqual(pilot_platform_fee_preview_cents(amount), expected)
+
+    def test_pilot_fee_preview_rejects_invalid_principal(self):
+        from user_accounts.services.marketplace_payment_policy import pilot_platform_fee_preview_cents
+        for amount in (-1, True, "100", 1.5, None):
+            with self.subTest(amount=amount):
+                with self.assertRaises(ValueError):
+                    pilot_platform_fee_preview_cents(amount)

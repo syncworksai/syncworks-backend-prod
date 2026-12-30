@@ -1,6 +1,6 @@
 # Business onboarding and marketplace payment release gate
 
-Updated 2026-10-29. This is an engineering audit and implementation plan, not a legal opinion or an authorization to charge customers.
+Updated 2026-12-30 (review-only pilot fee preview; original release audit 2026-10-29). This is an engineering audit and implementation plan, not a legal opinion or an authorization to charge customers.
 
 ## Onboarding foundation
 
@@ -16,7 +16,22 @@ A pilot is *not* complete solely because a prospect received an invitation or re
 
 Current `ServiceRequestViewSet.create` supports direct `target_business` and general marketplace mode, but complete eligibility and appointment confirmation testing is still required.
 
-## Proposed 1% fee (NOT live)
+## Latest pilot fee preview (NOT live)
+
+The founder's Dec 29 direction is 1% of an eligible transaction, capped at $50
+per transaction; processor costs are separate and should not be absorbed by
+SyncWorks. For pre-tax eligible USD principal **S**, the review-only
+`pilot_platform_fee_preview_cents` helper calculates
+`min($50, round_half_up(S * 0.01, cents))`. Example principal/fee pairs:
+$100/$1, $2,500/$25, $5,000/$50, $6,000/$50. The earlier $20-cap/$0.50
+minimum preview and uncapped customer-payer quote below are historical
+comparisons only. The new preview assumes **no minimum** only for illustration
+until the minimum and who pays the service fee are confirmed. It is not an
+invoice calculation, card surcharge, processor quote, or a settlement receipt.
+Do not wire it into checkout, legacy cash fee billing, or financial reporting
+without an explicit approved policy and provider reconciliation.
+
+## Historical proposed 1% fee (NOT live)
 
 For approved job subtotal **S**, quote a uniform SyncWorks platform-service fee `F = round_half_up(S * 0.01, cents)`.
 The customer sees **S + F + applicable taxes / separately approved provider charges** before payment. This is not a card processing surcharge and must not be presented as one.
@@ -46,7 +61,7 @@ The pricing helper `user_accounts.services.marketplace_payment_policy.proposed_m
 ## Confirmed code gaps, 2026-10-29
 
 - `user_accounts.viewsets.invoice_checkout.CreateInvoiceCheckoutSessionAPIView` creates a platform Checkout Session **without** `transfer_data.destination` or `application_fee_amount`. Do not claim the current checkout pays providers and collects the proposed 1%.
-- `Invoice` records `platform_fee_amount` and marks it collected for card payments; that field is **not reliable evidence of an actual Connect application-fee settlement**.
+- `Invoice` records an uncapped `platform_fee_amount` and marks it collected for card payments; that field is **not reliable evidence of an actual Connect application-fee settlement**. The new review-only cap does not change this runtime calculation or legacy cash fee billing.
 - Existing cash fee invoicing currently charges the business monthly for cash transactions; this does not match the new customer-paid concept and must be replaced or explicitly segmented before rollout.
 - Direct provider routing is present but needs validated service/ZIP eligibility, truthful availability and an explicit provider accept step before a booking is confirmed.
 - Refund, disputes, invoice adjustments, platform-fee reversals, customer-vs-business legal merchant responsibility, tax and Stripe economics need end-to-end reconciliation.
