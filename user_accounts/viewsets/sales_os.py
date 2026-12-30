@@ -364,7 +364,8 @@ class ProspectViewSet(viewsets.ModelViewSet):
                 "stage_name": item.stage.name if item.stage_id and item.stage.pipeline_id == item.pipeline_id else "",
                 "notes": str(item.notes or "")[:2000],
             })
-        return Response({"business_id": business_id, "counts": counts, "rows": rows})
+        from user_accounts.services.business_leads import held_marketplace_review
+        return Response({"business_id": business_id, "counts": counts, "rows": rows, "marketplace_review": held_marketplace_review(business_id)})
 
     def perform_create(self, serializer):
         instance = serializer.save(created_by=self.request.user)
