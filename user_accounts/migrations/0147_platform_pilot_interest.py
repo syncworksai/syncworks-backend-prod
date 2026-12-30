@@ -1,4 +1,6 @@
+import uuid
 from django.db import migrations, models
+from django.db.models import Q
 
 
 class Migration(migrations.Migration):
@@ -9,6 +11,7 @@ class Migration(migrations.Migration):
             fields=[
                 ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
                 ("email", models.EmailField(max_length=254)),
+                ("email_key", models.CharField(db_index=True, max_length=64)),
                 ("intent", models.CharField(choices=[("HOUSEHOLD", "Household"), ("BUSINESS", "Business")], max_length=12)),
                 ("name", models.CharField(blank=True, default="", max_length=100)),
                 ("company", models.CharField(blank=True, default="", max_length=120)),
@@ -57,4 +60,33 @@ class Migration(migrations.Migration):
                 ("created_at", models.DateTimeField(auto_now_add=True, db_index=True)),
             ],
         ),
+        migrations.CreateModel(
+            name="PilotPrivacyChallenge",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
+                ("challenge_id", models.UUIDField(default=uuid.uuid4, editable=False, unique=True)),
+                ("email_key", models.CharField(db_index=True, max_length=64)),
+                ("action", models.CharField(max_length=24)),
+                ("code_key", models.CharField(max_length=64)),
+                ("created_at", models.DateTimeField(auto_now_add=True, db_index=True)),
+                ("expires_at", models.DateTimeField(db_index=True)),
+                ("delivery_accepted_at", models.DateTimeField(blank=True, null=True)),
+                ("consumed_at", models.DateTimeField(blank=True, null=True)),
+                ("attempt_count", models.PositiveSmallIntegerField(default=0)),
+            ],
+        ),
+        migrations.CreateModel(
+            name="PilotPrivacyRequest",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
+                ("request_id", models.UUIDField(default=uuid.uuid4, editable=False, unique=True)),
+                ("email_key", models.CharField(blank=True, db_index=True, default="", max_length=64)),
+                ("action", models.CharField(max_length=24)),
+                ("status", models.CharField(db_index=True, default="PENDING", max_length=16)),
+                ("verified_at", models.DateTimeField(auto_now_add=True, db_index=True)),
+                ("handled_at", models.DateTimeField(blank=True, db_index=True, null=True)),
+            ],
+            options={"ordering": ["verified_at", "pk"]},
+        ),
+        migrations.AddConstraint(model_name="pilotprivacyrequest", constraint=models.UniqueConstraint(fields=("email_key","action"), condition=Q(status="PENDING"), name="unique_pending_pilot_privacy_scope")),
     ]
