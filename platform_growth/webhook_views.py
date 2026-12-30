@@ -115,7 +115,7 @@ class MetaWebhookEventAPIView(BaseMetaWebhookEventAPIView):
             with transaction.atomic():
                 connections = list(GrowthChannelConnection.objects.select_for_update().filter(
                     external_account_id=entry_id,
-                    provider=GrowthChannelConnection.Provider.META,
+                    provider__in=(GrowthChannelConnection.Provider.META, GrowthChannelConnection.Provider.INSTAGRAM),
                     status=GrowthChannelConnection.Status.CONNECTED,
                     created_by__is_active=True,
                 ).order_by("id")[:2])
