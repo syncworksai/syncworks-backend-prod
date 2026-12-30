@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import uuid
 
 from django.conf import settings
 from django.db import models
@@ -418,3 +419,14 @@ class PlatformAutomationExecution(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+# Dedicated founder business mailbox. Never expose it through generic Growth,
+# calendar, assistant, PM serializers or admin.
+class FounderBusinessMailbox(models.Model):
+    owner = models.OneToOneField(settings.AUTH_USER_MODEL,on_delete=models.CASCADE,related_name="+")
+    revision = models.UUIDField(default=uuid.uuid4)
+    pending_verifier = models.TextField(blank=True,default="")
+    pending_until = models.DateTimeField(null=True,blank=True)
+    encrypted_credentials = models.TextField(blank=True,default="")
+    verified_at = models.DateTimeField(null=True,blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
