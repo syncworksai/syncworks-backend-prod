@@ -148,4 +148,4 @@ if ProspectEmailLog is not None:
 if SalesCalendarEvent is not None:
     __all__.append("SalesCalendarEvent")
 
-from .platform_pilot_interest import PilotInterest, PilotInterestRateBucket
+from .platform_pilot_interest import PilotInterest, PilotInterestRateBucket, PilotInterestSuppression, PilotInterestPrivacyReceipt
