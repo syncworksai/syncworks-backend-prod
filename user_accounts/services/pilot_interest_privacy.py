@@ -15,6 +15,7 @@ from django.utils import timezone
 from sync_ai.founder_access import founder_authorized, get_verified_founder
 from user_accounts.models.platform_pilot_interest import (
     PilotInterest, PilotInterestSuppression, PilotInterestRateBucket, PilotInterestPrivacyReceipt,
+    PilotPrivacyChallenge, PilotPrivacyRequest,
 )
 
 PILOT_TTL = timedelta(days=90)
@@ -70,8 +71,10 @@ def suppressed_scopes(email, at):
     )
 
 
-def suppress(email, *, pilot, marketing, at):
-    row, _ = PilotInterestSuppression.objects.get_or_create(email_key=email_key(email))
+def suppress_digest(digest, *, pilot, marketing, at):
+    if not digest or len(digest) != 64:
+        raise PrivacyUnavailable("Invalid suppression key.")
+    row, _ = PilotInterestSuppression.objects.get_or_create(email_key=digest)
     until = at + SUPPRESSION_TTL
     if pilot:
         row.pilot_until = max(filter(None, (row.pilot_until, until)))
@@ -108,9 +111,36 @@ def end_marketing(row, at, *, withdrawal):
         row.marketing_withdrawn_at = at
 
 
+def apply_verified_scope(digest, matching, action, at):
+    """Locked founder-reviewed scope; matching rows have already been identified."""
+    if action not in ("WITHDRAW_PILOT", "WITHDRAW_MARKETING", "ERASE"):
+        raise PrivacyUnavailable("Unsupported privacy action.")
+    count = len(matching)
+    pilot = action in ("WITHDRAW_PILOT", "ERASE")
+    marketing = action in ("WITHDRAW_MARKETING", "ERASE")
+    suppress_digest(digest, pilot=pilot, marketing=marketing, at=at)
+    for row in matching:
+        if action == "ERASE":
+            row.delete()
+            continue
+        if pilot:
+            end_pilot(row, at, withdrawal=True)
+        if marketing:
+            end_marketing(row, at, withdrawal=True)
+        state = contact_state(row, at)
+        if not state["pilot_contact_active"] and not state["marketing_contact_active"]:
+            row.delete()
+        else:
+            row.save()
+    receipt = PilotInterestPrivacyReceipt.objects.create(action=action, affected=count)
+    return {"receipt_id": receipt.pk, "affected": count, "action": action}
+
+
 def apply_verified_privacy_request(pk, email, action, actor):
-    """Founder attests they verified requester identity; never an inferred verification."""
+    """Founder attests they verified requester identity; never inferred verification."""
     privacy_key()
+    if not founder_authorized(actor):
+        raise PrivacyUnavailable("Verified founder unavailable.")
     now = timezone.now()
     with transaction.atomic():
         founder = locked_founder()
@@ -123,25 +153,7 @@ def apply_verified_privacy_request(pk, email, action, actor):
         if not target:
             return None
         matching = list(PilotInterest.objects.select_for_update().filter(email=target.email))
-        count = len(matching)
-        pilot = action in ("WITHDRAW_PILOT", "ERASE")
-        marketing = action in ("WITHDRAW_MARKETING", "ERASE")
-        suppress(target.email, pilot=pilot, marketing=marketing, at=now)
-        for row in matching:
-            if action == "ERASE":
-                row.delete()
-                continue
-            if pilot:
-                end_pilot(row, now, withdrawal=True)
-            if marketing:
-                end_marketing(row, now, withdrawal=True)
-            state = contact_state(row, now)
-            if not state["pilot_contact_active"] and not state["marketing_contact_active"]:
-                row.delete()
-            else:
-                row.save()
-        receipt = PilotInterestPrivacyReceipt.objects.create(action=action, affected=count)
-        return {"receipt_id": receipt.pk, "affected": count, "action": action}
+        return apply_verified_scope(email_key(target.email), matching, action, now)
 
 
 def purge_old_buckets(at, *, limit=100):
@@ -170,8 +182,11 @@ def retention_sweep(*, apply=False, at=None, limit=500):
     ).order_by("pk")
     expired_buckets = PilotInterestRateBucket.objects.filter(started_at__lt=at - BUCKET_TTL).order_by("pk")
     expired_receipts = PilotInterestPrivacyReceipt.objects.filter(created_at__lt=at - RECEIPT_TTL).order_by("pk")
+    expired_challenges = PilotPrivacyChallenge.objects.filter(created_at__lt=at - BUCKET_TTL).order_by("pk")
+    expired_request_receipts = PilotPrivacyRequest.objects.filter(status="HANDLED", handled_at__lt=at-RECEIPT_TTL).order_by("pk")
+    pending_review = PilotPrivacyRequest.objects.filter(status="PENDING", verified_at__lt=at-timedelta(days=7)).count()
     if not apply:
-        return {"dry_run": True, "due_contacts": due.count(), "expired_suppressions": expired_suppression.count(), "expired_buckets": expired_buckets.count(), "expired_receipts": expired_receipts.count()}
+        return {"dry_run": True, "due_contacts": due.count(), "expired_suppressions": expired_suppression.count(), "expired_buckets": expired_buckets.count(), "expired_receipts": expired_receipts.count(), "expired_challenges": expired_challenges.count(), "expired_request_receipts": expired_request_receipts.count(), "pending_review_over_7_days": pending_review}
     if not retention_ready():
         raise PrivacyUnavailable("Retention application not enabled.")
     result = {"dry_run": False, "erased": 0, "reduced": 0}
@@ -189,9 +204,10 @@ def retention_sweep(*, apply=False, at=None, limit=500):
                 end_marketing(row, at, withdrawal=False)
             row.save()
             result["reduced"] += 1
-        for name, qs in (("expired_suppressions", expired_suppression), ("expired_buckets", expired_buckets), ("expired_receipts", expired_receipts)):
+        for name, qs in (("expired_suppressions", expired_suppression), ("expired_buckets", expired_buckets), ("expired_receipts", expired_receipts), ("expired_challenges", expired_challenges), ("expired_request_receipts", expired_request_receipts)):
             ids = list(qs.values_list("pk", flat=True)[:limit])
             qs.filter(pk__in=ids).delete()
             result[name] = len(ids)
+        result["pending_review_over_7_days"] = pending_review
         PilotInterestPrivacyReceipt.objects.create(action="RETENTION", affected=result["erased"] + result["reduced"])
     return result
