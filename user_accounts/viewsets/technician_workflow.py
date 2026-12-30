@@ -5,12 +5,10 @@ rows addressed to business dispatch managers, with an explicit approval step.
 """
 from __future__ import annotations
 
-import logging
 from datetime import timedelta
 
-from django.conf import settings
-from django.core.mail import send_mail
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.permissions import IsAuthenticated
@@ -21,7 +19,6 @@ from user_accounts.models import BusinessMember, Notification, Ticket, TicketOpe
 from user_accounts.services import customer_request_lifecycle as lifecycle
 from technician_time.models import TechnicianJobEvent
 
-logger = logging.getLogger(__name__)
 STATUS_TIMESTAMPS = {
     "SCHEDULED": "scheduled_at", "EN_ROUTE": "en_route_at",
     "ON_SITE": "on_site_at", "IN_PROGRESS": "started_at",
@@ -107,39 +104,6 @@ def _sync_tech_calendar(ticket, prior_user_id=None):
     )
 
 
-def _travel_arrival_text(ticket):
-    """Conservative travel notice from configured route origin, never fake live GPS."""
-    if not ticket.assigned_member_id or not ticket.service_address:
-        return ""
-    from user_accounts.models import WorkforceProfile
-    member = BusinessMember.objects.filter(
-        business_id=ticket.assigned_business_id,user_id=ticket.assigned_member_id,
-        is_active=True
-    ).first()
-    profile = WorkforceProfile.objects.filter(member=member).first() if member else None
-    origin = (profile.route_start_address or "").strip() if profile else ""
-    if not origin:
-        return ""
-    try:
-        from sync_ai.live_operations_views import live_travel
-        result = live_travel(origin,ticket.service_address)
-        if result.get("basis") == "same_or_missing_location":
-            return ""
-        raw = result.get("minutes")
-        if raw is None or float(raw) <= 0:
-            return ""
-        from math import ceil
-        estimated = int(ceil(float(raw)/10.0)*10)
-        arrival = timezone.localtime(timezone.now()+timedelta(minutes=estimated))
-        source = "traffic-aware" if result.get("basis") == "google_live_traffic" else "route-estimated"
-        return (f" Approximate arrival is {estimated} minutes from the configured "
-                f"technician route origin (around {arrival.strftime('%I:%M %p')}). "
-                f"This is a {source} estimate, not a live GPS location; traffic and prior stops may change it.")
-    except Exception:
-        logger.exception("Travel ETA unavailable for ticket=%s",ticket.pk)
-        return ""
-
-
 def _customer_update(ticket, actor, description):
     customer = getattr(ticket, "business_customer", None)
     email = (getattr(customer, "email", "") or "").strip()
@@ -171,18 +135,8 @@ def _customer_update(ticket, actor, description):
                   "business_id":ticket.assigned_business_id,
                   "target_path":f"/customer/tickets/{ticket.pk}" if linked else "/customer"},
         )
-    if not email or "@" not in email:
-        return
-    subject = f"SyncWorks service update — ticket #{ticket.pk}"
-    body = f"Your service request ({ticket.work_title or 'Service request'}) has been updated.\n\n{description}\n\nPlease contact the service business for questions."
-    def deliver():
-        try:
-            sent = send_mail(subject, body, getattr(settings, "DEFAULT_FROM_EMAIL", None), [email], fail_silently=False)
-            if not sent:
-                logger.warning("Ticket status email not delivered, ticket=%s", ticket.pk)
-        except Exception:
-            logger.exception("Ticket status email failed, ticket=%s", ticket.pk)
-    transaction.on_commit(deliver)
+    # Email remains disabled until a verified ticket-specific opt-in and
+    # delivery path exist. Never send merely because a contact has an email.
 
 
 class TechnicianTicketActionView(APIView):
@@ -241,7 +195,7 @@ class TechnicianTicketActionView(APIView):
                 ops.expected_finish_at = ops.scheduled_end + timedelta(minutes=minutes)
             ops.save(update_fields=["expected_finish_at","updated_at"])
             _notify_dispatch(business,request.user,ticket,f"Job #{ticket.pk} delayed {minutes}m: {reason}")
-            _customer_update(ticket,request.user,f"Technician delayed approximately {minutes} minutes. {reason}")
+            _customer_update(ticket,request.user,f"Technician reported an approximate delay of {minutes} minutes.")
             return Response({"ticket_id":ticket.pk,"status":ticket.status,"delay_minutes":minutes})
         if action not in DISPATCH_STATUSES or (not dispatch and action not in FIELD_STATUSES):
             return Response({"detail":"This status requires dispatch permission."}, status=403)
@@ -297,9 +251,9 @@ class TechnicianTicketActionView(APIView):
         _notify_dispatch(business, request.user, ticket,
             f"Job #{ticket.pk}: {before} → {action}." + (f" {reason}" if reason else ""))
         _sync_tech_calendar(ticket)
-        eta_note = _travel_arrival_text(ticket) if action == "EN_ROUTE" else ""
-        _customer_update(ticket, request.user, f"Status: {action.replace('_',' ').title()}" + (f". {reason}" if reason and action not in {"CANCELLED"} else "") + eta_note)
-        return Response({"ticket_id":ticket.pk,"status":ticket.status,"assigned_member_id":ticket.assigned_member_id, "arrival_estimate":eta_note.strip() if action=="EN_ROUTE" else None})
+        # Internal technician notes and unverified travel estimates are not customer updates.
+        _customer_update(ticket, request.user, f"Status: {action.replace('_',' ').title()}")
+        return Response({"ticket_id":ticket.pk,"status":ticket.status,"assigned_member_id":ticket.assigned_member_id, "arrival_estimate":None})
 
 
 class TechnicianPickupView(APIView):
@@ -407,17 +361,28 @@ class TechnicianPickupDecisionView(APIView):
 
 
 class TechnicianTeamBoardView(APIView):
-    """Team visibility for members without granting dispatch write permission."""
+    """Assigned work for technicians; full queue reserved for authorized dispatch."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         business, member = _context(request)
         if not business or not member:
             return Response({"detail":"Active employee membership required."},status=403)
+        can_dispatch = _dispatcher(request.user,business,member)
         qs = Ticket.objects.filter(assigned_business=business).exclude(
             status__in=["CLOSED","CANCELLED","PAID","INVOICED"]
-        ).select_related("operations_profile").order_by("id")[:300]
+        ).select_related("operations_profile")
         people = BusinessMember.objects.filter(business=business,is_active=True).select_related("user")
+        if not can_dispatch:
+            # Keep today's and currently active/unscheduled work accessible;
+            # never disclose another employee's tickets or backlog.
+            qs = qs.filter(assigned_member=request.user).filter(
+                Q(operations_profile__scheduled_start__date=timezone.localdate()) |
+                Q(operations_profile__scheduled_start__isnull=True) |
+                Q(status__in=["EN_ROUTE","ON_SITE","IN_PROGRESS","NEEDS_QUOTE"])
+            )
+            people = people.filter(user=request.user)
+        qs = qs.order_by("id")[:300]
         jobs_by_user = {}
         unassigned = []
         from technician_time.models import TechnicianJobEvent
@@ -429,6 +394,7 @@ class TechnicianTeamBoardView(APIView):
             row = {
                 "ticket_id":ticket.id,"title":ticket.work_title or "Service request",
                 "status":ticket.status,
+                "address":ticket.service_address if ticket.assigned_member_id==request.user.id else None,
                 "scheduled_start":ops.scheduled_start.isoformat() if ops and ops.scheduled_start else None,
                 "scheduled_end":ops.scheduled_end.isoformat() if ops and ops.scheduled_end else None,
                 "required_skills":ops.required_skills if ops else [],
