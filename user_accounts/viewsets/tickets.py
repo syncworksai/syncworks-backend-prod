@@ -46,6 +46,7 @@ from user_accounts.serializers.tickets import (
 )
 
 from user_accounts.services.permissions import get_active_membership
+from user_accounts.services.advance_ride import protected_ride_category
 from user_accounts.permissions import TicketParticipantRequired
 
 from user_accounts.services.tickets import (
@@ -540,6 +541,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         return qs.none()
 
     def perform_create(self, serializer):
+        if protected_ride_category(serializer.validated_data.get("category")):
+            raise PermissionDenied("Passenger ride requests require the dedicated advance ride flow.")
         if serializer.validated_data.get("is_marketplace"):
             raise PermissionDenied("Create Marketplace opportunities through a service request.")
         serializer.save(customer=self.request.user)
@@ -547,6 +550,10 @@ class TicketViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         ticket = serializer.instance
         intake = _ticket_intake(ticket)
+        if protected_ride_category(serializer.validated_data.get("category")):
+            raise PermissionDenied("Passenger ride requests require the dedicated advance ride flow.")
+        if protected_ride_category(ticket.category) and set(serializer.validated_data) & {"category","assigned_business","is_marketplace","status","service_request","service_zip","service_address"}:
+            raise PermissionDenied("Passenger ride routing is not available through generic ticket edits.")
         guarded = ticket.is_marketplace or intake.get("concierge_verified_leaf") or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists()
         if guarded and set(serializer.validated_data) & {"assigned_business", "assigned_member", "category", "service_request", "service_zip", "service_address", "is_marketplace", "status"}:
             raise PermissionDenied("Use the explicit ticket routing and workflow actions.")
@@ -699,6 +706,8 @@ class TicketViewSet(viewsets.ModelViewSet):
     def assign_sbo(self, request, pk=None):
         visible = self.get_object()
         ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        if protected_ride_category(ticket.category):
+            return Response({"detail":"Passenger ride requests require the dedicated advance ride flow."},status=409)
         if not (
             role_is(request.user, "CUSTOMER")
             or getattr(request.user, "is_superuser", False)
@@ -1381,6 +1390,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         visible = self.get_object()
         # Lock the base row, not the nullable joins of the visibility queryset.
         ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        if protected_ride_category(ticket.category) and (ticket.service_request_id or ticket.is_marketplace):
+            return Response({"detail":"Passenger ride requests require the dedicated advance ride flow."},status=409)
         u = request.user
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot accept tickets."}, status=403)
