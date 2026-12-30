@@ -1,5 +1,6 @@
 from datetime import timedelta
 from io import StringIO
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -23,6 +24,9 @@ class PilotInterestTests(TestCase):
         self.pin.enable()
         self.addCleanup(self.pin.disable)
         self.client = APIClient()
+        preview_channel=patch("user_accounts.views.pilot_interest.request_channel_ready",return_value=True)
+        preview_channel.start()
+        self.addCleanup(preview_channel.stop)
 
     def payload(self, **changes):
         return {"email": "fictional@example.invalid", "intent": "HOUSEHOLD", "source": "facebook",
@@ -212,3 +216,8 @@ class PilotInterestTests(TestCase):
         self.assertEqual(self.submit().status_code,202)
         self.assertFalse(PilotInterestRateBucket.objects.filter(key="old-bucket").exists())
         self.assertTrue(PilotInterestRateBucket.objects.filter(key="new-bucket").exists())
+
+    def test_secure_privacy_channel_must_be_ready_before_public_intake(self):
+        with patch("user_accounts.views.pilot_interest.request_channel_ready",return_value=False):
+            self.assertEqual(self.submit().status_code,503)
+        self.assertFalse(PilotInterest.objects.exists())
