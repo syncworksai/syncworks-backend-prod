@@ -1,6 +1,6 @@
 # Pilot interest privacy gate (draft; no activation)
 
-This candidate applies only to the explicit pilot interest records. It never sends email or messages, grants accounts, changes other CRM records, or activates provider integrations.
+This candidate applies only to the explicit pilot interest records. The default-off draft sends no email or messages. The separately approved and enabled verification path would send only a user-requested one-time transactional code; no marketing, invitations, grants, other CRM changes or provider activation.
 
 ## Founder-approved pilot/marketing periods; operational setup still pending
 - Pilot contact consent lasts 90 days from submission, earlier on manual closure or verified withdrawal. Optional marketing is a separate consent lasting 365 days, and does not extend pilot contact.
@@ -14,7 +14,7 @@ This candidate applies only to the explicit pilot interest records. It never sen
 ## Gate before release or public linking
 1. Jacob approved 90-day pilot contact and up to one-year separately opted-in marketing. Approve exact revised v3 secure-link wording and approve the independently verified transactional sender, no-account alternate request/access response procedure, and pending-request oversight. Do not expose the business mailbox on public surfaces.
 2. Set an independent, stable, secret suppression key (32 or more characters, server-side only, **never** in logs or clients). Do not rotate it without a reviewed migration/expiry strategy; lost/rotated keys otherwise cannot match old suppression hashes. No key/config changes are performed by this PR.
-3. Verify actual Render proxy topology and peer throttling behavior with fictional or isolated traffic. No public probing/real lead writes. Separate dashboard access needs verified pinned founder.
+3. Verify actual Render proxy topology and peer throttling behavior with fictional or isolated traffic. Identical generic HTTP responses do not alone eliminate timing-based inference: verify known/unknown timing when SMTP is attempted; require a reviewed mitigation using an existing isolated, no-added-cost asynchronous delivery path or other measured design before activation; do not send mail to unknown addresses merely to equalize timings. No public probing/real lead writes. Separate dashboard access needs verified pinned founder.
 4. Approve and test the retention command in isolated mode, then verify a no-additional-cost existing scheduled execution path. Default command is count-only; applying requires the explicit privacy + retention approval flags, stable key and pinned verified founder, and is bounded per invocation:
    - `python manage.py pilot_interest_retention` (dry-run counts only)
    - `python manage.py pilot_interest_retention --apply --limit 500` (destructive pilot-only cleanup; not authorized by this draft)
