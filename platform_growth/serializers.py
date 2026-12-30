@@ -114,14 +114,14 @@ class GrowthContentDraftSerializer(serializers.ModelSerializer):
     class Meta:
         model = GrowthContentDraft
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at", "created_by")
+        read_only_fields = ("id", "created_at", "updated_at", "created_by","status","source")
 
 
 class GrowthContentQueueItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = GrowthContentQueueItem
         fields = "__all__"
-        read_only_fields = ("id", "created_at", "updated_at", "created_by")
+        read_only_fields = ("id", "created_at", "updated_at", "created_by","status","posted_at","fail_reason")
 
 
 class GrowthAutomationRecipeSerializer(serializers.ModelSerializer):
