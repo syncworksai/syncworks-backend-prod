@@ -70,8 +70,13 @@ def email_alert_preview(*, business, entitlement, verification, strict_queryset,
 
 def accepted_provider_preview(*, customer_id, ticket, business, entitlement, now=None):
     """Customer-only read model candidate, not wired to live serialization."""
+    now = now or timezone.now()
     if (
         not customer_id
+        or not ticket.customer_visible
+        or ticket.archived_at is not None
+        or not ticket.accepted_at
+        or ticket.accepted_at > now
         or ticket.customer_id != customer_id
         or ticket.assigned_business_id != business.pk
         or ticket.status not in (
@@ -81,7 +86,6 @@ def accepted_provider_preview(*, customer_id, ticket, business, entitlement, now
         )
     ):
         return None
-    now = now or timezone.now()
     text = "Independent service provider. Confirm service and payment arrangements with the business."
     if _verified_entitlement(business, entitlement, now):
         if entitlement.plan == "LEADS":
