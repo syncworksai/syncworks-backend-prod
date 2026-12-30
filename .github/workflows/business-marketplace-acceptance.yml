@@ -5,6 +5,8 @@ on:
       - 'user_accounts/tests/test_business_marketplace_beta_acceptance.py'
       - 'user_accounts/tests/test_concierge_marketplace_scope.py'
       - 'user_accounts/tests/test_customer_request_lifecycle.py'
+      - 'user_accounts/tests/test_customer_satisfaction.py'
+      - 'user_accounts/viewsets/customer_satisfaction.py'
       - 'user_accounts/services/customer_request_lifecycle.py'
       - 'user_accounts/services/tickets.py'
       - 'user_accounts/viewsets/tickets.py'
@@ -32,4 +34,4 @@ jobs:
         env:
           DJANGO_DEBUG: '1'
           DJANGO_SECRET_KEY: test-only-not-for-production
-        run: python manage.py test user_accounts.tests.test_business_marketplace_beta_acceptance user_accounts.tests.test_concierge_marketplace_scope user_accounts.tests.test_customer_request_lifecycle user_accounts.tests_granular_service_matching user_accounts.tests_service_area_matching --verbosity 2
+        run: python manage.py test user_accounts.tests.test_business_marketplace_beta_acceptance user_accounts.tests.test_concierge_marketplace_scope user_accounts.tests.test_customer_request_lifecycle user_accounts.tests.test_customer_satisfaction user_accounts.tests_granular_service_matching user_accounts.tests_service_area_matching --verbosity 2

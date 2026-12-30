@@ -4,6 +4,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from user_accounts.viewsets.quick_intake_slots import QuickIntakeSlotsView
+from user_accounts.viewsets.customer_satisfaction import TicketCustomerSatisfactionAPIView, BusinessSatisfactionAPIView
 from user_accounts.viewsets.customer_connection import CustomerConnectionClaimView
 from user_accounts.viewsets.technician_workflow import (
     TechnicianTicketActionView, TechnicianPickupView, TechnicianPickupDecisionView,
@@ -377,6 +378,8 @@ urlpatterns = [
     path("automation/rules/<int:rule_id>/", AutomationRuleDetailAPIView.as_view(), name="automation-rule-detail"),
     path("automation/rules/<int:rule_id>/execute/", AutomationExecuteAPIView.as_view(), name="automation-rule-execute"),
     path("automation/executions/", AutomationExecutionListAPIView.as_view(), name="automation-executions"),
+    path("tickets/<int:ticket_id>/satisfaction/", TicketCustomerSatisfactionAPIView.as_view(), name="ticket-customer-satisfaction"),
+    path("business-kpis/satisfaction/", BusinessSatisfactionAPIView.as_view(), name="business-satisfaction"),
     path("tickets/<int:ticket_id>/eta/", TicketETAAPIView.as_view(), name="ticket-eta"),
     path("tickets/<int:ticket_id>/operational-events/", TicketEventListCreateAPIView.as_view(), name="ticket-operational-events"),
     path("operations/events/<int:event_id>/alerts/", EventAlertCreateAPIView.as_view(), name="operational-event-alerts"),
