@@ -180,9 +180,10 @@ class JarvisChiefBriefingView(APIView):
                    "calendar": {"available": False}, "money": {"available": False},
                    "status": "UNAVAILABLE"}
         try:
-            state = build_daily_state(request.user)
+            state = build_daily_state(request.user, allow_external_providers=False)
             context.update({k: state.get(k) for k in ("local_time", "local_date", "timezone", "weather", "calendar", "money", "business", "personal_requests", "needs_attention", "health")})
             context["status"] = "CONNECTED_RECORDS"
+            context["provider_scope"] = "SAVED_RECORDS_ONLY"
         except Exception:
             import logging
             logging.getLogger(__name__).warning("Executive daily context unavailable", exc_info=False)

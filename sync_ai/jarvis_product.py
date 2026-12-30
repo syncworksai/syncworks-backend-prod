@@ -69,9 +69,9 @@ def settings_for(user):
     return CustomerSettings.objects.get_or_create(user=user)[0]
 
 
-def load_profile(user) -> tuple[CustomerSettings, dict]:
-    settings = settings_for(user)
-    root = deepcopy(settings.finance_profile or {})
+def load_profile(user, *, create=True) -> tuple[CustomerSettings | None, dict]:
+    settings = settings_for(user) if create else CustomerSettings.objects.filter(user=user).first()
+    root = deepcopy(settings.finance_profile or {}) if settings else {}
     stored = root.get("sync_assistant") or root.get("jarvis") or {}
     return settings, _deep_merge(DEFAULT_PROFILE, stored)
 
