@@ -181,11 +181,20 @@ def _clock_payload(ops: TicketOperationalProfile, now=None):
     }
 
 
+def _manual_travel():
+    # No request to an external maps/geocoding provider. Unknown is not zero.
+    return {"minutes": None, "miles": None, "traffic_delay_minutes": None, "basis": "manual_only"}
+
+
+def _manual_weather():
+    return {"available": False, "basis": "manual_only"}
+
+
 def _employee_job_payload(ticket, previous_address=""):
     ops, _ = TicketOperationalProfile.objects.get_or_create(ticket=ticket)
     address = _ticket_address(ticket)
-    travel = live_travel(previous_address, address)
-    weather = weather_for_address(address, ops.scheduled_start)
+    travel = _manual_travel()
+    weather = _manual_weather()
     return {
         "ticket_id": ticket.id,
         "ticket_code": ticket.ticket_code,
@@ -249,7 +258,7 @@ class EmployeeLiveDayView(APIView):
             "summary": {
                 "jobs": len(rows),
                 "at_risk": sum(1 for row in rows if row["risk"] in {"AT_RISK", "LATE"}),
-                "traffic_delay_minutes": sum(int(row["travel"].get("traffic_delay_minutes") or 0) for row in rows),
+                "traffic_delay_minutes": None,
             },
         })
 
@@ -357,14 +366,12 @@ class BusinessLiveOperationsView(APIView):
             jobs = []
             for ticket in grouped.get(user_id, []):
                 ops = ticket.operations_profile
-                travel = live_travel(previous_address, _ticket_address(ticket))
-                required_gap = int(travel.get("minutes") or 0) + int(profile.default_buffer_minutes or 0)
+                travel = _manual_travel()
+                required_gap = None
                 available_gap = max(0, int(((ops.scheduled_start - previous_end).total_seconds()) // 60)) if previous_end > start else None
-                conflict = available_gap is not None and available_gap < required_gap
+                conflict = None
                 risk = _risk_for(ticket)
-                if conflict and risk == "ON_TIME":
-                    risk = "AT_RISK"
-                weather = weather_for_address(_ticket_address(ticket), ops.scheduled_start)
+                weather = _manual_weather()
                 clock = _clock_payload(ops)
                 row = {
                     "ticket_id": ticket.id,
@@ -384,31 +391,6 @@ class BusinessLiveOperationsView(APIView):
                     "clock": clock,
                 }
                 jobs.append(row)
-                if conflict:
-                    recommendations.append({
-                        "type": "ROUTE_CONFLICT",
-                        "ticket_id": ticket.id,
-                        "severity": "HIGH" if risk == "LATE" else "MEDIUM",
-                        "message": f"{profile.member.user.get_full_name() or profile.member.user.email} needs about {required_gap} minutes for travel + buffer but has {available_gap}.",
-                        "action": "Review reassignment or adjust timing",
-                    })
-                if travel.get("traffic_delay_minutes", 0) >= 10:
-                    recommendations.append({
-                        "type": "TRAFFIC",
-                        "ticket_id": ticket.id,
-                        "severity": "MEDIUM",
-                        "message": f"Live traffic adds about {travel['traffic_delay_minutes']} minutes before this job.",
-                        "action": "Review ETA",
-                    })
-                scheduled_weather = (weather or {}).get("scheduled") or {}
-                if (scheduled_weather.get("precip_probability") or 0) >= 60:
-                    recommendations.append({
-                        "type": "WEATHER",
-                        "ticket_id": ticket.id,
-                        "severity": "MEDIUM",
-                        "message": f"Weather risk: {scheduled_weather.get('precip_probability')}% precipitation near the scheduled time.",
-                        "action": "Review outdoor work timing",
-                    })
                 previous_address = _ticket_address(ticket) or previous_address
                 previous_end = ops.expected_finish_at or ops.scheduled_end or previous_end
             staff.append({
@@ -428,7 +410,7 @@ class BusinessLiveOperationsView(APIView):
                 "scheduled_jobs": len(tickets),
                 "active_clocks": sum(1 for row in staff for job in row["jobs"] if job["clock"]["running"]),
                 "at_risk_or_late": sum(1 for row in staff for job in row["jobs"] if job["risk"] in {"AT_RISK", "LATE"}),
-                "route_conflicts": sum(1 for row in staff for job in row["jobs"] if job["route_conflict"]),
-                "traffic_delay_minutes": sum(int(job["travel"].get("traffic_delay_minutes") or 0) for row in staff for job in row["jobs"]),
+                "route_conflicts": None,
+                "traffic_delay_minutes": None,
             },
         })
