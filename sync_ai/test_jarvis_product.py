@@ -244,6 +244,61 @@ class SydneyQuickChatBoundaryTests(APITestCase):
         self.assertEqual(AuditLog.objects.count(),before)
         self.assertEqual(PersonalCalendarEvent.objects.filter(owner=owner).count(),6)
 
+    def test_daily_brief_verified_owner_local_day_due_dates_and_no_side_effects(self):
+        from datetime import datetime, timezone as dt_timezone, timedelta
+        from unittest.mock import patch
+        from django.db import DatabaseError
+        from personal_calendar.models import PersonalCalendarEvent, PersonalCalendarEventAudit
+        from feature_entitlements.models import PersonalAIBudget, PersonalAIRequest
+        from user_accounts.models import AuditLog
+        from sync_ai.sydney_quick_read import quick_brief_intent
+        owner=User.objects.create_user(username="daily-brief-owner",email="daily-brief-owner@example.com")
+        other=User.objects.create_user(username="daily-brief-other",email="daily-brief-other@example.com")
+        now=datetime(2026,12,30,14,0,tzinfo=dt_timezone.utc)
+        def event(who,title,stamp,*,metadata=None,**fields):
+            return PersonalCalendarEvent.objects.create(owner=who,title=title,start_at=stamp,metadata=metadata or {},**fields)
+        event(owner,"Morning appointment",now)
+        event(owner,"All-day fixture",now,all_day=True)
+        event(owner,"Previous local day",now.replace(hour=5,minute=59))
+        event(owner,"Next local day",now+timedelta(hours=16))
+        event(owner,"Cancelled event",now,status=PersonalCalendarEvent.Status.CANCELLED)
+        event(owner,"Project marker",now,metadata={"entity_type":"PROJECT"})
+        event(owner,"Due today",now,metadata={"entity_type":"TASK","task_deadline":"2026-12-30"})
+        event(owner,"Earlier saved task",now,metadata={"entity_type":"TASK","task_deadline":"2026-12-29"})
+        event(owner,"Future task",now,metadata={"entity_type":"TASK","task_deadline":"2026-12-31"})
+        event(owner,"Undated placeholder",now,metadata={"entity_type":"TASK","task_unscheduled":True})
+        event(owner,"Done task",now,metadata={"entity_type":"TASK","task_deadline":"2026-12-29","task_status":"DONE"})
+        event(other,"Foreign calendar",now)
+        event(other,"Foreign task",now,metadata={"entity_type":"TASK","task_deadline":"2026-12-30"})
+        before=(PersonalCalendarEvent.objects.count(),PersonalCalendarEventAudit.objects.count(),AuditLog.objects.count(),PersonalAIBudget.objects.count(),PersonalAIRequest.objects.count())
+        self.assertTrue(quick_brief_intent("Sydney, give me my daily brief!"))
+        self.assertFalse(quick_brief_intent("Give me my daily brief and add a task."))
+        with patch.dict("os.environ",{"SYNC_ASSISTANT_TEST_EMAILS":owner.email,"OPENAI_API_KEY":"synthetic-only","SYDNEY_PERSONAL_METER_ENABLED":"false","SYDNEY_PERSONAL_PILOT_ENABLED":"false"}),patch("sync_ai.sydney_quick_read.timezone.now",return_value=now),patch("sync_ai.personal_metered_chat.create_sync_response") as provider:
+            self.client.force_authenticate(other)
+            self.assertFalse(self.client.get(self.url).data["quick_brief_ready"])
+            self.assertEqual(self.client.post(self.url,{"message":"Daily brief","time_zone":"America/Chicago","user_id":owner.pk},format="json").status_code,403)
+            self.client.force_authenticate(owner)
+            self.assertTrue(self.client.get(self.url).data["quick_brief_ready"])
+            result=self.client.post(self.url,{"message":"Give me my daily brief","time_zone":"America/Chicago","user_id":other.pk},format="json")
+            self.assertEqual(result.status_code,200,result.data)
+            self.assertEqual(result.data["reply_kind"],"QUICK_BRIEF")
+            self.assertEqual(result.data["user_id"],owner.pk)
+            self.assertTrue(result.data["complete"])
+            self.assertEqual(result["Cache-Control"],"private, no-store")
+            for text in ("Wednesday, December 30","8:00 AM: Morning appointment","All day: All-day fixture","Due today — due: 2026-12-30","Earlier saved task — overdue: 2026-12-29","2 due or overdue saved tasks","finance, email and external work are not verified"):
+                self.assertIn(text,result.data["message"])
+            for title in ("Previous local day","Next local day","Cancelled event","Project marker","Future task","Undated placeholder","Done task","Foreign calendar","Foreign task"):
+                self.assertNotIn(title,result.data["message"])
+            self.assertEqual(self.client.post(self.url,{"message":"Daily brief","time_zone":"invalid/timezone"},format="json").status_code,400)
+            with patch("sync_ai.sydney_quick_read._calendar_starts_today",side_effect=DatabaseError("fixture")):
+                partial=self.client.post(self.url,{"message":"Daily brief","time_zone":"America/Chicago"},format="json")
+                self.assertEqual(partial.status_code,200)
+                self.assertFalse(partial.data["complete"])
+                self.assertIn("Calendar records unavailable",partial.data["message"])
+                self.assertIn("Due today",partial.data["message"])
+            provider.assert_not_called()
+        self.assertEqual(before,(PersonalCalendarEvent.objects.count(),PersonalCalendarEventAudit.objects.count(),AuditLog.objects.count(),PersonalAIBudget.objects.count(),PersonalAIRequest.objects.count()))
+
 
 class PersonalMeteredChatTests(APITestCase):
     url="/api/v1/sync-ai/assistant/quick-chat/"
