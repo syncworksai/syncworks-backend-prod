@@ -39,6 +39,7 @@ jobs:
         run: |
           python manage.py test \
             user_accounts.tests.test_business_marketplace_beta_acceptance \
+            user_accounts.tests.test_pilot_end_to_end \
             user_accounts.tests.test_ticket_flow \
             user_accounts.tests_ticket_conversations \
             user_accounts.tests_ticket_conversation_read_state \
