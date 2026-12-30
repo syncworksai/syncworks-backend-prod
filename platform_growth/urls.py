@@ -2,6 +2,10 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from platform_growth.business_mailbox_views import (
+    BusinessMailboxStatus, BusinessMailboxStart, BusinessMailboxCallback,
+    BusinessMailboxPreview, BusinessMailboxDisconnect,
+)
 from platform_growth.business_lead_views import PlatformConversationViewSet, PlatformLeadViewSet
 from platform_growth.connection_views import EasyOAuthMetaCallbackAPIView, EasyOAuthMetaStartAPIView
 from platform_growth.intelligence_views import GrowthIntelligenceAPIView
@@ -43,6 +47,11 @@ router.register(r"growth/recipes", GrowthAutomationRecipeViewSet, basename="plat
 router.register(r"growth/scheduled-jobs", GrowthScheduledPostJobViewSet, basename="platform-growth-scheduled-jobs")
 
 urlpatterns = [
+    path("business-inbox/status/", BusinessMailboxStatus.as_view(), name="founder-business-inbox-status"),
+    path("business-inbox/oauth/start/", BusinessMailboxStart.as_view(), name="founder-business-inbox-start"),
+    path("business-inbox/oauth/callback/", BusinessMailboxCallback.as_view(), name="founder-business-inbox-callback"),
+    path("business-inbox/preview/", BusinessMailboxPreview.as_view(), name="founder-business-inbox-preview"),
+    path("business-inbox/disconnect/", BusinessMailboxDisconnect.as_view(), name="founder-business-inbox-disconnect"),
     path("dashboard/", PlatformGrowthDashboardAPIView.as_view(), name="platform-growth-dashboard"),
     path("growth/intelligence/", GrowthIntelligenceAPIView.as_view(), name="platform-growth-intelligence"),
     path("growth/story-drafts/", GrowthStoryDraftAPIView.as_view(), name="platform-growth-story-drafts"),
