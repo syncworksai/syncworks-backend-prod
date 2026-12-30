@@ -88,11 +88,36 @@ class TechnicianHandoffTests(TestCase):
         result=self.action(self.other,"CANCELLED","trying to cancel colleague")
         self.assertEqual(result.status_code,403)
 
-    def test_en_route_uses_rounded_eta_not_false_live_gps(self):
-        with patch("sync_ai.live_operations_views.live_travel",return_value={
-            "minutes":23,"basis":"google_live_traffic"
-        }):
-            response=self.action(self.tech,"EN_ROUTE")
+    def test_en_route_does_not_call_route_provider_or_send_email(self):
+        from django.core import mail
+        with patch("sync_ai.live_operations_views.live_travel") as travel:
+            with self.captureOnCommitCallbacks(execute=True):
+                response=self.action(self.tech,"EN_ROUTE","private route notes")
         self.assertEqual(response.status_code,200,response.data)
-        self.assertIn("30 minutes",response.data.get("arrival_estimate") or "")
-        self.assertIn("not a live GPS location",response.data.get("arrival_estimate") or "")
+        travel.assert_not_called()
+        self.assertIsNone(response.data.get("arrival_estimate"))
+        self.assertFalse(mail.outbox)
+        self.assertFalse(Notification.objects.filter(
+            recipient=self.customer,body__icontains="private route notes"
+        ).exists())
+
+    def test_technician_read_scope_is_self_only_and_dispatch_can_see_team(self):
+        from user_accounts.models import TicketOperationalProfile
+        TicketOperationalProfile.objects.filter(ticket=self.ticket).update(scheduled_start=timezone.now())
+        self.client.force_authenticate(self.tech)
+        board=self.client.get("/api/v1/business/technician/team-board/",**self.headers)
+        self.assertEqual(board.status_code,200,board.data)
+        self.assertEqual([row["user_id"] for row in board.data["staff"]],[self.tech.pk])
+        self.assertEqual([row["ticket_id"] for row in board.data["staff"][0]["jobs"]],[self.ticket.pk])
+        self.assertEqual(board.data["unassigned"],[])
+        self.client.force_authenticate(self.other)
+        board=self.client.get("/api/v1/business/technician/team-board/",**self.headers)
+        self.assertEqual([row["user_id"] for row in board.data["staff"]],[self.other.pk])
+        self.assertFalse(board.data["staff"][0]["jobs"])
+        workforce=self.client.get("/api/v1/sync-ai/business/workforce/",**self.headers)
+        self.assertEqual([row["user_id"] for row in workforce.data["members"]],[self.other.pk])
+        self.client.force_authenticate(self.dispatch)
+        board=self.client.get("/api/v1/business/technician/team-board/",**self.headers)
+        self.assertEqual(board.status_code,200,board.data)
+        self.assertIn(self.tech.pk,[row["user_id"] for row in board.data["staff"]])
+        self.assertIn(self.other.pk,[row["user_id"] for row in board.data["staff"]])
