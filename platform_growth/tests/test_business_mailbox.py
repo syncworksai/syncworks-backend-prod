@@ -2,7 +2,7 @@ from datetime import timedelta
 import hashlib
 import base64
 from unittest.mock import patch,Mock
-from urllib.parse import urlparse,parse_qs
+from urllib.parse import urlparse,parse_qs,urlencode
 from cryptography.fernet import Fernet
 from django.test import TestCase, override_settings
 from django.contrib.auth import get_user_model
@@ -53,6 +53,7 @@ class BusinessMailboxTests(TestCase):
         self.assertEqual(q["redirect_uri"],[mail.CALLBACK])
         self.assertEqual(q["login_hint"],[mail.MAILBOX])
         self.assertEqual(q["code_challenge_method"],["S256"])
+        self.assertEqual(q["response_mode"],["form_post"])
         row=FounderBusinessMailbox.objects.get(owner=self.owner)
         verifier=mail._decrypt(mail.configured(),row.pending_verifier)["verifier"]
         self.assertEqual(q["code_challenge"],[base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()])
@@ -60,11 +61,14 @@ class BusinessMailboxTests(TestCase):
         return q["state"][0]
 
     def callback(self,state):
-        return self.anon.get(BASE+"oauth/callback/",{"state":state,"code":"fictional-code"})
+        return self.anon.post(BASE+"oauth/callback/",urlencode({"state":state,"code":"fictional-code"}),content_type="application/x-www-form-urlencoded")
 
     def connected(self):
         state=self.state()
         result=self.callback(state)
+        self.assertEqual(result.status_code,303)
+        self.assertEqual(result["Cache-Control"],"no-store")
+        self.assertEqual(result["Referrer-Policy"],"no-referrer")
         self.assertEqual(result["Location"],mail.RETURN+"complete")
         return state
 
@@ -129,7 +133,7 @@ class BusinessMailboxTests(TestCase):
         second=self.state()
         self.assertEqual(self.callback(first)["Location"],mail.RETURN+"failed")
         self.assertEqual(self.callback(second+"tampered")["Location"],mail.RETURN+"failed")
-        r=self.anon.get(BASE+"oauth/callback/",{"state":second,"error":"access_denied"})
+        r=self.anon.post(BASE+"oauth/callback/",urlencode({"state":second,"error":"access_denied"}),content_type="application/x-www-form-urlencoded")
         self.assertEqual(r["Location"],mail.RETURN+"failed")
         self.assertEqual(self.callback(second)["Location"],mail.RETURN+"failed")
         third=self.state()
@@ -169,3 +173,28 @@ class BusinessMailboxTests(TestCase):
         self.assertEqual(self.get.call_count,1)
         self.assertFalse(FounderBusinessMailbox.objects.get(owner=self.owner).encrypted_credentials)
         self.assertFalse(self.owner_client.get(BASE+"status/").data["saved_authorization"])
+
+    def test_form_post_only_bounded_and_cross_site_without_csrf_cookie(self):
+        state=self.state()
+        endpoint=BASE+"oauth/callback/"
+        get=self.anon.get(endpoint,{"state":state,"code":"fictional-code"})
+        self.assertEqual(get.status_code,303)
+        self.assertEqual(get["Location"],mail.RETURN+"failed")
+        for r in (
+            self.anon.post(endpoint+"?code=fictional",urlencode({"state":state,"code":"fictional-code"}),content_type="application/x-www-form-urlencoded"),
+            self.anon.post(endpoint,{"state":state,"code":"fictional-code"},format="json"),
+            self.anon.post(endpoint,"state="+state+"&code=a&code=b",content_type="application/x-www-form-urlencoded"),
+            self.anon.post(endpoint,"state="+state+"&code="+"x"*17000,content_type="application/x-www-form-urlencoded"),
+            self.anon.post(endpoint,urlencode({"state":state,"code":"x"*8193}),content_type="application/x-www-form-urlencoded"),
+        ):
+            self.assertEqual(r.status_code,303)
+            self.assertEqual(r["Location"],mail.RETURN+"failed")
+            self.assertEqual(r["Cache-Control"],"no-store")
+            self.assertEqual(r["Referrer-Policy"],"no-referrer")
+        self.post.assert_not_called();self.get.assert_not_called()
+        strict=APIClient(enforce_csrf_checks=True)
+        result=strict.post(endpoint,urlencode({"state":state,"code":"fictional-code"}),content_type="application/x-www-form-urlencoded",
+                          HTTP_ORIGIN="https://login.microsoftonline.com")
+        self.assertEqual(result.status_code,303);self.assertEqual(result["Location"],mail.RETURN+"complete")
+        self.assertEqual(self.post.call_count,1)
+        self.assertEqual(self.callback(state)["Location"],mail.RETURN+"failed")
