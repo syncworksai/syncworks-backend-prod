@@ -20,6 +20,7 @@ LABELS = {
     "on_site": "On site", "started": "Work started", "completed": "Work completed", "invoice_sent": "Invoice sent",
     "quote_requested": "Quote requested", "quote_sent": "Quote sent", "quote_approved": "Quote approved",
     "quote_rejected": "Quote rejected", "awaiting_approval": "Awaiting approval",
+    "archived": "Business archived this request", "restored": "Business restored this request",
 }
 
 
