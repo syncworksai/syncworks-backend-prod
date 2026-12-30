@@ -5,6 +5,9 @@ on:
       - 'user_accounts/views/home_forecast.py'
       - 'user_accounts/identity_urls.py'
       - 'user_accounts/tests/test_home_forecast.py'
+      - 'user_accounts/views/address_search.py'
+      - 'user_accounts/services/address_search_policy.py'
+      - 'user_accounts/tests/test_address_search_policy.py'
       - '.github/workflows/home-forecast-ci.yml'
   workflow_dispatch:
 jobs:
@@ -26,4 +29,4 @@ jobs:
       - name: Django checks
         run: python manage.py check
       - name: Synthetic scope, free-provider cache, failure and privacy tests (no network calls)
-        run: python manage.py test user_accounts.tests.test_home_forecast --verbosity 2
+        run: python manage.py test user_accounts.tests.test_home_forecast user_accounts.tests.test_address_search_policy --verbosity 2

@@ -1,5 +1,6 @@
 from django.urls import path
 
+from user_accounts.views.address_search import AddressSearchAPIView, AddressSearchConfigAPIView
 from user_accounts.views.context_router import ContextLocationRouterAPIView
 from user_accounts.views.identity import (
     BusinessTrustAPIView,
@@ -18,6 +19,8 @@ from user_accounts.views.local_discovery import LocalDiscoveryAPIView
 from user_accounts.views.location_context import ReverseCurrentLocationAPIView
 
 urlpatterns = [
+    path("address-search/config/", AddressSearchConfigAPIView.as_view(), name="identity-address-search-config"),
+    path("address-search/", AddressSearchAPIView.as_view(), name="identity-address-search"),
     path("profile/", IdentityProfileAPIView.as_view(), name="identity-profile"),
     path("locations/", IdentityLocationsAPIView.as_view(), name="identity-locations"),
     path("locations/<int:location_id>/", IdentityLocationDetailAPIView.as_view(), name="identity-location-detail"),
