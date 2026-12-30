@@ -1055,7 +1055,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         inv = Invoice.objects.create(**create_kwargs)
 
         _system_msg(ticket, u, f"Invoice created (#{inv.id}).")
-        return Response(InvoiceSerializer(inv).data, status=status.HTTP_201_CREATED)
+        return Response(InvoiceSerializer(inv, context={"request": request, "invoice_business_access": True}).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"], url_path="add-catalog-item")
     def add_catalog_item(self, request, pk=None):
@@ -1161,8 +1161,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         _system_msg(ticket, u, f"Added catalog item '{item.name}' to invoice draft.")
         return Response(
             {
-                "invoice": InvoiceSerializer(invoice).data,
-                "line_item": InvoiceLineItemSerializer(line).data,
+                "invoice": InvoiceSerializer(invoice, context={"request": request, "invoice_business_access": True}).data,
+                "line_item": InvoiceLineItemSerializer(line, context={"request": request, "invoice_business_access": True}).data,
             },
             status=status.HTTP_201_CREATED,
         )
@@ -1198,8 +1198,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         lines = InvoiceLineItem.objects.filter(invoice_id=invoice.id).order_by("sort_order", "id")
         return Response(
             {
-                "invoice": InvoiceSerializer(invoice).data,
-                "results": InvoiceLineItemSerializer(lines, many=True).data,
+                "invoice": InvoiceSerializer(invoice, context={"request": request, "invoice_business_access": True}).data,
+                "results": InvoiceLineItemSerializer(lines, many=True, context={"request": request, "invoice_business_access": True}).data,
             }
         )
 
@@ -1273,7 +1273,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         ticket.save(update_fields=["total_amount_cents", "payment_method"])
 
         _system_msg(ticket, u, f"Removed quantity from '{removed_name}'.")
-        return Response({"invoice": InvoiceSerializer(invoice).data, "ok": True})
+        return Response({"invoice": InvoiceSerializer(invoice, context={"request": request, "invoice_business_access": True}).data, "ok": True})
 
     @action(detail=True, methods=["post"], url_path="mark_viewed")
     def mark_viewed(self, request, pk=None):

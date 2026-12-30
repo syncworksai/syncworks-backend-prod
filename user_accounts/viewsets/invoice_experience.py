@@ -153,8 +153,8 @@ def _send_invoice(invoice: Invoice, business: Business, *, actor=None, automated
     )
 
 
-def _invoice_payload(invoice: Invoice, include_events=False):
-    data = dict(InvoiceSerializer(invoice).data)
+def _invoice_payload(invoice: Invoice, include_events=False, request=None):
+    data = dict(InvoiceSerializer(invoice, context={"request": request, "invoice_business_access": True}).data)
     ticket = invoice.ticket
     data.update({
         "derived_state": _derived_state(invoice),
@@ -232,7 +232,7 @@ class BusinessInvoiceCenterView(APIView):
             "automation": {"auto_send_invoices": automation.auto_send_invoices, "auto_reminders_enabled": automation.auto_reminders_enabled, "due_terms": automation.due_terms},
             "suggestions": suggestions,
             "ready_to_bill": [{"ticket_id": ticket.id, "ticket_code": ticket.ticket_code, "title": ticket.work_title or getattr(ticket.service_request, "title", "") or "Completed job", "customer_name": _customer_name(ticket), "marketplace_origin": bool(ticket.is_marketplace), "total_amount_cents": ticket.total_amount_cents} for ticket in ready_tickets],
-            "results": [_invoice_payload(invoice) for invoice in invoices],
+            "results": [_invoice_payload(invoice, request=request) for invoice in invoices],
         })
 
 
@@ -249,7 +249,7 @@ class BusinessInvoiceDetailView(APIView):
             return Response({"detail": str(exc)}, status=403)
         if not _can_view_finance(business, member, request.user):
             return Response({"detail": "Financial access required."}, status=403)
-        data = _invoice_payload(invoice, include_events=True)
+        data = _invoice_payload(invoice, include_events=True, request=request)
         # Limited card metadata only. Never return or store raw PAN, expiry or CVC.
         data["card_last4"] = None
         data["card_brand"] = None
@@ -306,7 +306,7 @@ class BusinessInvoiceDetailView(APIView):
         InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.UPDATED,
                                     actor=request.user, message="Draft invoice edited.",
                                     metadata={"fields": changes})
-        return Response(_invoice_payload(invoice, include_events=True))
+        return Response(_invoice_payload(invoice, include_events=True, request=request))
 
 
 class BusinessInvoiceFromTicketView(APIView):
@@ -328,7 +328,7 @@ class BusinessInvoiceFromTicketView(APIView):
             return Response({"detail": "Ticket not found for this Business."}, status=404)
         existing = Invoice.objects.filter(ticket=ticket).exclude(status=Invoice.Status.VOID).order_by("-created_at").first()
         if existing:
-            return Response(_invoice_payload(existing, include_events=True), status=200)
+            return Response(_invoice_payload(existing, include_events=True, request=request), status=200)
 
         automation, _ = InvoiceAutomationSettings.objects.get_or_create(business=business)
         cents = int(ticket.total_amount_cents or 0)
@@ -345,7 +345,7 @@ class BusinessInvoiceFromTicketView(APIView):
         InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.CREATED, actor=request.user, message="Invoice draft created from completed job.", metadata={"due_days": due_days, "auto_send_enabled": automation.auto_send_invoices})
         if automation.auto_send_invoices:
             _send_invoice(invoice, business, actor=request.user, automated=True)
-        return Response(_invoice_payload(invoice, include_events=True), status=201)
+        return Response(_invoice_payload(invoice, include_events=True, request=request), status=201)
 
 
 class BusinessInvoiceActionView(APIView):
@@ -474,7 +474,7 @@ class BusinessInvoiceActionView(APIView):
             return Response({"detail": "Unknown invoice action."}, status=404)
 
         invoice.refresh_from_db()
-        payload = _invoice_payload(invoice, include_events=True)
+        payload = _invoice_payload(invoice, include_events=True, request=request)
         if action_name == "email":
             payload["email_status"] = "PROVIDER_ACCEPTED_NOT_CONFIRMED_DELIVERED"
         return Response(payload)

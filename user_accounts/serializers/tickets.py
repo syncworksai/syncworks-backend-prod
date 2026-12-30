@@ -448,6 +448,32 @@ class TicketQuoteSerializer(serializers.ModelSerializer):
         ]
 
 
+_PRIVATE_INVOICE_LINE_FIELDS = ("unit_cost", "line_cost_total", "line_profit_total", "line_margin_pct")
+
+
+def can_view_invoice_costs(ticket, context):
+    """Fail closed: internal cost is never part of an unscoped invoice payload."""
+    request = context.get("request")
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated or not ticket or not ticket.assigned_business_id:
+        return False
+    if str(getattr(request, "query_params", {}).get("scope", "")).lower() == "customer":
+        return False
+    business = ticket.assigned_business
+    if not business or not business.is_active:
+        return False
+    requested_business = getattr(request, "headers", {}).get("X-Business-Id")
+    if requested_business and str(requested_business) != str(business.id):
+        return False
+    if ticket.customer_id == user.id and not context.get("invoice_business_access"):
+        return False
+    if business.owner_id == user.id:
+        return True
+    return BusinessMember.objects.filter(
+        business_id=business.id, user_id=user.id, is_active=True, can_view_financials=True,
+    ).exists()
+
+
 class InvoiceLineItemSerializer(serializers.ModelSerializer):
     catalog_item_name = serializers.SerializerMethodField()
     line_cost_total = serializers.SerializerMethodField()
@@ -477,6 +503,13 @@ class InvoiceLineItemSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = fields
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not can_view_invoice_costs(instance.invoice.ticket, self.context):
+            for field in _PRIVATE_INVOICE_LINE_FIELDS:
+                data.pop(field, None)
+        return data
 
     def get_catalog_item_name(self, obj) -> str:
         try:
@@ -872,7 +905,7 @@ class TicketSerializer(serializers.ModelSerializer):
                 if str(getattr(inv, "status", "")).upper() not in {str(x).upper() for x in visible_statuses}:
                     return None
 
-            return InvoiceSerializer(inv).data
+            return InvoiceSerializer(inv, context=self.context).data
         except DatabaseError:
             # Do not conceal a failed SQL statement inside a write transaction.
             raise
