@@ -193,17 +193,19 @@ def revoke(owner,batch_id):
         if not batch or batch.status not in ("APPROVED","DRAFT"):
             raise PublishGateError("Batch unavailable.")
         rows=list(batch.entries.select_for_update())
-        if any(row.status in ("CLAIMED","UNKNOWN","PUBLISHED","EXTERNAL_REPORTED") for row in rows):
-            raise PublishGateError("An attempted or published row needs individual reconciliation; no automatic cancellation.")
+        preserved=0
+        canceled=0
         for row in rows:
-            if row.status=="MANUAL_REPORTED":
+            if row.status in ("CLAIMED","UNKNOWN","PUBLISHED","EXTERNAL_REPORTED","MANUAL_REPORTED") or row.attempt_id:
+                preserved+=1
                 continue
+            canceled+=1
             row.status="CANCELED";row.save(update_fields=["status","updated_at"])
             if row.job_id:
                 GrowthScheduledPostJob.objects.filter(pk=row.job_id).update(status="CANCELED")
                 GrowthContentQueueItem.objects.filter(pk=row.job.queue_item_id).update(status="CANCELED")
         batch.status="CANCELED";batch.save(update_fields=["status","updated_at"])
-    return {"revoked":True,"manual_external_unchanged":True}
+    return {"revoked":True,"canceled_unattempted":canceled,"preserved_attempted_or_manual":preserved,"manual_external_unchanged":True}
 
 
 def reconcile(owner,entry_id,receipt):
