@@ -23,6 +23,7 @@ from .freelance_synthetic_job import FreelanceSyntheticJob
 from .notifications import Notification, PlatformNewsItem
 from .categories import ServiceCategory
 from .business import Business, BusinessMember, BusinessCategory, BusinessMemberRole
+from .business_leads import BusinessLeadEntitlement, BusinessLeadAlertOutbox
 from .professional_services import ProfessionalPracticeProfile, ProfessionalProvider, ProfessionalResource, ProfessionalAppointment
 from .workforce import WorkforceProfile, TicketOperationalProfile, BusinessTechnicianGroup
 from .service_catalog import ServiceCatalogItem
@@ -116,7 +117,7 @@ __all__ = [
     "User", "EmailVerificationChallenge", "CustomerProfile", "SmallBusinessOwnerProfile", "SubcontractorProfile",
     "PersonalIdentity", "UserLocation", "BusinessVerification",
     "AuditLog", "SyncAssistJob", "Notification", "PlatformNewsItem", "ServiceCategory", "BusinessCategory", "Business",
-    "BusinessMember", "BusinessMemberRole", "ProfessionalPracticeProfile", "ProfessionalProvider", "ProfessionalResource", "ProfessionalAppointment",
+    "BusinessMember", "BusinessMemberRole", "BusinessLeadEntitlement", "BusinessLeadAlertOutbox", "ProfessionalPracticeProfile", "ProfessionalProvider", "ProfessionalResource", "ProfessionalAppointment",
     "WorkforceProfile", "TicketOperationalProfile", "BusinessTechnicianGroup",
     "ServiceCatalogItem", "BusinessCustomer", "BusinessDataImport",
     "BusinessProject", "BusinessPartnerRelationship", "PartnerWorkTicket", "PartnerWorkChangeOrder",
