@@ -254,3 +254,114 @@ class WorkspaceHideTests(TestCase):
         review=self.client.get(self.url).data;self.assertGreater(review["linked_records"],0)
         self.assertEqual(self.client.post(self.url,self.payload,format="json").status_code,409)
         self.member.refresh_from_db();self.assertFalse(self.member.workspace_hidden)
+
+
+class HeldBusinessLeadPlanTests(TestCase):
+    def setUp(self):
+        from django.utils import timezone
+        from datetime import timedelta
+        from user_accounts.models import BusinessLeadEntitlement, BusinessVerification
+        User = get_user_model()
+        self.owner = User.objects.create_user(username="lead-plan-owner", email="owner@example.test")
+        self.customer = User.objects.create_user(username="lead-plan-customer", email="customer@example.test")
+        self.business = Business.objects.create(owner=self.owner, name="Synthetic held plan", business_email="business@example.test")
+        self.other = Business.objects.create(owner=self.customer, name="Other synthetic")
+        self.ticket = Ticket.objects.create(customer=self.customer, status=Ticket.Status.NEW)
+        self.entitlement = BusinessLeadEntitlement.objects.create(business=self.business)
+        self.verification = BusinessVerification.objects.create(business=self.business, status="VERIFIED", email_verified=True)
+        self.now = timezone.now()
+        self.expiry = self.now + timedelta(days=2)
+
+    def strict_fixture(self, business):
+        # The strict Marketplace helper is deliberately not wired on this branch.
+        return Ticket.objects.filter(pk=self.ticket.pk) if business.pk == self.business.pk else Ticket.objects.none()
+
+    def synthetic_verified_entitlement(self, plan="LEADS"):
+        item = self.entitlement
+        item.plan = plan
+        item.state = "VERIFIED"
+        item.provider_subscription_id = "synthetic_sub"
+        item.provider_price_id = "synthetic_price"
+        item.verified_at = self.now
+        item.verified_through = self.expiry
+        item.alert_consent_owner_id = self.owner.pk
+        item.alert_consent_address = self.business.business_email
+        item.alert_consent_at = self.now
+        return item
+
+    def test_owned_review_never_activates_or_returns_unverified_count(self):
+        from user_accounts.models import BusinessLeadEntitlement, BusinessLeadAlertOutbox
+        from user_accounts.services.business_leads import held_marketplace_review
+        from django.core import mail
+        owner = APIClient()
+        owner.force_authenticate(self.owner)
+        url = "/api/v1/sales/prospects/business-preview/"
+        data = owner.get(url, {"business_id": self.business.pk})
+        self.assertEqual(data.status_code, 200)
+        self.assertEqual(data.data["marketplace_review"], held_marketplace_review(self.business.pk))
+        self.assertIsNone(data.data["marketplace_review"]["eligible_count"])
+        self.assertEqual(owner.get(url, {"business_id": self.other.pk}).status_code, 403)
+        self.assertEqual(owner.post(url, {"business_id": self.business.pk, "plan": "FULL"}, format="json").status_code, 405)
+        self.assertEqual(BusinessLeadEntitlement.objects.get(business=self.business).state, "HELD")
+        self.assertEqual(BusinessLeadAlertOutbox.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_same_workspace_review_and_outbox_dedupe_schema(self):
+        from django.db import IntegrityError, transaction
+        from user_accounts.models import BusinessLeadEntitlement, BusinessLeadAlertOutbox
+        self.entitlement.requested_plan = "FULL"
+        self.entitlement.save(update_fields=["requested_plan"])
+        self.assertEqual(BusinessLeadEntitlement.objects.get(business=self.business).plan, "")
+        self.assertEqual(Business.objects.filter(pk=self.business.pk, owner=self.owner).count(), 1)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BusinessLeadEntitlement.objects.create(business=self.business)
+        BusinessLeadAlertOutbox.objects.create(business=self.business, ticket=self.ticket)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BusinessLeadAlertOutbox.objects.create(business=self.business, ticket=self.ticket)
+        self.assertEqual(BusinessLeadAlertOutbox.objects.count(), 1)
+
+    def test_offline_count_and_alert_requires_exact_entitlement_consent_and_match(self):
+        from user_accounts.services.business_leads import eligible_count_preview, email_alert_preview
+        from django.core import mail
+        args = dict(business=self.business, entitlement=self.entitlement, strict_queryset=self.strict_fixture, now=self.now)
+        self.assertIsNone(eligible_count_preview(**args))
+        item = self.synthetic_verified_entitlement()
+        args["entitlement"] = item
+        self.assertEqual(eligible_count_preview(**args), 1)
+        self.assertIsNone(eligible_count_preview(**{**args, "business": self.other}))
+        alert_args = dict(**args, verification=self.verification, ticket_id=self.ticket.pk)
+        preview = email_alert_preview(**alert_args)
+        self.assertEqual(preview["subject"], "New eligible SyncWorks lead")
+        self.assertNotIn(self.customer.email, str(preview))
+        self.assertNotIn(str(self.ticket.pk), preview["body"])
+        self.assertIsNone(email_alert_preview(**{**alert_args, "ticket_id": self.ticket.pk + 99999}))
+        item.alert_consent_address = "stale@example.test"
+        self.assertIsNone(email_alert_preview(**alert_args))
+        item.alert_consent_address = self.business.business_email
+        item.alert_consent_owner_id = self.customer.pk
+        self.assertIsNone(email_alert_preview(**alert_args))
+        item.alert_consent_owner_id = self.owner.pk
+        self.verification.email_verified = False
+        self.assertIsNone(email_alert_preview(**alert_args))
+        self.verification.email_verified = True
+        item.verified_through = self.now
+        self.assertIsNone(eligible_count_preview(**args))
+        self.assertIsNone(email_alert_preview(**alert_args))
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_accepted_provider_plan_badge_never_claims_unverified_plan(self):
+        from user_accounts.services.business_leads import accepted_provider_preview
+        self.ticket.assigned_business = self.business
+        self.ticket.status = "ACCEPTED"
+        args = dict(customer_id=self.customer.pk, ticket=self.ticket, business=self.business, entitlement=self.entitlement, now=self.now)
+        neutral = accepted_provider_preview(**args)
+        self.assertEqual(neutral["ticket_number"], self.ticket.pk)
+        self.assertEqual(neutral["business_name"], self.business.name)
+        self.assertNotIn("SyncWorks Leads", neutral["provider_description"])
+        args["entitlement"] = self.synthetic_verified_entitlement()
+        self.assertIn("arrange service/payment directly", accepted_provider_preview(**args)["provider_description"])
+        args["entitlement"] = self.synthetic_verified_entitlement("FULL")
+        self.assertIn("Full Business", accepted_provider_preview(**args)["provider_description"])
+        self.assertIsNone(accepted_provider_preview(**{**args, "customer_id": self.owner.pk}))
+        self.ticket.status = "NEW"
+        self.assertIsNone(accepted_provider_preview(**args))
