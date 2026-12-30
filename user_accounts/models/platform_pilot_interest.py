@@ -24,6 +24,8 @@ class PilotInterest(models.Model):
     campaign = models.CharField(max_length=64, blank=True, default="")
     consent_version = models.CharField(max_length=24)
     consented_at = models.DateTimeField(auto_now_add=True)
+    marketing_opt_in = models.BooleanField(default=False)
+    next_follow_up_at = models.DateTimeField(null=True, blank=True, db_index=True)
     stage = models.CharField(max_length=16, choices=Stage.choices, default=Stage.NEW, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
 
