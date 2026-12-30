@@ -80,13 +80,15 @@ def replace_explicit_territory(areas, codes, mode='ZIP_ONLY'):
     return legacy + [{'id': TERRITORY_ID, 'name': 'Owner ZIP territory', 'area_type': 'ZIP', 'coverage_mode': mode, 'values': validated_zip_codes(codes), 'project_scope': 'BOTH', 'minimum_project_amount': '', 'notes': '', 'active': True}]
 
 
-def _radius(business):
+def effective_radius(business):
     value = business.service_radius_miles
-    return value if type(value) is int and 1 <= value <= 500 else None
+    # Existing routing clamps legacy values to 200 miles. Explicit opt-in
+    # cannot silently widen an older stored 201–500 mile configuration.
+    return min(value, 200) if type(value) is int and 1 <= value <= 500 else None
 
 
 def recommended_mode(business):
-    return 'COMBINED' if normalize_zip5(business.base_zip) and _radius(business) else 'ZIP_ONLY'
+    return 'COMBINED' if normalize_zip5(business.base_zip) and effective_radius(business) else 'ZIP_ONLY'
 
 
 def _postal_cache_path():
@@ -184,7 +186,7 @@ def territory_coverage(business, service_zip):
     base = normalize_zip5(business.base_zip)
     if base and base == zipcode:
         return {**result, 'matched': True, 'match_type': 'PRIMARY_ZIP'}
-    radius = _radius(business)
+    radius = effective_radius(business)
     if not base or not radius:
         return {**result, 'match_type': 'RADIUS_UNKNOWN'}
     origin, destination = local_zip_points(base, zipcode)

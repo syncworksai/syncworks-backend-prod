@@ -20,7 +20,7 @@ from rest_framework.response import Response
 
 from user_accounts.models import AuditLog, Business, BusinessMember, BusinessVerification, InviteCode
 from user_accounts.serializers.business import BusinessMemberSerializer, BusinessSerializer
-from user_accounts.services.zip_territory import explicit_zip_codes, replace_explicit_territory, validated_zip_codes, territory_mode, recommended_mode, radius_evidence, RADIUS_BASIS, MODES
+from user_accounts.services.zip_territory import explicit_zip_codes, replace_explicit_territory, validated_zip_codes, territory_mode, recommended_mode, radius_evidence, RADIUS_BASIS, MODES, effective_radius
 from user_accounts.serializers.employees import (
     EmployeeInviteAcceptSerializer,
     EmployeeInviteCreateSerializer,
@@ -288,7 +288,7 @@ class BusinessViewSet(viewsets.ModelViewSet):
                 business.save(update_fields=['service_areas'])
                 AuditLog.objects.create(actor=request.user, action='BUSINESS_EXPLICIT_ZIP_TERRITORY_UPDATED', metadata={'business_id': business.pk, 'prior_mode': prior_mode, 'mode': mode, 'zip_count': len(codes)})
         codes = explicit_zip_codes(business)
-        return Response({'business_id': business.pk, 'mode': territory_mode(business), 'zip_codes': codes or [], 'can_edit': True, 'base_zip': business.base_zip, 'service_radius_miles': business.service_radius_miles, 'coverage_availability_verified': False, 'recommended_mode': recommended_mode(business), 'radius_evidence': radius_evidence(business), 'radius_basis': RADIUS_BASIS}, headers={'Cache-Control': 'private, no-store'})
+        return Response({'business_id': business.pk, 'mode': territory_mode(business), 'zip_codes': codes or [], 'can_edit': True, 'base_zip': business.base_zip, 'service_radius_miles': business.service_radius_miles, 'effective_service_radius_miles': effective_radius(business), 'coverage_availability_verified': False, 'recommended_mode': recommended_mode(business), 'radius_evidence': radius_evidence(business), 'radius_basis': RADIUS_BASIS}, headers={'Cache-Control': 'private, no-store'})
 
     @action(detail=False, methods=["get"], url_path="me")
     def me(self, request):

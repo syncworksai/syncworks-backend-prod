@@ -159,6 +159,17 @@ class ExplicitZipTerritoryTests(APITestCase):
                 self.config([],mode='ZIP_ONLY');self.assertFalse(marketplace_tickets_for_business(self.business).exists())
                 self.geo_mock.assert_not_called();self.radius_mock.assert_not_called()
 
+    def test_combined_never_widens_oversized_legacy_radius(self):
+        self.business.service_radius_miles=500;self.business.save(update_fields=['service_radius_miles'])
+        with TemporaryDirectory() as directory:
+            cache=Path(directory)/'US.txt';cache.write_text('country_code,postal_code,latitude,longitude\nUS,36104,32.37,-86.30\nUS,00003,36.70,-86.30\n',encoding='utf-8')
+            with patch('user_accounts.services.zip_territory._postal_cache_path',return_value=cache):
+                result=self.config([],mode='COMBINED');self.assertEqual(result['service_radius_miles'],500);self.assertEqual(result['effective_service_radius_miles'],200)
+                match=territory_coverage(self.business,'00003');self.assertGreater(match['distance_miles'],200);self.assertLess(match['distance_miles'],500);self.assertEqual(match['match_type'],'OUTSIDE_COVERAGE')
+                self.assertFalse(is_ticket_eligible_for_business(self.ticket('00003'),self.business))
+                self.config(['00003'],mode='COMBINED');self.assertTrue(is_ticket_eligible_for_business(self.ticket('00003'),self.business))
+                self.geo_mock.assert_not_called();self.radius_mock.assert_not_called()
+
     def test_combined_saved_suggestions_and_actual_submission_use_same_evidence(self):
         with TemporaryDirectory() as directory:
             cache=Path(directory)/'US.txt'
