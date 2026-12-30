@@ -1,0 +1,64 @@
+name: SyncVoice and SyncCoach isolated acceptance
+on:
+  pull_request:
+    paths:
+      - "sync_ai/realtime_voice*.py"
+      - "sync_ai/coaching*.py"
+      - "sync_ai/test_realtime_voice*.py"
+      - "sync_ai/test_coaching*.py"
+      - "sync_ai/test_synccoach*.py"
+      - "customer_health/models.py"
+      - "customer_health/migrations/**"
+      - ".github/workflows/synccoach-sandbox-acceptance.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: syncvoice_ci
+          POSTGRES_USER: syncvoice_ci
+          POSTGRES_PASSWORD: synthetic-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U syncvoice_ci -d syncvoice_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DJANGO_DEBUG: "true"
+      DJANGO_SECRET_KEY: synthetic-ci-only-no-production
+      DJANGO_SETTINGS_MODULE: syncworksv7.settings_pm
+      DB_ENGINE: postgres
+      POSTGRES_DB: syncvoice_ci
+      POSTGRES_USER: syncvoice_ci
+      POSTGRES_PASSWORD: synthetic-ci-only
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+      SYNCVOICE_SANDBOX_ENABLED: "false"
+      SYNCVOICE_SANDBOX_BROKER_ENABLED: "false"
+      SYNCCOACH_MEMORY_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py makemigrations customer_health user_accounts --check --dry-run
+      - name: Combined acceptance and concurrent operations on ephemeral PostgreSQL
+        run: >-
+          python manage.py test
+          sync_ai.test_synccoach_integrated_acceptance
+          sync_ai.test_synccoach_sandbox_concurrency
+          sync_ai.test_realtime_voice_broker
+          sync_ai.test_coaching_checkpoint_views
+          -v 2

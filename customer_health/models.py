@@ -162,3 +162,20 @@ class HealthUsageReservation(models.Model):
     reserved_micros = models.PositiveBigIntegerField()
     settled_micros = models.PositiveBigIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class SyncCoachPractice(models.Model):
+    """Separate opt-in coaching checkpoint; no Forge or health history sharing."""
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="synccoach_practice",
+    )
+    practice_id = models.UUIDField(unique=True, editable=False)
+    consent_version = models.CharField(max_length=32)
+    category = models.CharField(max_length=32)
+    goal = models.CharField(max_length=500)
+    question = models.CharField(max_length=1000)
+    stage = models.CharField(max_length=24, default="guided")
+    revision = models.PositiveIntegerField(default=1)
+    attempts = models.JSONField(default=default_list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
