@@ -2,7 +2,9 @@
 from datetime import datetime, timedelta, timezone as utc_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from django.conf import settings
-from user_accounts.models import BusinessVerification, ServiceCategory
+from decimal import Decimal, InvalidOperation
+import re
+from user_accounts.models import AdvanceRidePolicy, BusinessVerification, FavoriteBusiness, ServiceCategory
 
 SCHEDULED_LEAF = "rideshare-delivery-mobility--ride-share-driver--scheduled-ride"
 PROTECTED_GROUPS = tuple("rideshare-delivery-mobility--"+x for x in ("ride-share-driver","medical-transport","senior-transport"))
@@ -69,3 +71,52 @@ def requested_instant(policy, day, clock, now):
     if start<=now or now>=cutoff:
         raise ValueError("Requests must arrive before the business cutoff on the previous local calendar day. No same-day requests.")
     return start
+
+
+def valid_manual_zip(value):
+    return isinstance(value,str) and bool(re.fullmatch(r"[0-9]{5}",value))
+
+
+def declared_zip_set(business):
+    """Only explicit active ZIP rules; no base-ZIP/radius/state/city inference."""
+    result=set()
+    areas=business.service_areas
+    if not isinstance(areas,list):return result
+    for rule in areas:
+        if not isinstance(rule,dict) or rule.get("active") is not True or str(rule.get("area_type","")).upper()!="ZIP":continue
+        if str(rule.get("project_scope","BOTH")).upper() not in ("","BOTH"):continue
+        minimum=rule.get("minimum_project_amount")
+        if minimum not in (None,""):
+            try:
+                amount=Decimal(str(minimum))
+                if not amount.is_finite() or amount!=0:continue
+            except (InvalidOperation,ValueError):continue
+        values=rule.get("values")
+        if not isinstance(values,list):continue
+        result.update(v for v in values if valid_manual_zip(v))
+    return result
+
+
+def declared_coverage(business,pickup_zip,destination_zip):
+    if not (valid_manual_zip(pickup_zip) and valid_manual_zip(destination_zip)):return False
+    zips=declared_zip_set(business)
+    return pickup_zip in zips and destination_zip in zips
+
+
+def eligible_candidates(customer,pickup_zip,destination_zip):
+    """Customer's compatible saved businesses first; only explicit network opt-in as fallback."""
+    if not (valid_manual_zip(pickup_zip) and valid_manual_zip(destination_zip)):return "NONE",[]
+    qs=AdvanceRidePolicy.objects.filter(enabled=True,pilot_approved=True,business__is_active=True,business__is_demo=False,
+        business__services_offered__key=SCHEDULED_LEAF,business__services_offered__is_active=True).select_related("business").distinct().order_by("business__name","business_id")
+    saved_ids=FavoriteBusiness.objects.filter(customer=customer).values_list("business_id",flat=True)
+    def matches(query):
+        result=[]
+        for policy in query:
+            if policy_ready(policy) and declared_coverage(policy.business,pickup_zip,destination_zip):
+                result.append(policy)
+                if len(result)>=25:break
+        return result
+    saved=matches(qs.filter(business_id__in=saved_ids))
+    if saved:return "SAVED",saved
+    network=matches(qs.filter(network_opt_in=True))
+    return ("NETWORK",network) if network else ("NONE",[])

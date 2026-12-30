@@ -79,7 +79,7 @@ def callback_value(data):
 
 def policy_payload(policy,owner=False):
     result={"business_name":policy.business.name,"timezone":policy.timezone_name,"preceding_day_cutoff":policy.preceding_day_cutoff.strftime("%H:%M") if policy.preceding_day_cutoff else None,"advance_only":True,"request_only":True,"booking_confirmed":False,"coverage_availability_verified":False,"privacy_notice":"Submitting shares the pickup and destination addresses, requested time, available account display name, and optional callback number only with this named business. Share a number only with explicit consent. No reason for travel is needed.","journey_notice":"Request only; the business must review it. No fare, reserved vehicle, dispatch, or guaranteed pickup is confirmed."}
-    if owner:result.update(public_id=str(policy.public_id),enabled=policy.enabled,pilot_approved=policy.pilot_approved,ready=rules.policy_ready(policy))
+    if owner:result.update(public_id=str(policy.public_id),enabled=policy.enabled,pilot_approved=policy.pilot_approved,network_opt_in=policy.network_opt_in,ready=rules.policy_ready(policy),declared_zip_coverage_count=len(rules.declared_zip_set(policy.business)))
     return result
 
 
@@ -95,7 +95,7 @@ def rider_label(row):
 
 
 def ride_payload(row,owner=False):
-    result={"request_id":str(row.public_id),"business_name":row.policy.business.name,"pickup_address":row.pickup_address,"dropoff_address":row.dropoff_address,"requested_date":row.requested_date.isoformat(),"requested_time":row.requested_time.strftime("%H:%M"),"requested_start":row.requested_start.isoformat(),"timezone":row.timezone_name,"preceding_day_cutoff":row.preceding_day_cutoff.strftime("%H:%M"),"status":row.status,"created_at":row.created_at.isoformat(),"decided_at":row.decided_at.isoformat() if row.decided_at else None,"booking_confirmed":False,"business_accepted":row.status==AdvanceRideRequest.Status.ACCEPTED,"payment_processed":False,"dispatch_confirmed":False,"coverage_availability_verified":False,"contact_phone":row.contact_phone,"share_consent":row.contact_share_consent,"contact_phone_verified":False}
+    result={"request_id":str(row.public_id),"request_type":"ADVANCE_RIDE","business_id":row.policy.business_id,"business_name":row.policy.business.name,"policy_id":str(row.policy.public_id),"policy_revision":row.policy_revision_snapshot.isoformat() if row.policy_revision_snapshot else None,"pickup_zip":row.pickup_zip,"destination_zip":row.destination_zip,"source":row.source or None,"pickup_address":row.pickup_address,"dropoff_address":row.dropoff_address,"requested_date":row.requested_date.isoformat(),"requested_time":row.requested_time.strftime("%H:%M"),"requested_start":row.requested_start.isoformat(),"timezone":row.timezone_name,"preceding_day_cutoff":row.preceding_day_cutoff.strftime("%H:%M"),"status":row.status,"created_at":row.created_at.isoformat(),"decided_at":row.decided_at.isoformat() if row.decided_at else None,"booking_confirmed":False,"business_accepted":row.status==AdvanceRideRequest.Status.ACCEPTED,"payment_processed":False,"dispatch_confirmed":False,"coverage_availability_verified":False,"contact_phone":row.contact_phone,"share_consent":row.contact_share_consent,"contact_phone_verified":False}
     if owner:
         result["rider_display_name"],result["rider_name_source"]=rider_label(row)
     return result
@@ -105,35 +105,49 @@ class AdvanceRidePolicyView(HeldRideView):
     def get(self,request):
         business=owner_business(request)
         policy=AdvanceRidePolicy.objects.filter(business=business).first()
-        if not policy:return reply({"business_name":business.name,"public_id":None,"enabled":False,"pilot_approved":False,"ready":False,"timezone":None,"preceding_day_cutoff":None,"advance_only":True,"request_only":True,"booking_confirmed":False})
+        if not policy:return reply({"business_name":business.name,"public_id":None,"enabled":False,"pilot_approved":False,"network_opt_in":False,"ready":False,"declared_zip_coverage_count":len(rules.declared_zip_set(business)),"timezone":None,"preceding_day_cutoff":None,"advance_only":True,"request_only":True,"booking_confirmed":False})
         return reply(policy_payload(policy,owner=True))
 
     @transaction.atomic
     def patch(self,request):
         business=owner_business(request,lock=True)
-        data=body(request,["enabled","timezone","preceding_day_cutoff"])
-        if type(data["enabled"]) is not bool:raise ValidationError("enabled must be a boolean.")
+        data=body(request,["enabled","timezone","preceding_day_cutoff"],optional=["network_opt_in"])
+        if type(data["enabled"]) is not bool or ("network_opt_in" in data and type(data["network_opt_in"]) is not bool):raise ValidationError("Enable and network opt-in must be literal booleans.")
         try:rules.zone_for(data["timezone"])
         except ValueError as exc:raise ValidationError(str(exc))
         cutoff=clock_value(data["preceding_day_cutoff"])
         policy=AdvanceRidePolicy.objects.select_for_update().filter(business=business).first() or AdvanceRidePolicy(business=business)
         if data["enabled"] and not (policy.pilot_approved and rules.business_eligible(business)):
             return reply({"detail":"Ride pilot approval and verified business eligibility are required."},409)
-        policy.enabled=data["enabled"];policy.timezone_name=data["timezone"];policy.preceding_day_cutoff=cutoff;policy.save()
+        network=data.get("network_opt_in",policy.network_opt_in) if data["enabled"] else False
+        if data.get("network_opt_in") is True and (not data["enabled"] or not rules.declared_zip_set(business)):
+            return reply({"detail":"Named network participation requires an enabled approved policy and explicitly declared ZIP coverage."},409)
+        policy.enabled=data["enabled"];policy.network_opt_in=network;policy.timezone_name=data["timezone"];policy.preceding_day_cutoff=cutoff;policy.save()
         return reply(policy_payload(policy,owner=True))
 
 
-class AdvanceRideNamedBusinessView(HeldRideView):
-    def get(self,request,public_id):
-        policy=AdvanceRidePolicy.objects.select_related("business").filter(public_id=public_id).first()
-        if not rules.policy_ready(policy):raise NotFound("Named advance ride request unavailable.")
-        return reply(policy_payload(policy))
+class AdvanceRideCandidatesView(HeldRideView):
+    def get(self,request):
+        if set(request.query_params)!={"pickup_zip","destination_zip"} or any(len(request.query_params.getlist(k))!=1 for k in request.query_params):
+            raise ValidationError("Provide only manual pickup_zip and destination_zip.")
+        pickup=request.query_params["pickup_zip"];destination=request.query_params["destination_zip"]
+        if not rules.valid_manual_zip(pickup) or not rules.valid_manual_zip(destination):raise ValidationError("Provide both exact 5-digit ZIP codes.")
+        source,policies=rules.eligible_candidates(request.user,pickup,destination)
+        return reply({"match_type":source,"coverage_availability_verified":False,"candidates":[{"business_id":p.business_id,"business_name":p.business.name,"policy_id":str(p.public_id),"policy_revision":p.updated_at.isoformat(),"timezone":p.timezone_name,"preceding_day_cutoff":p.preceding_day_cutoff.strftime("%H:%M"),"source":source,"privacy_notice":policy_payload(p)["privacy_notice"],"journey_notice":policy_payload(p)["journey_notice"]} for p in policies]})
 
 
 class AdvanceRideSubmitView(HeldRideView):
     @transaction.atomic
-    def post(self,request,public_id):
-        data=body(request,["pickup_address","dropoff_address","requested_date","requested_time"],optional=["contact_phone","share_consent"])
+    def post(self,request):
+        data=body(request,["business_id","policy_id","policy_revision","pickup_zip","destination_zip","pickup_address","dropoff_address","requested_date","requested_time"],optional=["contact_phone","share_consent"])
+        bid=data["business_id"];revision=data["policy_revision"]
+        if type(bid) is not int or bid<=0 or not isinstance(revision,str) or not revision or len(revision)>80:raise ValidationError("Select one named business and reviewed policy.")
+        try:
+            policy_id=UUID(str(data["policy_id"]))
+            if policy_id.version!=4:raise ValueError()
+        except (ValueError,TypeError,AttributeError):raise ValidationError("Select one named business and reviewed policy.")
+        pickup_zip=data["pickup_zip"];destination_zip=data["destination_zip"]
+        if not rules.valid_manual_zip(pickup_zip) or not rules.valid_manual_zip(destination_zip):raise ValidationError("Provide both exact 5-digit ZIP codes.")
         pickup=address_value(data["pickup_address"]);dropoff=address_value(data["dropoff_address"])
         if pickup.casefold()==dropoff.casefold():raise ValidationError("Pickup and destination must be different.")
         day=date_value(data["requested_date"]);clock=clock_value(data["requested_time"]);contact,consent=callback_value(data)
@@ -141,19 +155,22 @@ class AdvanceRideSubmitView(HeldRideView):
             key=UUID(str(request.headers.get("Idempotency-Key") or ""))
             if key.version!=4:raise ValueError()
         except (ValueError,TypeError,AttributeError):raise ValidationError("Use a UUIDv4 Idempotency-Key.")
-        fingerprint=hashlib.sha256(json.dumps([str(public_id),pickup,dropoff,day.isoformat(),clock.isoformat(),contact,consent],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
-        # Serialize submissions by authenticated rider. Existing receipt remains readable
-        # after policy closes or cutoff expires; no new request is created.
+        fingerprint=hashlib.sha256(json.dumps([bid,str(policy_id),revision,pickup_zip,destination_zip,pickup,dropoff,day.isoformat(),clock.isoformat(),contact,consent],ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
         get_user_model().objects.select_for_update().get(pk=request.user.pk)
         existing=AdvanceRideRequest.objects.select_related("policy__business").filter(customer=request.user,submission_key=key).first()
         if existing:
             if existing.fingerprint!=fingerprint:return reply({"detail":"Submission key already used for different details."},409)
             return reply(ride_payload(existing))
-        policy=AdvanceRidePolicy.objects.select_for_update().filter(public_id=public_id).first()
-        if not rules.policy_ready(policy):raise NotFound("Named advance ride request unavailable.")
+        # Business then policy lock ordering matches owner configuration/decision.
+        if not Business.objects.select_for_update().filter(pk=bid,is_active=True).first():raise NotFound("Selected named ride unavailable.")
+        policy=AdvanceRidePolicy.objects.select_for_update().filter(public_id=policy_id,business_id=bid).first()
+        if not policy:raise NotFound("Selected named ride unavailable.")
+        source,eligible=rules.eligible_candidates(request.user,pickup_zip,destination_zip)
+        if not any(p.pk==policy.pk for p in eligible):raise NotFound("Selected named ride unavailable; review eligible businesses again.")
+        if policy.updated_at.isoformat()!=revision:return reply({"detail":"Business policy changed; review the updated policy before confirming."},409)
         try:start=rules.requested_instant(policy,day,clock,timezone.now())
         except ValueError as exc:raise ValidationError(str(exc))
-        row=AdvanceRideRequest.objects.create(policy=policy,customer=request.user,submission_key=key,fingerprint=fingerprint,pickup_address=pickup,dropoff_address=dropoff,contact_phone=contact,contact_share_consent=consent,requested_date=day,requested_time=clock,requested_start=start,timezone_name=policy.timezone_name,preceding_day_cutoff=policy.preceding_day_cutoff)
+        row=AdvanceRideRequest.objects.create(policy=policy,customer=request.user,submission_key=key,fingerprint=fingerprint,pickup_address=pickup,dropoff_address=dropoff,pickup_zip=pickup_zip,destination_zip=destination_zip,source=source,policy_revision_snapshot=policy.updated_at,contact_phone=contact,contact_share_consent=consent,requested_date=day,requested_time=clock,requested_start=start,timezone_name=policy.timezone_name,preceding_day_cutoff=policy.preceding_day_cutoff)
         return reply(ride_payload(row),201)
 
 
@@ -168,7 +185,7 @@ def paged(request,qs,owner=False):
     return reply({"count":qs.count(),"results":[ride_payload(r,owner=owner) for r in qs[offset:offset+limit]]})
 
 
-class AdvanceRideCustomerHistoryView(HeldRideView):
+class AdvanceRideCustomerHistoryView(AdvanceRideSubmitView):
     def get(self,request):return paged(request,AdvanceRideRequest.objects.filter(customer=request.user).select_related("policy__business").order_by("-created_at","-pk"))
 
 
@@ -199,7 +216,7 @@ class AdvanceRideBusinessDecisionView(HeldRideView):
         if row.status!=AdvanceRideRequest.Status.REQUESTED:
             if row.status==decision:return reply(ride_payload(row,owner=True))
             return reply({"detail":"Request already decided."},409)
-        if decision=="ACCEPTED" and (not rules.policy_ready(policy) or row.requested_start<=timezone.now()):
-            return reply({"detail":"Ride requests are unavailable or the requested time passed; do not accept."},409)
+        if decision=="ACCEPTED" and (not rules.policy_ready(policy) or not row.source or not rules.declared_coverage(business,row.pickup_zip,row.destination_zip) or row.requested_start<=timezone.now()):
+            return reply({"detail":"Ride requests are unavailable, declared ZIP scope changed, or the requested time passed; do not accept."},409)
         row.status=decision;row.decided_by=request.user;row.decided_at=timezone.now();row.save(update_fields=["status","decided_by","decided_at"])
         return reply(ride_payload(row,owner=True))
