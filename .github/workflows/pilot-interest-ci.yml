@@ -5,6 +5,8 @@ on:
       - 'user_accounts/models/platform_pilot_interest.py'
       - 'user_accounts/models/__init__.py'
       - 'user_accounts/views/pilot_interest.py'
+      - 'user_accounts/services/pilot_interest_privacy.py'
+      - 'user_accounts/management/commands/pilot_interest_retention.py'
       - 'user_accounts/migrations/0147_platform_pilot_interest.py'
       - 'user_accounts/urls.py'
       - 'user_accounts/tests/test_pilot_interest.py'
