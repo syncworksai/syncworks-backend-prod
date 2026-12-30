@@ -63,3 +63,49 @@ address suggestions with required attribution (Geoapify and accepted data
 source) may update a local draft; any missing/untrusted result is manual-only.
 Pure helpers are synthetic contract scaffolding, not executed by the held
 HTTP route and not proof of provider behavior or actual address validity.
+
+## Follow-on held quota implementation (no production migration approved)
+
+This stacked draft replaces the unconditional code hold with multiple
+independent, default-off requirements. The migration creates only empty
+dedicated tables; no singleton or approval is seeded. The fixed scope row
+must be manually provisioned in the separately verified canonical PostgreSQL
+database with a separate approval operation. Neither config route nor
+reservation auto-creates it. No admin route exists. This is not authorization
+to run that migration on production.
+
+Activation requires Render's actual runtime identity (RENDER=true,
+IS_PULL_REQUEST=false, service type web, platform RENDER_SERVICE_ID matches
+the approved canonical ID), nondebug PostgreSQL, explicit
+GEOAPIFY_ADDRESS_ACTIVATION=approved-v1, key, independent 256-bit random
+database-binding and HMAC secrets, exact credential/binding/secret hash
+match in a server-approved singleton row, verified isolated Free account
+credits, and approval dated not more than 30 days. A cloned/restored database
+must never retain a matching active binding: hold external lookup, rotate
+binding, conservatively wait out the quota window or restore all actual
+attempt receipts before re-approval. No assumption that the two Render
+services share a database.
+
+Use provider-account-isolated free credentials only. The unique global
+singleton row serializes every reservation; durable transaction completes
+before transport. Persist only UUID, account/session HMAC digest and timestamp;
+account deletion cannot erase active global usage. A duplicate UUID is never
+sent again (even across different users); request data/result is not persisted.
+No auto cleanup is implemented; privacy retention and safe durable duplicate
+tombstone policy are release gates. Keep at most 500 reservations in any
+rolling 25 hours (conservative buffer beyond provider 24h), 25 per account,
+10 per authenticated token session, 3-second account spacing and at most 2
+global reservations/second. Real provider rate limits still need account
+review. A reservation must start dispatch within 5 seconds; a failure,
+non-200, timeout, cancellation, or uncertain outcome stays charged. Never
+retry automatically. No clock/restore/migration proof for production yet.
+
+Future actual activation additionally requires reviewed first-party plan
+screen and quota reset behavior, key restrictions and actual canonical service
+ID matched to exact designated database from Render without exposing secrets,
+no other account-wide callers, log/tracing redaction and provider privacy/
+retention approval, separately approved migrations and PostgreSQL race
+tests, and separate activation approval. No provider keys/requests were used
+while building. Typeahead is false; explicit consented Search only.
+
+Render runtime identity source: https://render.com/docs/environment-variables (RENDER_SERVICE_ID, RENDER, IS_PULL_REQUEST, RENDER_SERVICE_TYPE). These environment indicators identify the runtime, not its database; the separately reviewed binding remains necessary.
