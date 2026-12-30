@@ -66,7 +66,8 @@ def _payload(invoice: Invoice, include_events=False):
                 or getattr(getattr(ticket, "service_request", None), "title", "")
                 or invoice.title
             ) if ticket else invoice.title,
-            "can_pay": invoice.status not in {Invoice.Status.PAID, Invoice.Status.VOID} and balance > 0,
+            "can_pay": False,
+            "payment_action_status": "REVIEW_ONLY",
         }
     )
     if include_events:

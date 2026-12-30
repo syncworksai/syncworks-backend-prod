@@ -398,6 +398,8 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
         invoice_id = created.data["id"]
         duplicate = client.post(detail + "create_invoice/", invoice_payload, format="json", **scope)
         self.assertEqual(duplicate.status_code, 409, duplicate.data)
+        review = client.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/review-tax/", {"confirmed":True,"treatment":"NON_TAXABLE","tax":"0.00","reference":"Fictional review"}, format="json", **scope)
+        self.assertEqual(review.status_code,200,review.data)
         sent = client.post(detail + "send_invoice/", {"invoice_id": invoice_id}, format="json", **scope)
         self.assertEqual(sent.status_code, 200, sent.data)
         invoice = Invoice.objects.get(pk=invoice_id)
@@ -428,13 +430,14 @@ class TestPilotMarketplaceClaim(TransactionTestCase):
                 with patch("user_accounts.viewsets.invoice_checkout.stripe.checkout.Session.retrieve", return_value=session):
                     first = payer.post(checkout_url, {}, format="json")
                     second = payer.post(checkout_url, {}, format="json")
-                    self.assertEqual(first.status_code, 200, first.data)
-                    self.assertEqual(second.status_code, 200, second.data)
-                    self.assertEqual(first.data["session_id"], second.data["session_id"])
-                    self.assertEqual(create.call_count, 1)
-                    self.assertTrue(create.call_args.kwargs["idempotency_key"])
+                    self.assertEqual(first.status_code, 409, first.data)
+                    self.assertEqual(second.status_code, 409, second.data)
+                    create.assert_not_called()
         invoice.refresh_from_db()
-        self.assertEqual(invoice.stripe_checkout_session_id, "cs_test_pilot")
+        self.assertFalse(invoice.stripe_checkout_session_id)
+        # Existing pre-hold provider session is a synthetic fixture, not a new Checkout.
+        invoice.stripe_checkout_session_id = "cs_test_pilot"
+        invoice.save(update_fields=["stripe_checkout_session_id"])
         webhook = APIClient()
         event_object = {"id": "cs_test_pilot", "payment_intent": "pi_test_pilot",
                         "metadata": {"invoice_id": str(invoice_id)}, "currency": "usd",

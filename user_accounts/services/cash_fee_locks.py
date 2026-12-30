@@ -7,6 +7,7 @@ from typing import Optional
 
 from django.utils import timezone
 
+from user_accounts.services.legacy_cash_fee_hold import require_legacy_cash_fee_clearance
 from user_accounts.models import Business, CashFeeInvoice
 
 try:
@@ -46,6 +47,7 @@ def enforce_overdue_cash_fee_locks(*, today: Optional[date] = None) -> LockRunRe
     """
     Lock businesses that have 1 overdue CashFeeInvoice.
     """
+    require_legacy_cash_fee_clearance()
     today = today or timezone.localdate()
     res = LockRunResult()
 

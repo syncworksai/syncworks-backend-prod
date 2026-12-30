@@ -44,7 +44,7 @@ class BillingAutomationTests(APITestCase):
         self.assertEqual(created.data["due_date"], (timezone.localdate() + timedelta(days=15)).isoformat())
         self.assertEqual(Notification.objects.filter(recipient=self.customer, type=Notification.TYPE_BILLING).count(), 0)
 
-    def test_auto_send_is_opt_in_and_notifies_customer(self):
+    def test_auto_send_preference_does_not_bypass_review_or_consent(self):
         saved = self.client.patch("/api/v1/sync-ai/business/billing-automation/", {"auto_send_invoices": True, "due_terms": "NET_30"}, format="json")
         self.assertEqual(saved.status_code, 200)
         self.assertTrue(saved.data["auto_send_invoices"])
@@ -53,12 +53,20 @@ class BillingAutomationTests(APITestCase):
         ticket = self.make_ticket()
         created = self.client.post(f"/api/v1/sync-ai/business/invoices/from-ticket/{ticket.id}/", {}, format="json")
         self.assertEqual(created.status_code, 201)
-        self.assertEqual(created.data["derived_state"], "SENT")
+        self.assertEqual(created.data["derived_state"], "DRAFT")
+        self.assertEqual(created.data["tax_review_status"], "REVIEW_REQUIRED")
         self.assertEqual(created.data["due_date"], (timezone.localdate() + timedelta(days=30)).isoformat())
-        note = Notification.objects.get(recipient=self.customer, type=Notification.TYPE_BILLING)
-        self.assertEqual(note.data["event"], "INVOICE_SENT")
+        self.assertFalse(Notification.objects.filter(recipient=self.customer, type=Notification.TYPE_BILLING).exists())
         ticket.refresh_from_db()
-        self.assertEqual(ticket.status, Ticket.Status.INVOICED)
+        self.assertEqual(ticket.status, Ticket.Status.COMPLETED)
+        invoice_id = created.data["id"]
+        review = self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/review-tax/",
+            {"confirmed":True,"tax":"0.00","treatment":"NON_TAXABLE","reference":"Synthetic merchant review"},format="json")
+        self.assertEqual(review.status_code,200)
+        self.assertFalse(Notification.objects.filter(recipient=self.customer,type=Notification.TYPE_BILLING).exists())
+        sent = self.client.post(f"/api/v1/sync-ai/business/invoices/{invoice_id}/send/",{},format="json")
+        self.assertEqual(sent.status_code,200)
+        self.assertEqual(Notification.objects.filter(recipient=self.customer,type=Notification.TYPE_BILLING).count(),1)
 
     def test_ar_aging_and_review_recommendation(self):
         settings = InvoiceAutomationSettings.objects.create(
