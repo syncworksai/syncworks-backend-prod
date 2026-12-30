@@ -277,7 +277,9 @@ class GrowthOAuthToken(TimeStampedModel):
     provider = models.CharField(max_length=32)
     token_type = models.CharField(max_length=32, blank=True)
     access_token = models.TextField(blank=True)  # TODO: encrypt at rest in a future phase.
-    refresh_token = models.TextField(blank=True)  # TODO: encrypt at rest in a future phase.
+    refresh_token = models.TextField(blank=True)  # Legacy only; never accepted by founder publishing.
+    encrypted_publishing_token = models.TextField(blank=True, default="")
+    publishing_grant = models.JSONField(default=dict, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     scope = models.TextField(blank=True)
     is_active = models.BooleanField(default=True)
@@ -430,3 +432,38 @@ class FounderBusinessMailbox(models.Model):
     encrypted_credentials = models.TextField(blank=True,default="")
     verified_at = models.DateTimeField(null=True,blank=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+# Founder reviewed, sealed publication path; not exposed by generic serializers.
+class FounderPublishBatch(TimeStampedModel):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.CASCADE,related_name="+")
+    manifest_hash = models.CharField(max_length=64)
+    status = models.CharField(max_length=20,default="DRAFT")
+    approved_at = models.DateTimeField(null=True,blank=True)
+    external_schedule_reviewed = models.BooleanField(default=False)
+
+
+class FounderPublishEntry(TimeStampedModel):
+    batch = models.ForeignKey(FounderPublishBatch,on_delete=models.CASCADE,related_name="entries")
+    connection = models.ForeignKey(GrowthChannelConnection,on_delete=models.SET_NULL,null=True,related_name="+")
+    job = models.OneToOneField(GrowthScheduledPostJob,on_delete=models.SET_NULL,null=True,blank=True,related_name="founder_publish_entry")
+    platform = models.CharField(max_length=12)
+    page_id = models.CharField(max_length=64)
+    account_id = models.CharField(max_length=64)
+    run_at = models.DateTimeField()
+    caption = models.TextField()
+    asset_url = models.URLField(max_length=500,blank=True)
+    asset_sha256 = models.CharField(max_length=64,blank=True)
+    slot_key = models.CharField(max_length=64)
+    manual = models.BooleanField(default=False)
+    manual_receipt = models.CharField(max_length=180,blank=True)
+    ai_generated = models.BooleanField(default=False)
+    status = models.CharField(max_length=24,default="DRAFT")
+    attempt_id = models.UUIDField(null=True,blank=True,unique=True)
+    attempted_at = models.DateTimeField(null=True,blank=True)
+    container_id = models.CharField(max_length=180,blank=True)
+    external_id = models.CharField(max_length=180,blank=True)
+    reconciliation_receipt = models.CharField(max_length=180,blank=True)
+    last_error = models.CharField(max_length=180,blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["slot_key"],condition=~models.Q(status="CANCELED"),name="uniq_founder_pub_active_slot")]

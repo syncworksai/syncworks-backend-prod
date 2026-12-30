@@ -2,6 +2,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from platform_growth.founder_publish_views import FounderBatchList,FounderBatchPreview,FounderBatchApprove,FounderBatchRevoke,FounderEntryReconcile
 from platform_growth.business_mailbox_views import (
     BusinessMailboxStatus, BusinessMailboxStart, BusinessMailboxCallback,
     BusinessMailboxPreview, BusinessMailboxDisconnect,
@@ -47,6 +48,11 @@ router.register(r"growth/recipes", GrowthAutomationRecipeViewSet, basename="plat
 router.register(r"growth/scheduled-jobs", GrowthScheduledPostJobViewSet, basename="platform-growth-scheduled-jobs")
 
 urlpatterns = [
+    path("founder-publishing/batches/",FounderBatchList.as_view()),
+    path("founder-publishing/preview/",FounderBatchPreview.as_view()),
+    path("founder-publishing/batches/<int:batch_id>/approve/",FounderBatchApprove.as_view()),
+    path("founder-publishing/batches/<int:batch_id>/revoke/",FounderBatchRevoke.as_view()),
+    path("founder-publishing/entries/<int:entry_id>/reconcile/",FounderEntryReconcile.as_view()),
     path("business-inbox/status/", BusinessMailboxStatus.as_view(), name="founder-business-inbox-status"),
     path("business-inbox/oauth/start/", BusinessMailboxStart.as_view(), name="founder-business-inbox-start"),
     path("business-inbox/oauth/callback/", BusinessMailboxCallback.as_view(), name="founder-business-inbox-callback"),

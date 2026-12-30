@@ -16,7 +16,7 @@ from platform_growth.models import (
     GrowthScheduledPostJob,
     PlatformLead,
 )
-from platform_growth.services.posting import SocialPublishError, publish_social_post
+from platform_growth.services.founder_publishing import prepare_due, publish_due
 
 
 @dataclass(frozen=True)
@@ -161,161 +161,14 @@ def run_recipe(recipe: GrowthAutomationRecipe, *, force=False, now=None) -> Runt
     return result
 
 
-def prepare_due_scheduled_posts(*, limit=50, now=None) -> dict:
-    """Move due jobs to READY only after explicit approval and channel validation."""
-    now = now or timezone.now()
-    counts = {"ready": 0, "skipped": 0}
-    ids = list(
-        GrowthScheduledPostJob.objects.filter(
-            status=GrowthScheduledPostJob.Status.PENDING,
-            run_at__lte=now,
-        )
-        .order_by("run_at", "id")
-        .values_list("id", flat=True)[:limit]
-    )
-
-    for job_id in ids:
-        with transaction.atomic():
-            job = (
-                GrowthScheduledPostJob.objects.select_for_update()
-                .select_related("queue_item__draft", "queue_item__channel_connection")
-                .get(id=job_id)
-            )
-            if job.status != GrowthScheduledPostJob.Status.PENDING or job.run_at > now:
-                counts["skipped"] += 1
-                continue
-
-            item = job.queue_item
-            approved = item.draft.status == GrowthContentDraft.Status.APPROVED
-            connected = item.channel_connection.status == GrowthChannelConnection.Status.CONNECTED
-            if not approved or not connected:
-                job.attempts += 1
-                job.last_attempt_at = now
-                reasons = []
-                if not approved:
-                    reasons.append("draft is not approved")
-                if not connected:
-                    reasons.append("channel is not connected")
-                job.last_error = "; ".join(reasons)
-                job.save(update_fields=["attempts", "last_attempt_at", "last_error", "updated_at"])
-                counts["skipped"] += 1
-                continue
-
-            job.status = GrowthScheduledPostJob.Status.READY
-            job.last_error = ""
-            job.save(update_fields=["status", "last_error", "updated_at"])
-            counts["ready"] += 1
-
-    return counts
+def prepare_due_scheduled_posts(*, limit=50, now=None):
+    """Legacy queue rows stay internal; only sealed founder entries can advance."""
+    return prepare_due(limit=limit,now=now)
 
 
-def _publish_target(item: GrowthContentQueueItem) -> tuple[str, str]:
-    draft_metadata = item.draft.metadata or {}
-    item_metadata = item.metadata or {}
-    target_platform = str(
-        item_metadata.get("target_platform")
-        or draft_metadata.get("target_platform")
-        or "facebook"
-    ).strip().lower()
-    media_url = str(
-        item_metadata.get("media_url")
-        or draft_metadata.get("media_url")
-        or draft_metadata.get("image_url")
-        or ""
-    ).strip()
-    return target_platform, media_url
-
-
-def publish_ready_scheduled_posts(*, limit=25, now=None) -> dict:
-    """Publish READY jobs through provider adapters and record auditable outcomes.
-
-    READY is the hard approval boundary. This function never considers PENDING jobs,
-    so unattended publishing cannot bypass the approval gate in prepare_due_scheduled_posts.
-    """
-    now = now or timezone.now()
-    counts = {"published": 0, "failed": 0, "skipped": 0}
-    ids = list(
-        GrowthScheduledPostJob.objects.filter(status=GrowthScheduledPostJob.Status.READY)
-        .order_by("run_at", "id")
-        .values_list("id", flat=True)[:limit]
-    )
-
-    for job_id in ids:
-        with transaction.atomic():
-            job = (
-                GrowthScheduledPostJob.objects.select_for_update()
-                .select_related("queue_item__draft", "queue_item__channel_connection")
-                .get(id=job_id)
-            )
-            if job.status != GrowthScheduledPostJob.Status.READY:
-                counts["skipped"] += 1
-                continue
-
-            item = job.queue_item
-            draft = item.draft
-            connection = item.channel_connection
-            if draft.status != GrowthContentDraft.Status.APPROVED or connection.status != GrowthChannelConnection.Status.CONNECTED:
-                job.attempts += 1
-                job.last_attempt_at = now
-                job.last_error = "Approval or connection changed before publish."
-                job.save(update_fields=["attempts", "last_attempt_at", "last_error", "updated_at"])
-                counts["failed"] += 1
-                continue
-
-            target_platform, media_url = _publish_target(item)
-            job.attempts += 1
-            job.last_attempt_at = now
-            try:
-                result = publish_social_post(
-                    connection=connection,
-                    message=draft.body,
-                    target_platform=target_platform,
-                    media_url=media_url,
-                )
-            except SocialPublishError as exc:
-                job.last_error = str(exc)
-                metadata = dict(job.metadata or {})
-                metadata.update({
-                    "last_publish_status": "FAILED",
-                    "last_publish_at": now.isoformat(),
-                    "target_platform": target_platform,
-                })
-                job.metadata = metadata
-                job.save(update_fields=["attempts", "last_attempt_at", "last_error", "metadata", "updated_at"])
-                item.status = GrowthContentQueueItem.Status.FAILED
-                item.fail_reason = str(exc)
-                item.save(update_fields=["status", "fail_reason", "updated_at"])
-                counts["failed"] += 1
-                continue
-
-            item.status = GrowthContentQueueItem.Status.POSTED
-            item.posted_at = now
-            item.fail_reason = ""
-            item_metadata = dict(item.metadata or {})
-            item_metadata.update({
-                "provider": result.provider,
-                "target_platform": target_platform,
-                "external_post_id": result.external_post_id,
-                "published_at": now.isoformat(),
-            })
-            item.metadata = item_metadata
-            item.save(update_fields=["status", "posted_at", "fail_reason", "metadata", "updated_at"])
-
-            job.status = GrowthScheduledPostJob.Status.COMPLETED
-            job.last_error = ""
-            job_metadata = dict(job.metadata or {})
-            job_metadata.update({
-                "publish_status": "COMPLETED",
-                "provider": result.provider,
-                "target_platform": target_platform,
-                "external_post_id": result.external_post_id,
-                "published_at": now.isoformat(),
-            })
-            job.metadata = job_metadata
-            job.save(update_fields=["status", "attempts", "last_attempt_at", "last_error", "metadata", "updated_at"])
-            counts["published"] += 1
-
-    return counts
+def publish_ready_scheduled_posts(*, limit=25, now=None):
+    """Default off; no client-written READY status is a publishing permission."""
+    return publish_due(limit=limit,now=now)
 
 
 def run_due_recipes(*, limit=100, now=None) -> list[tuple[int, RuntimeResult]]:
