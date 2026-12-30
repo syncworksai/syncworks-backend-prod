@@ -129,11 +129,16 @@ def execute_rule(rule, payload, user=None):
     return execution
 
 
-def evaluate_rules(trigger_type, payload, user=None):
+def evaluate_rules(trigger_type, payload, user=None, *, owner_scoped=False):
     rules = PlatformAutomationRule.objects.filter(
         trigger_type=trigger_type,
         status=PlatformAutomationRule.Status.ACTIVE,
     ).order_by("id")
+
+    if owner_scoped:
+        if user is None:
+            return []
+        rules = rules.filter(created_by=user)
 
     executions = []
     for rule in rules:
