@@ -4,6 +4,7 @@ from typing import Any
 
 from user_accounts.models import Business, BusinessMember, Ticket
 from user_accounts.models.billing import Invoice
+from user_accounts.services import customer_request_lifecycle as lifecycle
 
 
 def _upper(value: Any) -> str:
@@ -255,6 +256,11 @@ def build_ticket_workflow(ticket: Ticket, request=None) -> dict[str, Any]:
         if is_business_actor and can_manage:
             primary = _action("SCHEDULE_SERVICE", "Schedule Service", tone="amber", endpoint="schedule")
             secondary.append(_action("CREATE_QUOTE", "Create Quote", tone="slate", tab="quote"))
+    elif is_customer and lifecycle.needs_attention(ticket):
+        phase = "NEEDS_ATTENTION"
+        phase_label = "Needs attention"
+        waiting_on = "CUSTOMER"
+        progress_current = 1
     elif status in {"NEW", "ASSIGNED"}:
         progress_current = 1
         if is_opportunity:

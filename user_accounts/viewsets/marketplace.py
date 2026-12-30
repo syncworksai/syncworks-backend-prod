@@ -7,6 +7,7 @@ from uuid import UUID
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from rest_framework import serializers, viewsets
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -18,6 +19,7 @@ from user_accounts.serializers import (
     ServiceRequestSerializer,
 )
 from user_accounts.services.tickets import create_request_and_ticket, concierge_direct_business_eligible, valid_marketplace_zip, assign_ticket_to_business
+from user_accounts.services import customer_request_lifecycle as lifecycle
 
 
 def _coerce_bool(v):
@@ -61,6 +63,16 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         return self.request.user.service_requests.all().order_by("-created_at")
+
+    def perform_destroy(self, instance):
+        if getattr(instance, "ticket", None):
+            raise PermissionDenied("Use the explicit request cancellation action; request history is retained.")
+        return super().perform_destroy(instance)
+
+    def perform_update(self, serializer):
+        if getattr(serializer.instance, "ticket", None) and serializer.validated_data:
+            raise PermissionDenied("Request details are retained; use the explicit request actions.")
+        return super().perform_update(serializer)
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
@@ -189,6 +201,7 @@ class ServiceRequestViewSet(viewsets.ModelViewSet):
                     from django.utils import timezone
                     t.assigned_at = timezone.now()
                 t.save()
+                lifecycle.append_event(t, "direct_assigned", request.user, previous_status="NEW", business=target_business)
 
         if receipt is not None:
             receipt.request = sr

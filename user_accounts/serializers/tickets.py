@@ -24,7 +24,8 @@ from user_accounts.models import (
     InvoiceLineItem,
 )
 from user_accounts.models.billing import Invoice
-from user_accounts.services.ticket_workflow import build_ticket_workflow
+from user_accounts.services.ticket_workflow import build_ticket_workflow, _active_business
+from user_accounts.services import customer_request_lifecycle as lifecycle
 from user_accounts.services.tickets import build_marketplace_match_explanation
 
 MIN_TICKET_RADIUS_MILES = 1
@@ -769,6 +770,13 @@ class TicketSerializer(serializers.ModelSerializer):
             data.update(self._marketplace_activity(instance))
             return data
         data = super().to_representation(instance)
+        if owner:
+            projection = lifecycle.customer_projection(instance)
+            if projection is not None:
+                data["customer_request_lifecycle"] = projection
+        if user and not owner:
+            business = _active_business(request)
+            data["provider_can_decline_assigned"] = lifecycle.provider_can_decline_assigned(instance, user, business)
         if owner or (instance.is_marketplace and not instance.assigned_business_id):
             data.update(self._marketplace_activity(instance))
         if owner or admin:

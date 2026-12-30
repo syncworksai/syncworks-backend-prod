@@ -30,6 +30,7 @@ from user_accounts.models import (
 from user_accounts.models.billing import Invoice
 
 from user_accounts.services.notifications import notify
+from user_accounts.services import customer_request_lifecycle as lifecycle
 
 
 @dataclass
@@ -855,8 +856,10 @@ def create_request_and_ticket(
     )
 
     t = sr.ticket
+    lifecycle.append_event(t, "created", customer)
     if t.is_marketplace:
         AuditLog.objects.create(actor=customer, action="marketplace.queue_entered.v1", metadata={"ticket_id": t.id})
+        lifecycle.append_event(t, "marketplace_submitted", customer)
 
     TicketMessage.objects.create(
         ticket=t,
@@ -879,6 +882,8 @@ def create_request_and_ticket(
 
 @transaction.atomic
 def assign_ticket_to_business(ticket: Ticket, business: Business, assigned_member: BusinessMember | None = None):
+    previous_status = ticket.status
+    from_marketplace = ticket.is_marketplace
     if ticket.is_marketplace and not ticket.assigned_business_id and ticket.status == Ticket.Status.NEW:
         AuditLog.objects.create(actor=business.owner, action="marketplace.queue_exited.v1", metadata={"ticket_id": ticket.id, "business_id": business.id, "reason": "assignment"})
     ticket.assigned_business = business
@@ -896,6 +901,7 @@ def assign_ticket_to_business(ticket: Ticket, business: Business, assigned_membe
     ticket.cancelled_at = None
     ticket.assigned_at = timezone.now()
     ticket.save()
+    lifecycle.append_event(ticket, "provider_assigned" if from_marketplace else "direct_assigned", ticket.customer, previous_status=previous_status, business=business)
 
     notify(
         ticket.customer,
@@ -923,7 +929,16 @@ def assign_ticket_to_business(ticket: Ticket, business: Business, assigned_membe
 
 
 @transaction.atomic
-def send_ticket_to_marketplace(ticket: Ticket):
+def send_ticket_to_marketplace(ticket: Ticket, *, actor=None):
+    if lifecycle.managed(ticket):
+        ticket.refresh_from_db(from_queryset=Ticket.objects.select_for_update())
+        if actor is None or actor.pk != ticket.customer_id or not ticket.customer_visible:
+            raise PermissionDenied("Only the customer can explicitly send this request to Marketplace.")
+        if ticket.is_marketplace and ticket.status == Ticket.Status.NEW and not ticket.assigned_business_id and not lifecycle.requires_review(ticket):
+            return
+        if not lifecycle.can_reroute(ticket):
+            raise ValueError("Only an open customer request can be sent to Marketplace; review active work with the business.")
+    previous_status = ticket.status
     if not ticket.category_id or not ticket.category.is_active or ticket.category.key == "syncworks-demo-hvac" or ticket.category.children.filter(is_active=True).exists():
         raise ValueError("Select an active, exact service leaf before sending to Marketplace.")
     z = _ticket_zip(ticket)
@@ -947,7 +962,9 @@ def send_ticket_to_marketplace(ticket: Ticket):
     ticket.closed_at = None
     ticket.cancelled_at = None
     ticket.assigned_at = None
+    ticket.customer_status_label = ""
     ticket.save()
+    lifecycle.append_event(ticket, "customer_rerouted", ticket.customer, previous_status=previous_status)
 
     notify(
         ticket.customer,
@@ -961,29 +978,38 @@ def send_ticket_to_marketplace(ticket: Ticket):
 
 @transaction.atomic
 def provider_decline(ticket: Ticket, *, actor_user, business: Business, reason: str = ""):
+    if lifecycle.managed(ticket):
+        ticket.refresh_from_db(from_queryset=Ticket.objects.select_for_update())
     if not business or not getattr(business, "is_active", False):
         raise ValueError("Invalid business.")
 
     if ticket.is_marketplace and ticket.assigned_business_id is None:
-        TicketViewEvent.objects.create(
-            ticket=ticket,
-            actor=actor_user,
-            business=business,
-            event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE,
-        )
-        body = f"{business.name} declined marketplace ticket."
-        if (reason or "").strip():
-            body += f" Reason: {reason.strip()}"
-        TicketMessage.objects.create(
-            ticket=ticket,
-            sender=actor_user,
-            body=body,
-            type=TicketMessage.MessageType.SYSTEM,
-        )
-        return
+        raise ValueError("Use the selected-business Marketplace pass action.")
 
     if ticket.assigned_business_id != business.id:
         raise ValueError("Ticket is not assigned to your business.")
+    if lifecycle.managed(ticket):
+        if reason not in lifecycle.REASONS or not lifecycle.provider_can_decline_assigned(ticket, actor_user, business):
+            raise ValueError("This request cannot be declined automatically; review scheduled or active work with the customer.")
+        previous_status = ticket.status
+        previous_accepted_at = ticket.accepted_at
+        TicketViewEvent.objects.get_or_create(ticket=ticket, business=business, event_type=TicketViewEvent.EventType.BUSINESS_DECLINED, defaults={"actor":actor_user})
+        TicketViewEvent.objects.get_or_create(ticket=ticket, business=business, event_type=TicketViewEvent.EventType.DECLINED_MARKETPLACE, defaults={"actor":actor_user})
+        ticket.assigned_business = None
+        ticket.assigned_member = None
+        ticket.assigned_at = None
+        ticket.accepted_at = None
+        ticket.is_marketplace = False
+        ticket.status = Ticket.Status.NEW
+        ticket.customer_status_label = "Needs Attention"
+        ticket.save(update_fields=["assigned_business", "assigned_member", "assigned_at", "accepted_at", "is_marketplace", "status", "customer_status_label"])
+        if ticket.service_request_id:
+            ticket.service_request.target_business = None
+            ticket.service_request.save(update_fields=["target_business"])
+        lifecycle.append_event(ticket, "provider_declined", actor_user, previous_status=previous_status, business=business, reason_code=reason, previous_accepted_at=previous_accepted_at)
+        notify(ticket.customer, "Request needs attention", f"{business.name} declined ticket #{ticket.pk}. Choose another route or cancel.", {"ticket_id":ticket.pk,"business_id":business.pk}, type=Notification.TYPE_TICKET, actor=actor_user)
+        _transition_system_message(ticket, actor_user, f"{business.name} declined; customer action is required.")
+        return
 
     TicketViewEvent.objects.create(
         ticket=ticket,
@@ -1020,6 +1046,7 @@ def provider_accept(ticket: Ticket, actor_user):
     ticket.status = Ticket.Status.ACCEPTED
     ticket.accepted_at = timezone.now()
     ticket.save(update_fields=["status", "accepted_at"])
+    lifecycle.append_event(ticket, "provider_accepted", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     accepted_business = ticket.assigned_business
@@ -1047,6 +1074,7 @@ def provider_schedule(ticket: Ticket, actor_user, member: BusinessMember | None)
     ticket.status = Ticket.Status.SCHEDULED
     ticket.scheduled_at = timezone.now()
     ticket.save(update_fields=["status", "scheduled_at"])
+    lifecycle.append_event(ticket, "scheduled", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     notify(
@@ -1072,6 +1100,7 @@ def provider_mark_en_route(ticket: Ticket, actor_user, member: BusinessMember | 
     ticket.status = Ticket.Status.EN_ROUTE
     ticket.en_route_at = timezone.now()
     ticket.save(update_fields=["status", "en_route_at"])
+    lifecycle.append_event(ticket, "en_route", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     notify(
@@ -1097,6 +1126,7 @@ def provider_mark_on_site(ticket: Ticket, actor_user, member: BusinessMember | N
     ticket.status = Ticket.Status.ON_SITE
     ticket.on_site_at = timezone.now()
     ticket.save(update_fields=["status", "on_site_at"])
+    lifecycle.append_event(ticket, "on_site", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     notify(
@@ -1119,6 +1149,7 @@ def provider_set_needs_quote(ticket: Ticket, actor_user):
     previous_status = ticket.status
     ticket.status = Ticket.Status.NEEDS_QUOTE
     ticket.save(update_fields=["status"])
+    lifecycle.append_event(ticket, "quote_requested", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     _transition_system_message(ticket, actor_user, "Provider requested an estimate (Needs Quote).")
@@ -1152,6 +1183,7 @@ def provider_send_quote(ticket: Ticket, quote: TicketQuote, actor_user):
     previous_status = ticket.status
     ticket.status = Ticket.Status.QUOTED
     ticket.save(update_fields=["status"])
+    lifecycle.append_event(ticket, "quote_sent", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     _transition_system_message(ticket, actor_user, f"Estimate sent (${quote.amount}).")
@@ -1182,6 +1214,7 @@ def customer_approve_quote(ticket: Ticket, quote: TicketQuote, actor_user):
     ticket.status = Ticket.Status.APPROVED
     ticket.awaiting_approval_at = None
     ticket.save(update_fields=["status", "awaiting_approval_at"])
+    lifecycle.append_event(ticket, "quote_approved", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     _transition_system_message(ticket, actor_user, "Customer approved the estimate.")
@@ -1212,6 +1245,7 @@ def customer_reject_quote(ticket: Ticket, quote: TicketQuote, actor_user, reason
     ticket.status = Ticket.Status.QUOTE_REJECTED
     ticket.awaiting_approval_at = timezone.now()
     ticket.save(update_fields=["status", "awaiting_approval_at"])
+    lifecycle.append_event(ticket, "quote_rejected", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     msg = "Customer rejected the estimate."
@@ -1247,6 +1281,7 @@ def provider_start(ticket: Ticket, actor_user, member: BusinessMember | None = N
     ticket.status = Ticket.Status.IN_PROGRESS
     ticket.started_at = timezone.now()
     ticket.save(update_fields=["status", "started_at"])
+    lifecycle.append_event(ticket, "started", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     notify(
@@ -1279,6 +1314,7 @@ def provider_complete(ticket: Ticket, actor_user, member: BusinessMember | None 
     ticket.status = Ticket.Status.COMPLETED
     ticket.completed_at = timezone.now()
     ticket.save(update_fields=["status", "completed_at"])
+    lifecycle.append_event(ticket, "completed", actor_user, previous_status=previous_status)
     _dispatch_status_automation(ticket, actor_user, previous_status)
 
     try:
@@ -1304,6 +1340,8 @@ def provider_complete(ticket: Ticket, actor_user, member: BusinessMember | None 
 
 
 def customer_can_cancel_ticket(ticket: Ticket) -> bool:
+    if lifecycle.managed(ticket):
+        return lifecycle.can_cancel(ticket)
     if ticket.assigned_business_id is not None:
         return False
     if ticket.status in (Ticket.Status.COMPLETED, Ticket.Status.PAID, Ticket.Status.CLOSED):
@@ -1313,6 +1351,15 @@ def customer_can_cancel_ticket(ticket: Ticket) -> bool:
 
 @transaction.atomic
 def cancel_ticket(ticket: Ticket, actor_user, *, actor_is_customer: bool = False):
+    if lifecycle.managed(ticket):
+        ticket.refresh_from_db(from_queryset=Ticket.objects.select_for_update())
+        if actor_user.pk != ticket.customer_id or not ticket.customer_visible:
+            raise PermissionDenied("Only the customer can cancel a customer request.")
+        if ticket.status == Ticket.Status.CANCELLED:
+            return
+        if not lifecycle.can_cancel(ticket):
+            raise ValueError("This request requires review with the business before cancellation.")
+    previous_status = ticket.status
     if ticket.status in (Ticket.Status.COMPLETED, Ticket.Status.CLOSED, Ticket.Status.PAID):
         raise ValueError("Ticket cannot be cancelled after completion/close/paid.")
 
@@ -1323,7 +1370,9 @@ def cancel_ticket(ticket: Ticket, actor_user, *, actor_is_customer: bool = False
         AuditLog.objects.create(actor=actor_user, action="marketplace.queue_exited.v1", metadata={"ticket_id": ticket.id, "reason": "cancellation"})
     ticket.status = Ticket.Status.CANCELLED
     ticket.cancelled_at = timezone.now()
-    ticket.save(update_fields=["status", "cancelled_at"])
+    ticket.customer_status_label = ""
+    ticket.save(update_fields=["status", "cancelled_at", "customer_status_label"])
+    lifecycle.append_event(ticket, "customer_cancelled", actor_user, previous_status=previous_status)
 
     notify(
         ticket.customer,
@@ -1361,11 +1410,13 @@ def provider_send_invoice(ticket: Ticket, invoice: Invoice, actor_user):
     invoice.status = Invoice.Status.SENT
     invoice.save()
 
+    previous_status = ticket.status
     ticket.status = Ticket.Status.INVOICED
     ticket.invoiced_at = timezone.now()
     ticket.total_amount_cents = int((invoice.total or 0) * 100)
     ticket.payment_method = invoice.payment_method or Ticket.PaymentMethod.CARD
     ticket.save(update_fields=["status", "invoiced_at", "total_amount_cents", "payment_method"])
+    lifecycle.append_event(ticket, "invoice_sent", actor_user, previous_status=previous_status)
 
     _transition_system_message(ticket, actor_user, "Invoice ready for payment.")
 
