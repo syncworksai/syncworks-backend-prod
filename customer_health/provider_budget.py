@@ -1,7 +1,7 @@
 """Preflight for directly metered Health provider calls.
 
-Disabled by default during migration. Enabling requires trusted billing periods
-and verified per-model upper-bound prices. Unknown costs fail closed.
+Disabled or unverified means no provider traffic. Enabling requires trusted
+billing periods and verified per-model upper-bound prices. Unknown costs fail closed.
 """
 import json
 from datetime import datetime
@@ -11,8 +11,8 @@ from uuid import uuid4
 from django.conf import settings
 from django.utils import timezone
 
-from .models import CustomerHealthProfile
-from .usage_budget import UsageDenied, reserve_usage
+from .models import CustomerHealthProfile, HealthUsagePeriod
+from .usage_budget import INCLUDED_MICROS, UsageDenied, reserve_usage
 
 
 def _config(name):
@@ -72,9 +72,39 @@ def verified_period(user):
     return start, end
 
 
-def preflight(user, channel, *, payload=None, model=None, text=None):
+def _require_enforcement():
     if getattr(settings, "HEALTH_PROVIDER_BUDGET_ENFORCEMENT", False) is not True:
-        return None
+        raise UsageDenied("Paid Health AI is paused until usage verification is enabled. Manual logging and local guidance remain available.")
+
+
+def provider_budget_ready(user, channel, *, model):
+    """Read-only readiness hint, never a reservation or authorization to spend."""
+    try:
+        _require_enforcement()
+        start, end = verified_period(user)
+        if channel == "ai":
+            overhead = getattr(settings, "HEALTH_OPENAI_INPUT_OVERHEAD_TOKENS", None)
+            if type(overhead) is not int or overhead < 0:
+                return False
+            _rate(_config("HEALTH_OPENAI_INPUT_MICROS_PER_TOKEN"), model)
+            _rate(_config("HEALTH_OPENAI_OUTPUT_MICROS_PER_TOKEN"), model)
+        elif channel == "speech":
+            _rate(_config("HEALTH_SPEECH_MICROS_PER_UTF8_BYTE"), model)
+        else:
+            return False
+        period = HealthUsagePeriod.objects.filter(user=user, period_start__lt=end, period_end__gt=start).first()
+        if period is not None:
+            if period.period_start != start or period.period_end != end:
+                return False
+            if period.ai_micros + period.speech_micros >= INCLUDED_MICROS:
+                return False
+        return True
+    except UsageDenied:
+        return False
+
+
+def preflight(user, channel, *, payload=None, model=None, text=None):
+    _require_enforcement()
     start, end = verified_period(user)
     if channel == "ai":
         amount = openai_ceiling(payload)

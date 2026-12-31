@@ -21,7 +21,7 @@ from user_accounts.models.customer_settings import CustomerSettings
 
 from .models import CustomerHealthFeedback, CustomerHealthProfile
 from .usage_budget import usage_status, UsageDenied
-from .provider_budget import preflight
+from .provider_budget import preflight, provider_budget_ready
 from .calendar_sync import sync_health_plan_to_calendar, sync_nutrition_plan_to_calendar
 from personal_calendar.models import PersonalCalendarEvent
 from .serializers import (
@@ -58,9 +58,9 @@ def _is_health_ai_owner(user) -> bool:
 def _health_ai_access(profile: CustomerHealthProfile) -> dict[str, Any]:
     data = dict(profile.profile_json or {})
     owner_access = _is_health_ai_owner(profile.user)
-    paid_access = bool(data.get("health_ai_subscription_active"))
-    complimentary_access = bool(data.get("health_ai_complimentary_access"))
-    promo_access = bool(data.get("health_ai_promo_redeemed"))
+    paid_access = data.get("health_ai_subscription_active") is True
+    complimentary_access = data.get("health_ai_complimentary_access") is True
+    promo_access = data.get("health_ai_promo_redeemed") is True
 
     return {
         "has_ai_access": bool(
@@ -990,6 +990,10 @@ class HealthAIStatusView(APIView):
         )
         api_key = _openai_api_key()
         access = _health_ai_access(profile)
+        eligible = bool(api_key and access["has_ai_access"])
+        nutrition_ready = eligible and provider_budget_ready(request.user, "ai", model=_nutrition_model())
+        coach_model = str(getattr(settings, "OPENAI_HEALTH_COACH_MODEL", "gpt-4.1-mini") or "gpt-4.1-mini").strip()
+        coach_ready = eligible and provider_budget_ready(request.user, "ai", model=coach_model)
 
         return Response(
             {
@@ -998,11 +1002,13 @@ class HealthAIStatusView(APIView):
                 "nutrition_model": _nutrition_model(),
                 "included_usage": usage_status(request.user),
                 "key_fingerprint": _safe_key_fingerprint(api_key),
-                "nutrition_ai_available": bool(
-                    api_key and access["has_ai_access"]
-                ),
-                "fitness_ai_available": False,
-                "fitness_ai_status": "gateway_not_connected",
+                # A readiness hint is not permission to spend: each request
+                # still needs a priced atomic reservation.
+                "nutrition_ai_available": nutrition_ready,
+                "fitness_ai_available": coach_ready,
+                "fitness_ai_status": ("metering_ready" if coach_ready else
+                                      "paid_usage_paused" if eligible else "unavailable"),
+                "paid_provider_calls_require_verified_budget": True,
                 "photo_analysis_available": False,
                 "photo_analysis_status": "planned",
             }

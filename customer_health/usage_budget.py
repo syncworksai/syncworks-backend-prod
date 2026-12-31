@@ -5,6 +5,7 @@ An uncertain provider outcome must remain reserved until reconciled.
 """
 from uuid import UUID
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -100,7 +101,8 @@ def usage_status(user):
     used = period.ai_micros + period.speech_micros
     percent = min(100, (used * 100) // INCLUDED_MICROS)
     return {
-        "status": "ledger_available", "enforcement_active": False,
+        "status": "ledger_available",
+        "enforcement_active": getattr(settings, "HEALTH_PROVIDER_BUDGET_ENFORCEMENT", False) is True,
         "included_micros": INCLUDED_MICROS,
         "ai_micros": period.ai_micros, "speech_micros": period.speech_micros,
         "remaining_micros": max(0, INCLUDED_MICROS - used),
