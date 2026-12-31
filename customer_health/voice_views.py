@@ -17,7 +17,7 @@ from rest_framework.views import APIView
 from .models import CustomerHealthProfile
 from .views import _health_ai_access
 from .usage_budget import UsageDenied
-from .provider_budget import preflight
+from .provider_budget import preflight, provider_budget_ready
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +435,9 @@ class HealthVoiceOptionsView(APIView):
                 "model_id": _model_id(),
                 "provider": "elevenlabs",
                 "provider_ready": _provider_ready(),
+                "metering_ready": bool(access.get("has_ai_access") and _provider_ready()
+                                       and provider_budget_ready(request.user, "speech", model=_model_id())),
+                "paid_provider_calls_require_verified_budget": True,
                 "browser_fallback": False,
                 "trainer_access": bool(access.get("has_ai_access")),
                 "plan_name": access.get(

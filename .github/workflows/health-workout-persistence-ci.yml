@@ -7,6 +7,8 @@ on:
       - "syncfit/**"
   pull_request:
     paths:
+      - "customer_health/provider_budget.py"
+      - "customer_health/usage_budget.py"
       - "customer_health/voice_views.py"
       - "customer_health/test_voice.py"
       - "customer_health/views.py"
@@ -41,3 +43,40 @@ jobs:
       - run: python manage.py check
       - run: python manage.py makemigrations customer_health --check --dry-run
       - run: python manage.py test customer_health.tests customer_health.test_voice customer_health.test_workout_persistence customer_health.test_workout_progression -v 2
+
+  provider-cap-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: syncworks_test
+          POSTGRES_USER: syncworks
+          POSTGRES_PASSWORD: local-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U syncworks -d syncworks_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DJANGO_DEBUG: '1'
+      DJANGO_SECRET_KEY: synthetic-health-postgres
+      DB_ENGINE: postgres
+      POSTGRES_DB: syncworks_test
+      POSTGRES_USER: syncworks
+      POSTGRES_PASSWORD: local-test-only
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: '5432'
+      EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+      DJANGO_SETTINGS_MODULE: syncworksv7.settings_pm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py test customer_health.tests.HealthPaidProviderBoundaryTests customer_health.tests.HealthUsageBudgetTests customer_health.tests.HealthUsageConcurrencyTests --noinput -v 2
