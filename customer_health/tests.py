@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from django.contrib.auth import get_user_model
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
@@ -389,9 +389,204 @@ class HealthUsageBudgetTests(TestCase):
             preflight(self.user, "speech", model="unknown", text="hello")
 
     @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=False)
-    def test_provider_preflight_migration_disabled(self):
+    def test_provider_preflight_migration_disabled_fails_closed(self):
         from .provider_budget import preflight
-        self.assertIsNone(preflight(self.user, "speech", model="test", text="hello"))
+        from .usage_budget import UsageDenied
+        from .models import HealthUsageReservation
+        with self.assertRaises(UsageDenied):
+            preflight(self.user, "speech", model="test", text="hello")
+        self.assertFalse(HealthUsageReservation.objects.exists())
+
+
+
+@override_settings(OPENAI_API_KEY="synthetic-no-network", OPENAI_HEALTH_COACH_MODEL="test-health-model",
+                   OPENAI_NUTRITION_MODEL="test-health-model", ELEVENLABS_API_KEY="synthetic-no-network",
+                   ELEVENLABS_HEALTH_VOICE_ID="test-health-voice", ELEVENLABS_MODEL_ID="test-health-speech")
+class HealthPaidProviderBoundaryTests(TestCase):
+    def setUp(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        self.user = get_user_model().objects.create_user(username="paid-health-boundary", email="boundary@example.com")
+        now = timezone.now()
+        self.period = {"period_start": now - timedelta(days=1), "period_end": now + timedelta(days=29)}
+        self.profile = CustomerHealthProfile.objects.create(user=self.user, profile_json={
+            "health_ai_subscription_active": True,
+            "health_ai_period_verified": True,
+            "health_ai_period_start": self.period["period_start"].isoformat(),
+            "health_ai_period_end": self.period["period_end"].isoformat(),
+        })
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+        self.requests = [
+            ("/api/v1/customer-health/coach/chat/", {"user_text": "How should I warm up?"}),
+            ("/api/v1/customer-health/nutrition/analyze/", {"description": "Chicken and rice"}),
+            ("/api/v1/customer-health/voice/speak/", {"text": "A gentle cue.", "voice_key": "sync_fitness_coach", "event_type": "voice_preview", "energy": "balanced"}),
+        ]
+
+    def assert_all_provider_paths_blocked(self, expected_status=403):
+        from unittest.mock import patch
+        # Both Health views use this same requests module; every network attempt
+        # on these paths is replaced by the mock and must remain uncalled.
+        with patch("customer_health.views.requests.post") as provider:
+            for url, payload in self.requests:
+                response = self.client.post(url, payload, format="json")
+                self.assertEqual(response.status_code, expected_status, response.data)
+                if expected_status == 403:
+                    self.assertEqual(response.data["code"], "health_usage_unavailable")
+            provider.assert_not_called()
+
+    def test_absent_off_and_non_boolean_flags_do_not_send(self):
+        from .models import HealthUsageReservation
+        # Production intentionally has no setting to authorize paid usage yet.
+        self.assert_all_provider_paths_blocked()
+        for flag in (False, None, "false", "true", 1):
+            with override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=flag):
+                self.assert_all_provider_paths_blocked()
+        self.assertFalse(HealthUsageReservation.objects.exists())
+        response = self.client.get("/api/v1/customer-health/ai/status/")
+        self.assertFalse(response.data["fitness_ai_available"])
+        self.assertFalse(response.data["nutrition_ai_available"])
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+        HEALTH_OPENAI_INPUT_OVERHEAD_TOKENS=0,
+        HEALTH_OPENAI_INPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_OPENAI_OUTPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_SPEECH_MICROS_PER_UTF8_BYTE={"test-health-speech": 100})
+    def test_founder_owner_access_cannot_bypass_unverified_period(self):
+        founder=get_user_model().objects.create_user(username="health-budget-founder",
+                                                      email="jacoblord7@outlook.com", email_verified=True)
+        self.client.force_authenticate(founder)
+        self.assert_all_provider_paths_blocked()
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True)
+    def test_unknown_rates_do_not_send(self):
+        from .models import HealthUsageReservation
+        self.assert_all_provider_paths_blocked()
+        self.assertFalse(HealthUsageReservation.objects.exists())
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+        HEALTH_OPENAI_INPUT_OVERHEAD_TOKENS=0,
+        HEALTH_OPENAI_INPUT_MICROS_PER_TOKEN={"test-health-model": 0},
+        HEALTH_OPENAI_OUTPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_SPEECH_MICROS_PER_UTF8_BYTE={"test-health-speech": -1})
+    def test_invalid_rates_do_not_send(self):
+        self.assert_all_provider_paths_blocked()
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True)
+    def test_invalid_entitlements_do_not_send(self):
+        self.profile.profile_json.update(health_ai_subscription_active="false",
+                                         health_ai_complimentary_access=1,
+                                         health_ai_promo_redeemed="yes")
+        self.profile.save(update_fields=["profile_json"])
+        self.assert_all_provider_paths_blocked(expected_status=402)
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+        HEALTH_OPENAI_INPUT_OVERHEAD_TOKENS=0,
+        HEALTH_OPENAI_INPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_OPENAI_OUTPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_SPEECH_MICROS_PER_UTF8_BYTE={"test-health-speech": 100})
+    def test_absent_authoritative_period_blocks_all_provider_paths(self):
+        self.profile.profile_json.pop("health_ai_period_verified")
+        self.profile.save(update_fields=["profile_json"])
+        self.assert_all_provider_paths_blocked()
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+        HEALTH_OPENAI_INPUT_OVERHEAD_TOKENS=0,
+        HEALTH_OPENAI_INPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_OPENAI_OUTPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_SPEECH_MICROS_PER_UTF8_BYTE={"test-health-speech": 100})
+    def test_owner_exhaustion_shuts_off_both_channels_before_provider(self):
+        from uuid import uuid4
+        from .usage_budget import reserve_usage, INCLUDED_MICROS
+        reserve_usage(user=self.user, request_id=uuid4(), channel="ai",
+                      maximum_micros=INCLUDED_MICROS, **self.period)
+        self.assert_all_provider_paths_blocked()
+        status = self.client.get("/api/v1/customer-health/ai/status/")
+        self.assertFalse(status.data["fitness_ai_available"])
+        self.assertFalse(status.data["nutrition_ai_available"])
+        self.assertEqual(status.data["included_usage"]["remaining_micros"], 0)
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=True,
+        HEALTH_OPENAI_INPUT_OVERHEAD_TOKENS=100,
+        HEALTH_OPENAI_INPUT_MICROS_PER_TOKEN={"test-health-model": 1},
+        HEALTH_OPENAI_OUTPUT_MICROS_PER_TOKEN={"test-health-model": 4})
+    def test_provider_error_retains_reservation_and_truthful_usage(self):
+        from unittest.mock import patch
+        import requests
+        from .models import HealthUsagePeriod, HealthUsageReservation
+        with patch("customer_health.views.requests.post", side_effect=requests.RequestException("synthetic")) as provider:
+            response = self.client.post(*self.requests[0], format="json")
+            self.assertEqual(response.status_code, 503)
+            provider.assert_called_once()
+        reservation = HealthUsageReservation.objects.get(period__user=self.user)
+        self.assertGreater(reservation.reserved_micros, 0)
+        self.assertIsNone(reservation.settled_micros)
+        self.assertEqual(HealthUsagePeriod.objects.get(user=self.user).ai_micros, reservation.reserved_micros)
+        self.assertTrue(self.client.get("/api/v1/customer-health/ai/status/").data["included_usage"]["enforcement_active"])
+
+    @override_settings(HEALTH_PROVIDER_BUDGET_ENFORCEMENT=False)
+    def test_reviewed_workout_calendar_brief_is_free_and_owner_scoped(self):
+        from datetime import datetime, timezone as utc
+        from unittest.mock import patch
+        from personal_calendar.models import PersonalCalendarEvent
+        from sync_ai.sydney_quick_read import saved_daily_brief
+        from .models import HealthUsageReservation
+        other = get_user_model().objects.create_user(username="other-brief", email="other-brief@example.com")
+        self.profile.profile_json["timezone"] = "America/Chicago"
+        self.profile.save(update_fields=["profile_json"])
+        plan={"approve_workout_plan":{"plan_id":"reviewed-brief","workouts":[{
+            "id":"approved-brief","ymd":"2027-01-02","time":"10:00",
+            "workout_name":"Reviewed strength for Sydney","duration_minutes":30,"exercises":[{"name":"Row"}]}]}}
+        instant=datetime(2027,1,2,13,0,tzinfo=utc.utc)
+        with patch("django.utils.timezone.now", return_value=instant), patch("requests.post") as provider:
+            self.assertEqual(self.client.patch("/api/v1/customer-health/me/", plan, format="json").status_code, 200)
+            replay=self.client.patch("/api/v1/customer-health/me/", plan, format="json")
+            self.assertTrue(replay.data["execution_receipt"]["replayed"])
+            owner_brief=saved_daily_brief(self.user, "America/Chicago")
+            other_brief=saved_daily_brief(other, "America/Chicago")
+            self.assertIn("Reviewed strength for Sydney", owner_brief["message"])
+            self.assertNotIn("Reviewed strength for Sydney", other_brief["message"])
+            provider.assert_not_called()
+        self.assertEqual(PersonalCalendarEvent.objects.filter(owner=self.user, source="HEALTH", external_event_id="approved-brief").count(), 1)
+        self.assertFalse(HealthUsageReservation.objects.exists())
+
+
+class HealthUsageConcurrencyTests(TransactionTestCase):
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_parallel_text_and_speech_share_one_cap(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import timedelta
+        from threading import Barrier
+        from uuid import uuid4
+        from django.db import close_old_connections
+        from django.utils import timezone
+        from .models import HealthUsagePeriod, HealthUsageReservation
+        from .usage_budget import UsageDenied, reserve_usage
+        user = get_user_model().objects.create_user(username="parallel-health")
+        CustomerHealthProfile.objects.create(user=user)
+        now=timezone.now()
+        bounds={"period_start": now-timedelta(days=1), "period_end":now+timedelta(days=29)}
+        barrier=Barrier(2)
+
+        def reserve(channel):
+            close_old_connections()
+            try:
+                actor=get_user_model().objects.get(pk=user.pk)
+                barrier.wait(timeout=10)
+                reserve_usage(user=actor, request_id=uuid4(), channel=channel,
+                              maximum_micros=1_200_000, **bounds)
+                return "reserved"
+            except UsageDenied:
+                return "blocked"
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results=list(executor.map(reserve, ("ai", "speech")))
+        self.assertCountEqual(results, ["reserved", "blocked"])
+        period=HealthUsagePeriod.objects.get(user=user)
+        self.assertEqual(period.ai_micros + period.speech_micros, 1_200_000)
+        self.assertEqual(HealthUsageReservation.objects.filter(period=period).count(), 1)
 
 
 class HealthRealtimeVoicePilotTests(TestCase):

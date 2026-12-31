@@ -43,7 +43,7 @@ class SyncVoiceStatusView(APIView):
                 "model": configured_model_id(),
                 "browser_fallback": True,
                 "roles": {
-                    role: {"configured": bool(configured_voice_id(role)) and elevenlabs_configured(),
+                    role: {"configured": role != "health" and bool(configured_voice_id(role)) and elevenlabs_configured(),
                            "label": {"sync": "SYNC", "forge": "SYNC Voice / Forge",
                                      "female_assistant": "Gemma / Female Assistant",
                                      "health": "Female Workout Voice / Health", "founder_chief": "Sydney", "founder_property": "Sarah", "founder_qa": "Kylee", "founder_piper": "Piper"}.get(role, role)}
@@ -63,6 +63,11 @@ class SyncVoiceSynthesizeView(APIView):
             return Response({"detail": "Private pilot only."}, status=403)
         if role not in VOICE_ROLES:
             return Response({"detail": "Unsupported voice role."}, status=400)
+        # Health voice has its own entitlement and shared $2 cost ledger.
+        # The generic voice endpoint must not provide an unmetered alias.
+        if role == "health":
+            return Response({"detail": "Use the dedicated Health voice endpoint with verified usage.",
+                             "code": "health_voice_requires_metered_route"}, status=403)
         text = str(request.data.get("text") or "").strip()
         if not text:
             return Response(
