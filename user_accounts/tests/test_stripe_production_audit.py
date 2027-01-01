@@ -147,3 +147,34 @@ class TestApprovedSubscriptionPriceMapping(APITestCase):
         self.assertEqual(result.status_code,503)
         create_customer.assert_not_called()
         create_session.assert_not_called()
+
+
+    @override_settings(STRIPE_MODULE_CHECKOUT_ENABLED=True, STRIPE_SECRET_KEY="sk_test_synthetic", PLATFORM_BASE_URL="https://example.invalid")
+    @patch("user_accounts.viewsets.subscriptions.stripe.Price.retrieve")
+    @patch("user_accounts.viewsets.subscriptions.stripe.checkout.Session.create")
+    @patch("user_accounts.viewsets.subscriptions.stripe.Customer.create")
+    def test_business_plans_held_even_if_generic_checkout_enabled(self, customer, session, retrieve):
+        user = User.objects.create_user(username="business-pricing@test.com", email="business-pricing@test.com", password="Password123!", role="CUSTOMER")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=user).key}")
+        for key in ("SBO", "LEADS", "SBO_FLAT"):
+            with self.subTest(key=key):
+                result = self.client.post("/api/v1/billing/subscription/subscribe/", {"modules": [key]}, format="json")
+                self.assertEqual(result.status_code, 503)
+        customer.assert_not_called()
+        session.assert_not_called()
+        retrieve.assert_not_called()
+
+    def test_business_plan_catalog(self):
+        from user_accounts.services.business_plan_catalog import BUSINESS_PLANS, BUSINESS_CHECKOUT_RELEASED
+        self.assertFalse(BUSINESS_CHECKOUT_RELEASED)
+        self.assertEqual(BUSINESS_PLANS["LEADS"].monthly_cents, 2995)
+        self.assertEqual(BUSINESS_PLANS["SBO"].monthly_cents, 4995)
+        self.assertEqual(BUSINESS_PLANS["SBO_FLAT"].monthly_cents, 9995)
+        for key in ("LEADS", "SBO"):
+            self.assertEqual(BUSINESS_PLANS[key].introductory_monthly_cents, 1995)
+            self.assertEqual(BUSINESS_PLANS[key].introductory_months, 12)
+        self.assertIsNone(BUSINESS_PLANS["SBO_FLAT"].introductory_monthly_cents)
+        self.assertEqual(BUSINESS_PLANS["SBO"].fee_basis_points, 100)
+        self.assertEqual(BUSINESS_PLANS["SBO"].fee_cap_cents, 5000)
+        self.assertEqual(BUSINESS_PLANS["LEADS"].fee_basis_points, 0)
+        self.assertEqual(BUSINESS_PLANS["SBO_FLAT"].fee_basis_points, 0)

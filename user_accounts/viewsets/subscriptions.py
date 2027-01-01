@@ -18,6 +18,7 @@ from rest_framework.views import APIView
 from user_accounts.models.business import Business, BusinessMember
 from user_accounts.models.platform_billing import PlatformBillingProfile
 from user_accounts.models.user_billing import UserBillingProfile
+from user_accounts.services.business_plan_catalog import BUSINESS_PLANS, BUSINESS_CHECKOUT_RELEASED
 
 
 # ----------------------------
@@ -99,7 +100,7 @@ class ModuleDef:
 
 
 MODULES: dict[str, ModuleDef] = {
-    "SBO": ModuleDef("SBO", "SBO", "STRIPE_PRODUCT_ID_SBO", "STRIPE_PRICE_ID_SBO", 1999),
+    "SBO": ModuleDef("SBO", "SBO", "STRIPE_PRODUCT_ID_SBO", "STRIPE_PRICE_ID_SBO", BUSINESS_PLANS["SBO"].monthly_cents),
     "PM": ModuleDef("PM", "PM", "STRIPE_PRODUCT_ID_PM", "STRIPE_PRICE_ID_PM", 4999),
     "SALESOS": ModuleDef("SALESOS", "Sales OS", "STRIPE_PRODUCT_ID_SALESOS", "STRIPE_PRICE_ID_SALESOS", 999),
     "FINANCE": ModuleDef("FINANCE", "Finance", "STRIPE_PRODUCT_ID_FINANCE", "STRIPE_PRICE_ID_FINANCE", 999),
@@ -116,6 +117,10 @@ def _norm_module_key(raw: str) -> str:
 
 def _resolve_price_id_for_module(module_key: str) -> str:
     """No arbitrary first-price fallback; verify explicit product and price."""
+    # Business offers require separate verified eligibility and renewal pricing.
+    # The older single-price SBO checkout cannot grant any new business tier.
+    if module_key in BUSINESS_PLANS and not BUSINESS_CHECKOUT_RELEASED:
+        raise ValueError("Business checkout unavailable.")
     md = MODULES.get(module_key)
     if not md:
         raise ValueError("Module checkout unavailable.")
