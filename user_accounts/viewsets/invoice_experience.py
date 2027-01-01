@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 
 from user_accounts.models import Business, BusinessMember, Invoice, InvoiceAutomationSettings, InvoiceEvent, Notification, Ticket
 from user_accounts.serializers.tickets import InvoiceSerializer
+from user_accounts.services.tickets import managed_customer_request, managed_request_explicitly_accepted
 
 
 CLOSED_INVOICE_STATUSES = {Invoice.Status.PAID, Invoice.Status.VOID}
@@ -121,7 +122,18 @@ def _notify_customer(invoice: Invoice, *, title: str, body: str, event: str, act
     )
 
 
+@transaction.atomic
 def _send_invoice(invoice: Invoice, business: Business, *, actor=None, automated=False) -> None:
+    if invoice.ticket_id:
+        ticket = Ticket.objects.select_for_update().get(pk=invoice.ticket_id)
+        if managed_customer_request(ticket):
+            Invoice.objects.select_for_update().get(pk=invoice.pk)
+            invoice.refresh_from_db()
+            if (invoice.ticket_id != ticket.id or ticket.assigned_business_id != business.id
+                    or not managed_request_explicitly_accepted(ticket) or ticket.status != Ticket.Status.COMPLETED):
+                raise ValueError("Complete the explicitly accepted request before issuing its invoice.")
+            if invoice.status != Invoice.Status.DRAFT or _money(invoice.amount_paid)>0 or _money(invoice.total)<=0:
+                raise ValueError("Only an unpaid positive draft can be issued.")
     if invoice.status == Invoice.Status.VOID:
         raise ValueError("A void invoice cannot be sent.")
     invoice.status = Invoice.Status.SENT
@@ -323,9 +335,11 @@ class BusinessInvoiceFromTicketView(APIView):
         if not _can_manage_invoices(business, member, request.user):
             return Response({"detail": "Invoice management permission required."}, status=403)
 
-        ticket = Ticket.objects.select_related("customer", "service_request").filter(pk=ticket_id, assigned_business=business).first()
+        ticket = Ticket.objects.select_for_update().filter(pk=ticket_id, assigned_business=business).first()
         if not ticket:
             return Response({"detail": "Ticket not found for this Business."}, status=404)
+        if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+            return Response({"detail":"Accept this request explicitly before preparing an invoice."},status=409)
         existing = Invoice.objects.filter(ticket=ticket).exclude(status=Invoice.Status.VOID).order_by("-created_at").first()
         if existing:
             return Response(_invoice_payload(existing, include_events=True, request=request), status=200)
@@ -343,7 +357,7 @@ class BusinessInvoiceFromTicketView(APIView):
             due_days = automation.due_days()
         invoice = Invoice.objects.create(ticket=ticket, title=title, notes=str(request.data.get("notes") or ""), subtotal=total, tax=Decimal("0.00"), total=total, due_date=timezone.localdate() + timedelta(days=due_days), payment_method=Invoice.PaymentMethod.CARD)
         InvoiceEvent.objects.create(invoice=invoice, event_type=InvoiceEvent.EventType.CREATED, actor=request.user, message="Invoice draft created from completed job.", metadata={"due_days": due_days, "auto_send_enabled": automation.auto_send_invoices})
-        if automation.auto_send_invoices:
+        if automation.auto_send_invoices and (not managed_customer_request(ticket) or (ticket.status==Ticket.Status.COMPLETED and _money(invoice.total)>0)):
             _send_invoice(invoice, business, actor=request.user, automated=True)
         return Response(_invoice_payload(invoice, include_events=True, request=request), status=201)
 

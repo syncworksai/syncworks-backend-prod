@@ -70,7 +70,26 @@ from user_accounts.services.tickets import (
     customer_approve_quote,
     customer_reject_quote,
     provider_send_invoice,
+    managed_customer_request,
+    managed_request_explicitly_accepted,
 )
+
+
+def _managed_acceptance_required(ticket):
+    if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+        return Response({"detail": "Accept this request explicitly before scheduling, assigning workers or preparing an invoice."}, status=409)
+    return None
+
+
+def _invoice_business_guard(ticket, business, user):
+    if not ticket.assigned_business_id:
+        return Response({"detail":"Accept or assign the ticket through the authorized workflow before preparing an invoice."},status=409)
+    if ticket.assigned_business_id != business.id:
+        return Response({"detail":"Ticket is assigned to a different business."},status=403)
+    member = get_active_membership(user, business.id)
+    if business.owner_id != user.id and not (member and member.can_manage_invoices):
+        return Response({"detail":"Invoice management permission required."},status=403)
+    return _managed_acceptance_required(ticket)
 
 
 def role_is(u, *names: str) -> bool:
@@ -818,6 +837,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["post"], url_path="assign_member")
+    @transaction.atomic
     def assign_member(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -831,7 +851,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        held = _managed_acceptance_required(ticket)
+        if held:return held
 
         if not ticket.assigned_business_id:
             assign_ticket_to_business(ticket, active_biz)
@@ -839,6 +862,8 @@ class TicketViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Ticket is assigned to a different business."}, status=403)
 
         mem = get_active_membership(u, active_biz.id)
+        if managed_customer_request(ticket) and active_biz.owner_id != u.id and not _employee_can_assign(mem):
+            return Response({"detail":"Not authorized for this business request."},status=403)
         if mem and not _employee_can_assign(mem) and getattr(active_biz, "owner_id", None) != u.id:
             return Response({"detail": "Not allowed."}, status=403)
 
@@ -905,6 +930,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="set-status")
+    @transaction.atomic
     def set_status(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -918,7 +944,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         if ticket.assigned_business_id and ticket.assigned_business_id != active_biz.id:
             return Response({"detail": "Ticket is assigned to a different business."}, status=403)
 
@@ -930,6 +957,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         ser = TicketManualStatusSerializer(data=request.data or {})
         ser.is_valid(raise_exception=True)
         new_status = str(ser.validated_data["status"] or "").upper()
+        if managed_customer_request(ticket):
+            return Response({"detail":"Use the explicit accepted request workflow, not manual status override."},status=409)
 
         now = timezone.now()
         update_fields = ["status"]
@@ -1022,14 +1051,8 @@ class TicketViewSet(viewsets.ModelViewSet):
         visible = self.get_object()
         ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
 
-        if not ticket.assigned_business_id:
-            assign_ticket_to_business(ticket, active_biz)
-        elif ticket.assigned_business_id != active_biz.id:
-            return Response({"detail": "Ticket is assigned to a different business."}, status=403)
-
-        mem = get_active_membership(u, active_biz.id)
-        if mem and not getattr(mem, "can_manage_invoices", False) and getattr(active_biz, "owner_id", None) != u.id:
-            return Response({"detail": "Not allowed."}, status=403)
+        held = _invoice_business_guard(ticket, active_biz, u)
+        if held:return held
 
         payload = request.data or {}
 
@@ -1101,6 +1124,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(InvoiceSerializer(inv, context={"request": request, "invoice_business_access": True}).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"], url_path="add-catalog-item")
+    @transaction.atomic
     def add_catalog_item(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -1114,15 +1138,12 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
-        if not ticket.assigned_business_id:
-            assign_ticket_to_business(ticket, active_biz)
-        elif ticket.assigned_business_id != active_biz.id:
-            return Response({"detail": "Ticket is assigned to a different business."}, status=403)
-
-        mem = get_active_membership(u, active_biz.id)
-        if mem and not getattr(mem, "can_manage_invoices", False) and getattr(active_biz, "owner_id", None) != u.id:
-            return Response({"detail": "Not allowed."}, status=403)
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        held = _invoice_business_guard(ticket, active_biz, u)
+        if held:return held
+        if managed_customer_request(ticket) and Invoice.objects.filter(ticket_id=ticket.pk).exclude(status__in=(Invoice.Status.DRAFT,Invoice.Status.VOID)).exists():
+            return Response({"detail":"An issued invoice already exists; review it instead of creating another draft."},status=409)
 
         ser = CatalogLineAddSerializer(data=request.data or {})
         ser.is_valid(raise_exception=True)
@@ -1247,6 +1268,7 @@ class TicketViewSet(viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["post"], url_path="remove-catalog-line")
+    @transaction.atomic
     def remove_catalog_line(self, request, pk=None):
         u = request.user
         if role_is(u, "CUSTOMER"):
@@ -1260,7 +1282,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         if locked_resp:
             return locked_resp
 
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        held = _invoice_business_guard(ticket, active_biz, u)
+        if held:return held
 
         catalog_item_id = request.data.get("catalog_item_id")
         qty_to_remove = Decimal(str(request.data.get("quantity") or "1.00"))
@@ -1434,8 +1459,12 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(payload)
 
     @action(detail=True, methods=["post"], url_path="schedule")
+    @transaction.atomic
     def schedule(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        held = _managed_acceptance_required(ticket)
+        if held:return held
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1455,6 +1484,8 @@ class TicketViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Ticket is assigned to a different business."}, status=403)
 
         mem = get_active_membership(u, active_biz.id)
+        if managed_customer_request(ticket) and active_biz.owner_id != u.id and not _employee_can_schedule(mem):
+            return Response({"detail":"Not authorized for this business request."},status=403)
         if mem and not _employee_can_schedule(mem) and getattr(active_biz, "owner_id", None) != u.id:
             return Response({"detail": "Not allowed."}, status=403)
 
@@ -1469,8 +1500,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="en-route")
+    @transaction.atomic
     def en_route(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1502,8 +1535,10 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="on-site")
+    @transaction.atomic
     def on_site(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
 
         if role_is(u, "CUSTOMER"):
@@ -1535,14 +1570,24 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="start")
+    @transaction.atomic
     def start(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
 
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot start tickets."}, status=403)
 
+        held = _managed_acceptance_required(ticket)
+        if held:return held
         active_biz = _get_active_business_from_request(request)
+        if managed_customer_request(ticket):
+            business = ticket.assigned_business
+            if not business or (active_biz and active_biz.id != business.id):
+                return Response({"detail":"Ticket is not assigned to the selected business."},status=403)
+            if business.owner_id != u.id and not _employee_is_assigned_tech(get_active_membership(u,business.id),ticket):
+                return Response({"detail":"Not authorized for this business request."},status=403)
         if active_biz:
             locked_resp = _enforce_business_not_locked(active_biz)
             if locked_resp:
@@ -1602,14 +1647,24 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response({"detail": "Only provider can start."}, status=403)
 
     @action(detail=True, methods=["post"], url_path="complete")
+    @transaction.atomic
     def complete(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
 
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot complete tickets."}, status=403)
 
+        held = _managed_acceptance_required(ticket)
+        if held:return held
         active_biz = _get_active_business_from_request(request)
+        if managed_customer_request(ticket):
+            business = ticket.assigned_business
+            if not business or (active_biz and active_biz.id != business.id):
+                return Response({"detail":"Ticket is not assigned to the selected business."},status=403)
+            if business.owner_id != u.id and not _employee_can_complete(get_active_membership(u,business.id),ticket):
+                return Response({"detail":"Not authorized for this business request."},status=403)
         if active_biz:
             locked_resp = _enforce_business_not_locked(active_biz)
             if locked_resp:
@@ -1777,24 +1832,29 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="send_invoice")
+    @transaction.atomic
     def send_invoice(self, request, pk=None):
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
         u = request.user
         if role_is(u, "CUSTOMER"):
             return Response({"detail": "Customers cannot send invoices."}, status=403)
 
         active_biz = _get_active_business_from_request(request)
+        if managed_customer_request(ticket) and not active_biz:
+            return Response({"detail":"X-Business-Id required."},status=400)
         if active_biz:
             locked_resp = _enforce_business_not_locked(active_biz)
-            if locked_resp:
-                return locked_resp
+            if locked_resp:return locked_resp
+            held = _invoice_business_guard(ticket, active_biz, u)
+            if held:return held
 
         invoice_id = request.data.get("invoice_id")
         if not invoice_id:
             return Response({"detail": "invoice_id required"}, status=400)
 
         try:
-            inv = Invoice.objects.get(id=int(invoice_id))
+            inv = Invoice.objects.select_for_update().get(id=int(invoice_id))
         except Exception:
             return Response({"detail": "Invoice not found"}, status=404)
 
@@ -1810,9 +1870,13 @@ class TicketViewSet(viewsets.ModelViewSet):
         return Response(TicketSerializer(ticket, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="cancel")
+    @transaction.atomic
     def cancel(self, request, pk=None):
         u = request.user
-        ticket = self.get_object()
+        visible = self.get_object()
+        ticket = Ticket.objects.select_for_update().get(pk=visible.pk)
+        if ticket.assigned_business_id != visible.assigned_business_id or (ticket.status != visible.status and ticket.status != Ticket.Status.CANCELLED):
+            return Response({"detail":"Ticket changed; review current status before cancelling."},status=409)
 
         is_allowed_role = (
             role_is(u, "CUSTOMER", "SBO", "EMPLOYEE", "PM", "PROPERTY_MGR")
@@ -1822,12 +1886,20 @@ class TicketViewSet(viewsets.ModelViewSet):
         if not is_allowed_role:
             return Response({"detail": "Not allowed."}, status=403)
 
-        if not role_is(u, "CUSTOMER"):
+        if role_is(u, "CUSTOMER"):
+            if ticket.customer_id != u.id or not ticket.customer_visible:
+                return Response({"detail":"Ticket unavailable."},status=403)
+        else:
             active_biz = _get_active_business_from_request(request)
             if active_biz:
+                if active_biz.id != ticket.assigned_business_id:
+                    return Response({"detail":"Ticket is not assigned to the selected business."},status=403)
                 locked_resp = _enforce_business_not_locked(active_biz)
-                if locked_resp:
-                    return locked_resp
+                if locked_resp:return locked_resp
+            if managed_customer_request(ticket):
+                business=ticket.assigned_business
+                if not business or (business.owner_id != u.id and not _employee_can_change_status(get_active_membership(u,business.id))):
+                    return Response({"detail":"Not authorized for this business request."},status=403)
 
         try:
             cancel_ticket(ticket, u, actor_is_customer=role_is(u, "CUSTOMER"))

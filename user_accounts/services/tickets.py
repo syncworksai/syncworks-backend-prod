@@ -1081,6 +1081,8 @@ def provider_accept(ticket: Ticket, actor_user):
 
 @transaction.atomic
 def provider_schedule(ticket: Ticket, actor_user, member: BusinessMember | None):
+    if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+        raise ValueError("Accept this request explicitly before beginning its work workflow.")
     if ticket.status not in (Ticket.Status.ACCEPTED, Ticket.Status.ASSIGNED, Ticket.Status.NEW):
         raise ValueError("Ticket cannot be scheduled in current status.")
     if not _member_can_manage_schedule(member):
@@ -1106,6 +1108,8 @@ def provider_schedule(ticket: Ticket, actor_user, member: BusinessMember | None)
 
 @transaction.atomic
 def provider_mark_en_route(ticket: Ticket, actor_user, member: BusinessMember | None):
+    if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+        raise ValueError("Accept this request explicitly before beginning its work workflow.")
     if ticket.status not in (Ticket.Status.SCHEDULED, Ticket.Status.ACCEPTED):
         raise ValueError("Ticket must be scheduled or accepted before marking En Route.")
     if not _member_is_assigned_tech(member, ticket):
@@ -1131,6 +1135,8 @@ def provider_mark_en_route(ticket: Ticket, actor_user, member: BusinessMember | 
 
 @transaction.atomic
 def provider_mark_on_site(ticket: Ticket, actor_user, member: BusinessMember | None):
+    if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+        raise ValueError("Accept this request explicitly before beginning its work workflow.")
     if ticket.status not in (Ticket.Status.EN_ROUTE, Ticket.Status.SCHEDULED, Ticket.Status.ACCEPTED):
         raise ValueError("Ticket must be active before marking On Site.")
     if not _member_is_assigned_tech(member, ticket):
@@ -1275,6 +1281,8 @@ def customer_reject_quote(ticket: Ticket, quote: TicketQuote, actor_user, reason
 
 @transaction.atomic
 def provider_start(ticket: Ticket, actor_user, member: BusinessMember | None = None):
+    if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+        raise ValueError("Accept this request explicitly before beginning its work workflow.")
     if ticket.status not in (
         Ticket.Status.ACCEPTED,
         Ticket.Status.SCHEDULED,
@@ -1306,6 +1314,8 @@ def provider_start(ticket: Ticket, actor_user, member: BusinessMember | None = N
 
 @transaction.atomic
 def provider_complete(ticket: Ticket, actor_user, member: BusinessMember | None = None):
+    if managed_customer_request(ticket) and not managed_request_explicitly_accepted(ticket):
+        raise ValueError("Accept this request explicitly before beginning its work workflow.")
     if ticket.status not in (
         Ticket.Status.IN_PROGRESS,
         Ticket.Status.APPROVED,
@@ -1346,6 +1356,17 @@ def provider_complete(ticket: Ticket, actor_user, member: BusinessMember | None 
     _transition_system_message(ticket, actor_user, "Work completed.")
 
 
+def managed_customer_request(ticket: Ticket) -> bool:
+    """Marketplace/verified-direct lineage, even after the route flag changes."""
+    return bool(ticket.is_marketplace or _ticket_intake(ticket).get("concierge_verified_leaf")
+                or AuditLog.objects.filter(action="marketplace.queue_entered.v1", metadata__ticket_id=ticket.id).exists())
+
+
+def managed_request_explicitly_accepted(ticket: Ticket) -> bool:
+    return bool(ticket.assigned_business_id and ticket.accepted_at
+                and ticket.status not in (Ticket.Status.NEW, Ticket.Status.ASSIGNED, Ticket.Status.CANCELLED, Ticket.Status.CLOSED))
+
+
 def customer_can_cancel_ticket(ticket: Ticket) -> bool:
     if ticket.assigned_business_id is not None:
         return False
@@ -1356,8 +1377,17 @@ def customer_can_cancel_ticket(ticket: Ticket) -> bool:
 
 @transaction.atomic
 def cancel_ticket(ticket: Ticket, actor_user, *, actor_is_customer: bool = False):
-    if ticket.status in (Ticket.Status.COMPLETED, Ticket.Status.CLOSED, Ticket.Status.PAID):
-        raise ValueError("Ticket cannot be cancelled after completion/close/paid.")
+    # Recheck the authoritative row inside the transaction before changing any
+    # state. A historical cancellation is idempotent and sends nothing twice.
+    ticket = Ticket.objects.select_for_update().get(pk=ticket.pk)
+    if ticket.status == Ticket.Status.CANCELLED:
+        return
+    if (ticket.status in (Ticket.Status.EN_ROUTE, Ticket.Status.ON_SITE, Ticket.Status.IN_PROGRESS,
+                         Ticket.Status.AWAITING_APPROVAL, Ticket.Status.COMPLETED,
+                         Ticket.Status.INVOICED, Ticket.Status.CLOSED, Ticket.Status.PAID)
+            or any(getattr(ticket, name, None) for name in ("en_route_at","on_site_at","started_at","completed_at","invoiced_at","paid_at"))
+            or Invoice.objects.filter(ticket_id=ticket.pk).exclude(status=Invoice.Status.VOID).exists()):
+        raise ValueError("This ticket needs manual review before cancellation because work, travel or invoicing has begun.")
 
     if actor_is_customer and not customer_can_cancel_ticket(ticket):
         raise ValueError("Customer cannot cancel after a provider picks up the ticket.")
@@ -1392,6 +1422,11 @@ def provider_send_invoice(ticket: Ticket, invoice: Invoice, actor_user):
 
     if not belongs:
         raise ValueError("Invoice does not belong to this ticket.")
+    if managed_customer_request(ticket):
+        if invoice.status != Invoice.Status.DRAFT or (invoice.amount_paid or 0) > 0:
+            raise ValueError("Only an unpaid draft invoice can be issued.")
+        if not managed_request_explicitly_accepted(ticket) or ticket.status != Ticket.Status.COMPLETED:
+            raise ValueError("Complete the explicitly accepted request before issuing its invoice.")
 
     if not invoice.ticket_id:
         invoice.ticket = ticket
